@@ -44,3 +44,38 @@ describe('Connection', () => {
     }
   });
 });
+
+// Exercise the actual client lane against peers restricted to one TLS policy.
+for (const [label, version, group, allowed] of [
+  ['hybrid TLS 1.3', 'TLSv1.3', 'X25519MLKEM768', true],
+  ['classical TLS 1.3', 'TLSv1.3', 'X25519', false],
+  ['TLS 1.2', 'TLSv1.2', 'X25519', false],
+]) {
+  it(`should ${allowed ? 'accept' : 'reject'} ${label}`, { timeout: 10000 }, async () => {
+    const { createServer } = require('node:tls');
+    const { once } = require('node:events');
+    const { readFileSync } = require('node:fs');
+    const { RealSocket } = require('../../../apps/client/lib/real-socket');
+    const certs = require('./setup').getCertPaths();
+    const server = createServer({ minVersion: version, maxVersion: version, ecdhCurve: group,
+      key: readFileSync(certs.serverKey), cert: readFileSync(certs.serverCert),
+      ca: readFileSync(certs.caCert), requestCert: true, rejectUnauthorized: true });
+    server.listen(0, 'localhost');
+    await once(server, 'listening');
+    const lane = new RealSocket({ ...certs, serverHost: 'localhost', serverPort: server.address().port });
+    try {
+      lane.start();
+      if (allowed) {
+        const [peer] = await once(server, 'secureConnection');
+        assert.ok(peer.authorized);
+        peer.destroy();
+      } else {
+        const [err] = await once(server, 'tlsClientError');
+        assert.match(err.message, /no suitable key share|unsupported protocol/i);
+      }
+    } finally {
+      lane.destroy();
+      await new Promise(resolve => server.close(resolve));
+    }
+  });
+}

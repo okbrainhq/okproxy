@@ -4,7 +4,7 @@ A secure ngrok alternative using TLS encryption with mutual TLS (mTLS) authentic
 
 ## Features
 
-- **TLS 1.2+ encryption** with mutual TLS (mTLS)
+- **Tunnel clients require TLS 1.3 with X25519MLKEM768** and mutual TLS (mTLS). There is no classical fallback. Before updating a client, test its actual Node binary with `node -e "require('node:tls').createSecureContext({minVersion:'TLSv1.3',ecdhCurve:'X25519MLKEM768'})"`. An error means that runtime is not ready. Roll out one client first and verify a tunnel request before updating the rest.
 - **Multipath** — duplicates traffic across WiFi, iPhone USB, and other interfaces concurrently. Fastest path wins; automatic failover
 - **Multiplexing** — multiple concurrent HTTP requests over a set of TLS tunnel connections
 - **Parallel tunnel sockets** — optional extra tunnel sockets plus single-flow upload/media routing keep normal traffic responsive
