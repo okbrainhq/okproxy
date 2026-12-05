@@ -28,6 +28,7 @@ class RealSocket extends EventEmitter {
     if (this.destroyed) return;
     const hello = this.config.getSession?.() || { clientSession: this.clientSession };
     const sock = connect({ host: this.config.serverHost, port: this.config.serverPort,
+      minVersion: 'TLSv1.3', ecdhCurve: 'X25519MLKEM768',
       key: readFileSync(this.config.clientKey), cert: readFileSync(this.config.clientCert),
       ca: readFileSync(this.config.caCert), rejectUnauthorized: true,
       ...(this.config.localAddress ? { localAddress: this.config.localAddress } : {}) });

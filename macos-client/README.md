@@ -13,6 +13,8 @@ The app manages fixed paths inside that state directory:
 - Node.js: `<state-dir>/node/bin/node`
 - Logs: `<state-dir>/logs/client.log` with rotation to `client.log.1` ... `client.log.4`
 
+The app runs the tunnel code from the managed repo. Update that checkout and restart the tunnel to apply the TLS 1.3 / X25519MLKEM768 requirement; replacing the app bundle alone is not sufficient. Run the [runtime check](../README.md) with the app’s configured Node executable.
+
 ## Features
 
 - **Setup tab**
