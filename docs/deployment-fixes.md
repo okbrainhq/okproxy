@@ -286,6 +286,37 @@ old test hid the bug by pre-creating the directory.
 with the cert/log directories before the plist is written, and the mocked test
 covers a fresh `HOME` without `~/Library`.
 
+## 14. Public certificates used ECDSA P-256 keys
+
+Caddy's default leaf key is P-256. Chrome (Dec 2026) strongly encourages moving
+server keys off P-256 and Let's Encrypt now recommends P-384, so both Caddyfile
+templates set `key_type p384` (validated with `caddy validate` before replacing
+`/etc/caddy/Caddyfile`).
+
+`key_type` only affects new keys; Caddy keeps serving cached certificates until
+renewal. After the reload, `migrate_caddy_cert_keys` therefore:
+
+- lists the registered domains (cert-bound: every name in the issued-domain
+  index that the local `caddy-ask` endpoint approves; classic: `$HOSTNAME`);
+- moves each stored certificate whose key is not P-384 (cert, key and metadata)
+  to a root-only backup under `<caddy data>/okproxy-key-backups/<timestamp>/`;
+- restarts Caddy once (a reload keeps the in-memory certificate cache);
+- performs a local TLS handshake per domain (SNI, `127.0.0.1:443`), which also
+  obtains certificates for registered names Caddy has not seen yet, and checks
+  that the served leaf matches the name and uses `secp384r1`.
+
+A domain that does not come back with a P-384 certificate gets its previous
+bundle restored, Caddy is restarted and one of the SHA-256 fingerprints recorded
+before the move must be served again over SNI (a successful restart alone does
+not count). That verified fallback, an unreadable index or an
+unreachable ask endpoint are warnings only. If recovery itself fails (restore
+error, Caddy does not restart, or the old certificate is not served) the deploy
+exits nonzero, `rollback_server_release` retries the restore and the backup
+directory is kept. Every move is recorded before it happens and a live bundle
+is only displaced once its backup exists, so the restore is safe to repeat
+after an interruption. Re-running the deploy is a no-op once every domain is
+P-384. Tests: `tests/deploy/test-caddy-key-migration.js`.
+
 ## Rollout and rollback requirements
 
 Trust material now moves through *staged -> validated release -> activated
