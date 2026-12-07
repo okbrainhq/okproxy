@@ -904,6 +904,7 @@ rollback_server_release() {
     SERVER_TRANSACTION=false
     local reason="$1" current_pointer
     echo "Error: $reason"
+    caddy_abort_key_migration
     echo "  unit: $SERVER_SERVICE_NAME ($SERVER_UNIT_PATH)"
     echo "  active process: $(sudo systemctl is-active "$SERVER_SERVICE_NAME" 2>/dev/null || true)"
     echo "  invocation now: ${NEW_INVOCATION:-<none>} (before restart: ${PREV_INVOCATION:-<none>})"
@@ -1143,6 +1144,462 @@ apply_firewall_rules() {
     # 7. Enable.
     $AS_ROOT ufw --force enable || return 1
     return 0
+}
+
+# ------------------------------------------------------ public TLS (Caddy)
+# Caddy obtains the public (ACME) certificates. Chrome and Let's Encrypt now
+# recommend ECDSA P-384 server keys instead of Caddy's P-256 default, so the
+# Caddyfile sets `key_type p384`. That option only applies to *new* keys: a
+# certificate Caddy already holds is reused until its normal renewal. The
+# migration below re-issues every registered domain whose current key is not
+# P-384, keeping the old certificate as a backup until the new one is served.
+CADDYFILE_PATH="${OKPROXY_CADDYFILE:-/etc/caddy/Caddyfile}"
+CADDY_DATA_DIR="${OKPROXY_CADDY_DATA_DIR:-/var/lib/caddy/.local/share/caddy}"
+CADDY_ASK_URL="${OKPROXY_CADDY_ASK_URL:-http://127.0.0.1:8080/_okproxy/caddy-ask}"
+CADDY_KEY_CURVE="secp384r1"
+CADDY_PROBE_ATTEMPTS="${OKPROXY_CADDY_PROBE_ATTEMPTS:-6}"
+CADDY_PROBE_DELAY="${OKPROXY_CADDY_PROBE_DELAY:-10}"
+# Set while old certificates sit in a backup; rollback restores them.
+CADDY_KEY_BACKUP_DIR=""
+CADDY_KEY_MOVED=""
+# "domain fingerprint" lines of the certificates that were moved aside.
+CADDY_KEY_PREV_FP=""
+
+render_caddyfile() {
+    # $1 = cert-bound mode (true|false), $2 = hostname (classic mode only)
+    if [ "$1" = true ]; then
+        cat <<'EOF'
+{
+    key_type p384
+    on_demand_tls {
+        ask http://127.0.0.1:8080/_okproxy/caddy-ask
+    }
+}
+
+:80 {
+    redir https://{host}{uri} permanent
+}
+
+:443 {
+    tls {
+        on_demand
+    }
+    request_body {
+        max_size 231MB
+    }
+    reverse_proxy 127.0.0.1:8080
+    header {
+        X-Content-Type-Options nosniff
+        X-Frame-Options DENY
+        Referrer-Policy strict-origin-when-cross-origin
+        Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+    }
+}
+EOF
+    else
+        cat <<EOF
+{
+    key_type p384
+}
+
+$2 {
+    request_body {
+        max_size 231MB
+    }
+    reverse_proxy 127.0.0.1:8080
+    header {
+        X-Content-Type-Options nosniff
+        X-Frame-Options DENY
+        Referrer-Policy strict-origin-when-cross-origin
+        Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+    }
+}
+EOF
+    fi
+}
+
+install_caddyfile() {
+    # Validate the new config before it replaces the active one.
+    # $1 = cert-bound mode, $2 = hostname
+    local tmp
+    tmp="$($AS_ROOT mktemp "$CADDYFILE_PATH.okproxy.XXXXXX")" || return 1
+    if ! render_caddyfile "$1" "$2" | $AS_ROOT tee "$tmp" > /dev/null \
+        || ! $AS_ROOT chmod 644 "$tmp" \
+        || ! $AS_ROOT caddy validate --config "$tmp" --adapter caddyfile; then
+        $AS_ROOT rm -f "$tmp"
+        echo "Error: generated Caddyfile failed validation; $CADDYFILE_PATH left unchanged."
+        return 1
+    fi
+    $AS_ROOT mv -f "$tmp" "$CADDYFILE_PATH" || return 1
+}
+
+caddy_valid_domain() {
+    [[ "$1" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$ ]] \
+        && [ "${#1}" -le 253 ]
+}
+
+caddy_registered_domains() {
+    # Print the domain names recorded in the issued-domain index, one per line.
+    # $1 = index path. A missing index prints nothing; an unreadable one fails.
+    local index="$1"
+    [ -n "$index" ] || return 0
+    $AS_ROOT test -e "$index" || return 0
+    $AS_ROOT cat "$index" | "${NODE_PATH:-node}" -e '
+        let raw = "";
+        process.stdin.on("data", (c) => { raw += c; });
+        process.stdin.on("end", () => {
+            const j = JSON.parse(raw);
+            const d = j && j.domains;
+            if (d === undefined) return;
+            if (!d || typeof d !== "object" || Array.isArray(d)) throw new Error("domains is not an object");
+            for (const name of Object.keys(d)) console.log(name.trim().toLowerCase().replace(/\.$/, ""));
+        });'
+}
+
+caddy_ask_status() {
+    # HTTP status of the okproxy on-demand TLS permission check (200 = allowed).
+    curl -sS -o /dev/null -w '%{http_code}' --max-time 10 \
+        "$CADDY_ASK_URL?domain=$1" 2>/dev/null || true
+}
+
+caddy_cert_curve() {
+    # Curve of the public key in the PEM certificate on stdin ("rsa"/"unknown" otherwise).
+    local text
+    text="$(openssl x509 -noout -pubkey 2>/dev/null | openssl pkey -pubin -noout -text 2>/dev/null || true)"
+    if [[ "$text" =~ ASN1\ OID:\ ([A-Za-z0-9_-]+) ]]; then
+        printf '%s\n' "${BASH_REMATCH[1]}"
+    elif [[ "$text" == *RSA* ]]; then
+        printf 'rsa\n'
+    else
+        printf 'unknown\n'
+    fi
+}
+
+caddy_served_cert() {
+    # PEM leaf certificate Caddy serves locally for SNI $1. A handshake for a
+    # registered but uncached name makes Caddy obtain its certificate.
+    timeout 60 openssl s_client -connect 127.0.0.1:443 -servername "$1" </dev/null 2>/dev/null \
+        | openssl x509 2>/dev/null
+}
+
+caddy_stored_certs() {
+    # Stored certificate files for domain $1 (one per ACME issuer).
+    $AS_ROOT find "$CADDY_DATA_DIR/certificates" -mindepth 3 -maxdepth 3 -type f \
+        -path "*/$1/$1.crt" 2>/dev/null || true
+}
+
+caddy_cert_fingerprint() {
+    # SHA-256 fingerprint (AB:CD:...) of the PEM certificate on stdin.
+    local out
+    out="$(openssl x509 -noout -fingerprint -sha256 2>/dev/null || true)"
+    printf '%s\n' "${out#*=}"
+}
+
+caddy_previous_fingerprints() {
+    # Recorded fingerprints of domain $1's moved certificates, "|"-separated.
+    printf '%s\n' "$CADDY_KEY_PREV_FP" | awk -v d="$1" '$1 == d { printf "%s%s", sep, $2; sep = "|" }'
+}
+
+caddy_verify_previous_certs() {
+    # After a fallback, every domain in $@ must serve one of its recorded
+    # previous certificates. A successful restart alone is not enough.
+    local domain fps result failed=0
+    for domain in "$@"; do
+        fps="$(caddy_previous_fingerprints "$domain")"
+        if [ -z "$fps" ]; then
+            echo "  ✗ $domain: no recorded previous certificate"
+            failed=1
+        elif result="$(caddy_probe_domain "$domain" "fp:$fps")"; then
+            echo "  ✓ $domain serves its previous certificate again"
+        else
+            echo "  ✗ $domain: previous certificate not served ($result)"
+            failed=1
+        fi
+    done
+    return "$failed"
+}
+
+caddy_moved_domains() {
+    printf '%s\n' "$CADDY_KEY_PREV_FP" | awk 'NF && !seen[$1]++ { print $1 }'
+}
+
+caddy_forget_moved() {
+    # Drop one issuer/domain entry from the pending-restore list.
+    local entry kept=""
+    for entry in $CADDY_KEY_MOVED; do
+        [ "$entry" = "$1" ] || kept="$kept $entry"
+    done
+    CADDY_KEY_MOVED="$kept"
+}
+
+caddy_restore_key_backups() {
+    # Put moved certificate bundles back. $@ = domains to restore (all if none).
+    # Safe to repeat: an entry whose backup does not exist (the move never
+    # happened, or it was already restored) leaves the live bundle untouched,
+    # and a live bundle is only displaced once its backup is confirmed present.
+    local entry issuer domain live backup aside n failed=0
+    [ -n "$CADDY_KEY_BACKUP_DIR" ] || return 0
+    for entry in $CADDY_KEY_MOVED; do
+        issuer="${entry%%/*}"
+        domain="${entry#*/}"
+        if [ $# -gt 0 ] && ! printf '%s\n' "$@" | grep -qxF "$domain"; then
+            continue
+        fi
+        live="$CADDY_DATA_DIR/certificates/$issuer/$domain"
+        backup="$CADDY_KEY_BACKUP_DIR/$issuer/$domain"
+        if ! $AS_ROOT test -f "$backup/$domain.crt"; then
+            if $AS_ROOT test -f "$live/$domain.crt"; then
+                caddy_forget_moved "$entry"     # nothing was moved (or already restored)
+            else
+                echo "  error: no certificate for $domain in $live or $backup"
+                failed=1
+            fi
+            continue
+        fi
+        if $AS_ROOT test -e "$live"; then
+            aside="$CADDY_KEY_BACKUP_DIR/failed/$issuer/$domain"
+            n=0
+            while $AS_ROOT test -e "$aside.$n"; do n=$((n + 1)); done
+            if ! $AS_ROOT mkdir -p -m 700 "$CADDY_KEY_BACKUP_DIR/failed/$issuer" \
+                || ! $AS_ROOT mv "$live" "$aside.$n"; then
+                echo "  error: could not move the new $domain bundle aside; backup kept at $backup"
+                failed=1
+                continue
+            fi
+        fi
+        if $AS_ROOT mv "$backup" "$live"; then
+            caddy_forget_moved "$entry"
+            echo "  restored previous certificate for $domain ($issuer)"
+        else
+            echo "  error: could not restore $domain; backup kept at $backup"
+            failed=1
+        fi
+    done
+    return "$failed"
+}
+
+caddy_probe_domain() {
+    # Handshake for $1 with bounded retries until the served leaf satisfies
+    # check $2: "p384" (matches the name, P-384 key) or "fp:<fp>|<fp>..."
+    # (the served leaf is one of the listed certificates).
+    # Prints a short description of the last served leaf.
+    local domain="$1" want="$2" attempt pem curve match fp
+    for ((attempt = 1; attempt <= CADDY_PROBE_ATTEMPTS; attempt++)); do
+        pem="$(caddy_served_cert "$domain" || true)"
+        curve=""
+        match=""
+        fp=""
+        if [ -n "$pem" ]; then
+            curve="$(printf '%s\n' "$pem" | caddy_cert_curve)"
+            match="$(printf '%s\n' "$pem" | openssl x509 -noout -checkhost "$domain" 2>/dev/null || true)"
+            fp="$(printf '%s\n' "$pem" | caddy_cert_fingerprint)"
+            case "$want" in
+                p384)
+                    if [ "$curve" = "$CADDY_KEY_CURVE" ] && [[ "$match" == *"does match"* ]]; then
+                        printf '%s\n' "$curve"
+                        return 0
+                    fi
+                    ;;
+                fp:*)
+                    if [ -n "$fp" ] && [[ "|${want#fp:}|" == *"|$fp|"* ]]; then
+                        printf '%s\n' "$curve"
+                        return 0
+                    fi
+                    ;;
+            esac
+        fi
+        if [ "$attempt" -lt "$CADDY_PROBE_ATTEMPTS" ]; then
+            sleep "$CADDY_PROBE_DELAY"
+        fi
+    done
+    if [ -z "$pem" ]; then
+        printf 'no certificate served\n'
+    else
+        printf '%s key%s\n' "$curve" "${match:+, $match}"
+    fi
+    return 1
+}
+
+caddy_abort_key_migration() {
+    # Restore every moved certificate bundle, restart Caddy and verify each
+    # domain serves its previous certificate. Used by error paths and
+    # rollback_server_release; safe to call repeatedly. State (and the backup)
+    # is only cleared once recovery is verified.
+    [ -n "$CADDY_KEY_BACKUP_DIR" ] || return 0
+    local failed=0 domains entry
+    # Every domain that was (or was about to be) moved must be verified.
+    domains="$(caddy_moved_domains; for entry in $CADDY_KEY_MOVED; do printf '%s\n' "${entry#*/}"; done)"
+    domains="$(printf '%s\n' "$domains" | awk 'NF && !seen[$1]++')"
+    echo "Restoring Caddy certificates moved for P-384 re-issuance..."
+    caddy_restore_key_backups || failed=1
+    if ! $AS_ROOT systemctl restart caddy; then
+        echo "  error: Caddy did not restart"
+        failed=1
+    fi
+    if [ "$failed" -eq 0 ]; then
+        # shellcheck disable=SC2086
+        caddy_verify_previous_certs $domains || failed=1
+    fi
+    if [ "$failed" -ne 0 ]; then
+        echo "  error: Caddy recovery incomplete; backups kept in $CADDY_KEY_BACKUP_DIR"
+        return 1
+    fi
+    CADDY_KEY_BACKUP_DIR=""
+    CADDY_KEY_MOVED=""
+    CADDY_KEY_PREV_FP=""
+}
+
+migrate_caddy_cert_keys() {
+    # Make every registered domain serve a P-384 certificate.
+    # $1 = cert-bound mode, $2 = hostname, $3 = issued-domain index path.
+    # Returns 0 = every domain serves P-384;
+    #         1 = some domains not migrated, previous certificates verified in
+    #             service (warning only);
+    #         2 = recovery failed: Caddy may be down or serving the wrong
+    #             certificate. Backups stay in $CADDY_KEY_BACKUP_DIR.
+    local cert_bound="$1" hostname="$2" index="$3"
+    local names domain status file issuer curve result entry
+    local candidates="" to_migrate="" failed="" restore="" fallback_bad=""
+
+    if ! command -v openssl > /dev/null 2>&1; then
+        echo "Warning: openssl not found; skipping the P-384 certificate check."
+        return 1
+    fi
+
+    echo "Checking public certificate keys (target: ECDSA P-384)..."
+    if [ "$cert_bound" = true ]; then
+        if ! names="$(caddy_registered_domains "$index")"; then
+            echo "Warning: issued-domain index $index is unreadable; certificates left unchanged."
+            return 1
+        fi
+        for domain in $names; do
+            if ! caddy_valid_domain "$domain"; then
+                echo "  skip $domain: not a valid DNS name"
+                continue
+            fi
+            status="$(caddy_ask_status "$domain")"
+            case "$status" in
+                200) candidates="$candidates $domain" ;;
+                404) echo "  skip $domain: not allowed by okproxy (revoked or expired)" ;;
+                *)
+                    echo "Warning: okproxy on-demand TLS check unavailable (HTTP ${status:-none}); certificates left unchanged."
+                    return 1
+                    ;;
+            esac
+        done
+    else
+        candidates=" $hostname"
+    fi
+
+    if [ -z "$candidates" ]; then
+        echo "  no registered domains; new certificates will use P-384."
+        return 0
+    fi
+
+    # Move non-P-384 bundles (cert, key and metadata) into a root-only backup.
+    # Each move is recorded *before* it happens so an interrupted run can
+    # always be restored by caddy_restore_key_backups.
+    for domain in $candidates; do
+        while IFS= read -r file; do
+            [ -n "$file" ] || continue
+            curve="$($AS_ROOT cat "$file" | caddy_cert_curve)"
+            [ "$curve" = "$CADDY_KEY_CURVE" ] && continue
+            issuer="$(basename "$(dirname "$(dirname "$file")")")"
+            if [ -z "$CADDY_KEY_BACKUP_DIR" ]; then
+                CADDY_KEY_BACKUP_DIR="$CADDY_DATA_DIR/okproxy-key-backups/$(date -u +%Y%m%dT%H%M%SZ)-$$"
+                if ! $AS_ROOT mkdir -p -m 700 "$CADDY_KEY_BACKUP_DIR"; then
+                    CADDY_KEY_BACKUP_DIR=""
+                    echo "Warning: could not create a certificate backup; certificates left unchanged."
+                    return 1
+                fi
+            fi
+            entry="$issuer/$domain"
+            CADDY_KEY_PREV_FP="$CADDY_KEY_PREV_FP
+$domain $($AS_ROOT cat "$file" | caddy_cert_fingerprint)"
+            CADDY_KEY_MOVED="$CADDY_KEY_MOVED $entry"
+            if ! $AS_ROOT mkdir -p -m 700 "$CADDY_KEY_BACKUP_DIR/$issuer" \
+                || $AS_ROOT test -e "$CADDY_KEY_BACKUP_DIR/$entry" \
+                || ! $AS_ROOT mv "$(dirname "$file")" "$CADDY_KEY_BACKUP_DIR/$entry"; then
+                echo "Warning: could not back up the $domain certificate."
+                caddy_abort_key_migration || return 2
+                return 1
+            fi
+            echo "  $domain: $curve key ($issuer) -> re-issuing with P-384"
+            case " $to_migrate " in *" $domain "*) ;; *) to_migrate="$to_migrate $domain" ;; esac
+        done <<< "$(caddy_stored_certs "$domain")"
+    done
+
+    # Caddy keeps loaded certificates in memory across reloads; only a restart
+    # makes it drop the old keys.
+    if [ -n "$to_migrate" ]; then
+        echo "Restarting Caddy to obtain P-384 certificates..."
+        if ! $AS_ROOT systemctl restart caddy; then
+            echo "Warning: Caddy did not restart."
+            caddy_abort_key_migration || return 2
+            return 1
+        fi
+    fi
+
+    # Probe every registered domain locally: this also obtains certificates for
+    # domains Caddy has not seen yet, and verifies what is actually served.
+    for domain in $candidates; do
+        if result="$(caddy_probe_domain "$domain" p384)"; then
+            echo "  ✓ $domain serves a P-384 certificate"
+        else
+            echo "  ✗ $domain: $result"
+            failed="$failed $domain"
+            case " $to_migrate " in *" $domain "*) restore="$restore $domain" ;; esac
+        fi
+    done
+
+    if [ -n "$restore" ]; then
+        echo "Warning: P-384 re-issuance failed for:$restore. Restoring their previous certificates..."
+        # shellcheck disable=SC2086
+        caddy_restore_key_backups $restore || fallback_bad="restore"
+        if ! $AS_ROOT systemctl restart caddy; then
+            echo "  error: Caddy did not restart"
+            fallback_bad="restart"
+        fi
+        if [ -z "$fallback_bad" ]; then
+            # The fallback only counts once Caddy serves a recorded previous
+            # certificate for every restored domain.
+            # shellcheck disable=SC2086
+            caddy_verify_previous_certs $restore || fallback_bad="verify"
+        fi
+    fi
+
+    if [ -n "$fallback_bad" ]; then
+        echo "Error: Caddy recovery failed; backups kept in $CADDY_KEY_BACKUP_DIR"
+        return 2
+    fi
+    if [ -n "$CADDY_KEY_BACKUP_DIR" ]; then
+        echo "  previous certificates kept in $CADDY_KEY_BACKUP_DIR"
+    fi
+    CADDY_KEY_BACKUP_DIR=""
+    CADDY_KEY_MOVED=""
+    CADDY_KEY_PREV_FP=""
+    [ -z "$failed" ] || return 1
+}
+
+configure_caddy() {
+    # Install the Caddyfile and move registered domains to P-384 keys.
+    # Fails only when Caddy is left unusable; an incomplete key rotation with
+    # the previous certificates verified in service is a warning.
+    # $1 = cert-bound mode, $2 = hostname, $3 = issued-domain index path.
+    local rc=0
+    echo "Configuring Caddy for $2..."
+    install_caddyfile "$1" "$2" || return 1
+    echo "Reloading Caddy..."
+    $AS_ROOT systemctl reload caddy || return 1
+    migrate_caddy_cert_keys "$1" "$2" "$3" || rc=$?
+    case "$rc" in
+        0) ;;
+        1) echo "Warning: not every domain serves a P-384 certificate yet; the rest switch at their next renewal." ;;
+        *)
+            echo "Error: Caddy could not be restored after the P-384 key rotation."
+            return 1
+            ;;
+    esac
 }
 
 if [ "${OKPROXY_DEPLOY_SOURCE_ONLY:-0}" = "1" ]; then
@@ -1506,12 +1963,16 @@ if [ "$DEV_MODE" = false ]; then
     fix_cert_permissions
 
     SERVER_MODE_OPTS=""
+    ISSUED_DOMAIN_INDEX=""
     if [ "$CERT_BOUND_DOMAINS" = true ]; then
         SERVER_MODE_OPTS="--cert-bound-domains --http-host 127.0.0.1"
         if [ -f "$CA_DIR/issued-domains.json" ]; then
-            SERVER_MODE_OPTS="$SERVER_MODE_OPTS --issued-domain-index $CA_DIR/issued-domains.json"
+            ISSUED_DOMAIN_INDEX="$CA_DIR/issued-domains.json"
         elif [ -f "$APP_DIR/.ca/issued-domains.json" ]; then
-            SERVER_MODE_OPTS="$SERVER_MODE_OPTS --issued-domain-index $APP_DIR/.ca/issued-domains.json"
+            ISSUED_DOMAIN_INDEX="$APP_DIR/.ca/issued-domains.json"
+        fi
+        if [ -n "$ISSUED_DOMAIN_INDEX" ]; then
+            SERVER_MODE_OPTS="$SERVER_MODE_OPTS --issued-domain-index $ISSUED_DOMAIN_INDEX"
         fi
     fi
 
@@ -1527,54 +1988,13 @@ if [ "$DEV_MODE" = false ]; then
     # the previous complete state instead of leaving a server that never came up.
     deploy_server_unit
 
-    # 8. Setup Caddyfile
-    echo "Configuring Caddy for $HOSTNAME..."
-    if [ "$CERT_BOUND_DOMAINS" = true ]; then
-        sudo tee /etc/caddy/Caddyfile > /dev/null <<EOF
-{
-    on_demand_tls {
-        ask http://127.0.0.1:8080/_okproxy/caddy-ask
-    }
-}
-
-:80 {
-    redir https://{host}{uri} permanent
-}
-
-:443 {
-    tls {
-        on_demand
-    }
-    request_body {
-        max_size 231MB
-    }
-    reverse_proxy 127.0.0.1:8080
-    header {
-        X-Content-Type-Options nosniff
-        X-Frame-Options DENY
-        Referrer-Policy strict-origin-when-cross-origin
-        Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
-    }
-}
-EOF
-    else
-        sudo tee /etc/caddy/Caddyfile > /dev/null <<EOF
-$HOSTNAME {
-    request_body {
-        max_size 231MB
-    }
-    reverse_proxy 127.0.0.1:8080
-    header {
-        X-Content-Type-Options nosniff
-        X-Frame-Options DENY
-        Referrer-Policy strict-origin-when-cross-origin
-        Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
-    }
-}
-EOF
+    # 8. Setup Caddyfile (public certificates use ECDSA P-384 keys). Existing
+    #    P-256 certificates are not replaced by a reload, so registered domains
+    #    are re-issued here. A rotation that falls back to the verified previous
+    #    certificates is only a warning; Caddy left unusable fails the deploy.
+    if ! configure_caddy "$CERT_BOUND_DOMAINS" "$HOSTNAME" "$ISSUED_DOMAIN_INDEX"; then
+        exit 1
     fi
-    echo "Reloading Caddy..."
-    sudo systemctl reload caddy
 
     # 9. SSH authentication hardening: deliberately NOT automated
     #
