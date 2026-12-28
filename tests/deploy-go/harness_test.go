@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -30,7 +31,11 @@ func TestMain(m *testing.M) {
 	if os.Getenv("DEPLOY_TEST_CHILD") == "" {
 		os.Exit(runAsInit())
 	}
-	os.Exit(m.Run())
+	code := m.Run()
+	if realDir != "" {
+		os.RemoveAll(realDir)
+	}
+	os.Exit(code)
 }
 
 // runAsInit runs the tests in a child and collects every process that the
@@ -112,7 +117,7 @@ func newSandbox(t *testing.T) *sandbox {
 			t.Logf("calls:\n%s", s.calls())
 		}
 		s.change(func(st *state) {
-			for _, pid := range append(st.Apps, st.DeployPID, st.JobRunner) {
+			for _, pid := range slices.Concat(st.Apps, slices.Collect(maps.Values(st.Runners)), []int{st.DeployPID, st.JobRunner}) {
 				if pid > 1 {
 					syscall.Kill(-pid, syscall.SIGKILL)
 				}

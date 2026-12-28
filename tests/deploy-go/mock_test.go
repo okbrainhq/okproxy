@@ -24,7 +24,7 @@ var mocks map[string]func(args []string) int
 
 func init() {
 	mocks = map[string]func([]string) int{
-		"ssh": ssh, "scp": scp, "sudo": sudo, "systemctl": systemctl, "deploy-runner": deployRunner,
+		"ssh": ssh, "scp": scp, "sudo": sudo, "systemctl": systemctl, "deploy-runner": deployRunner, "unit-runner": unitRunner,
 		"okproxy-mock": okproxy, "curl": curl, "ufw": ufw, "ss": ss, "sshd": sshd, "runuser": runuser,
 		"install": install, "mv": move, "sleep": sleep, "uname": uname, "loginctl": quiet("loginctl"),
 		"useradd": quiet("useradd"), "chown": quiet("chown"), "restorecon": quiet("restorecon"),
@@ -46,6 +46,9 @@ type state struct {
 	UFWRules  []string
 	UFWDeny   bool
 
+	Real    bool           // units and curl run for real, see real_test.go
+	Runners map[string]int // unit to the process that runs it
+
 	DeployPID int
 	Imported  string // argument of --import-caddy
 
@@ -61,7 +64,7 @@ func newState(dir string) state {
 	return state{
 		Dir:    dir,
 		Active: map[string]bool{}, Enabled: map[string]bool{}, Loaded: map[string]string{}, Running: map[string][]string{},
-		Faults: map[string]int{}, Clients: map[string]string{}, System: "Linux",
+		Faults: map[string]int{}, Clients: map[string]string{}, Runners: map[string]int{}, System: "Linux",
 	}
 }
 
@@ -366,6 +369,9 @@ func (st *state) start(unit string) bool {
 	if _, err := os.Stat(args[0]); err != nil {
 		return false
 	}
+	if st.Real {
+		return st.launch(unit, text)
+	}
 	for other, active := range st.Active {
 		if active && other != unit {
 			for _, p := range ports(other, st.Running[other]) {
@@ -391,6 +397,9 @@ func systemctl(args []string) int {
 	}
 	code := 0
 	use(func(st *state) {
+		if st.Real && !strings.HasSuffix(unit, "-deploy") {
+			st.Active[unit] = alive(st.Runners[unit])
+		}
 		has := func() {
 			if st.unitFile(unit) == "" {
 				code = 4
@@ -421,13 +430,13 @@ func systemctl(args []string) int {
 			st.Enabled[unit] = command == "enable"
 			if slices.Contains(args, "--now") {
 				if command == "disable" {
-					st.Active[unit] = false
+					st.stop(unit)
 				} else if !st.start(unit) {
 					code = 1
 				}
 			}
 		case "stop":
-			st.Active[unit] = false
+			st.stop(unit)
 		case "start":
 			if !strings.HasSuffix(unit, "-deploy") {
 				if !st.start(unit) {
@@ -446,6 +455,77 @@ func systemctl(args []string) int {
 		}
 	})
 	return code
+}
+
+func (st *state) stop(unit string) {
+	if pid := st.Runners[unit]; st.Real && alive(pid) {
+		syscall.Kill(pid, syscall.SIGTERM)
+		for alive(pid) {
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	st.Active[unit] = false
+}
+
+func (st *state) launch(unit, text string) bool {
+	run := st.Dir + "/root/run"
+	if directive(text, "WantedBy") == "default.target" {
+		run = os.Getenv("XDG_RUNTIME_DIR")
+	}
+	log, err := os.OpenFile(st.Dir+"/"+unit+".log", os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		panic(err)
+	}
+	defer log.Close()
+	cmd := detached("unit-runner", text, run)
+	cmd.Stdout, cmd.Stderr = log, log
+	if err := cmd.Start(); err != nil {
+		panic(err)
+	}
+	st.Active[unit], st.Runners[unit] = true, cmd.Process.Pid
+	return true
+}
+
+// unitRunner is systemd for one unit, as far as the scripts depend on it: the
+// runtime directory, the restarts and the exit code that prevents them.
+func unitRunner(args []string) int {
+	unit := args[0]
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, syscall.SIGTERM)
+	if name := directive(unit, "RuntimeDirectory"); name != "" {
+		dir := args[1] + "/" + name
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			panic(err)
+		}
+		defer os.RemoveAll(dir)
+	}
+	for {
+		w := words(directive(unit, "ExecStart"))
+		cmd := exec.Command(w[0], w[1:]...)
+		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+		if err := cmd.Start(); err != nil {
+			panic(err)
+		}
+		ended := make(chan struct{})
+		go func() { cmd.Wait(); close(ended) }()
+		select {
+		case <-stop:
+			cmd.Process.Signal(syscall.SIGTERM)
+			<-ended
+			return 0
+		case <-ended:
+		}
+		code := cmd.ProcessState.ExitCode()
+		fmt.Println("unit-runner: exit code", code)
+		if slices.Contains(strings.Fields(directive(unit, "RestartPreventExitStatus")), fmt.Sprint(code)) {
+			return 0
+		}
+		select {
+		case <-stop:
+			return 0
+		case <-time.After(200 * time.Millisecond): // RestartSec, but faster
+		}
+	}
 }
 
 // deployRunner is systemd for the deployment unit: ExecStopPost runs however
@@ -595,6 +675,10 @@ func okproxyStatus(args []string) int {
 
 func curl(args []string) int {
 	record("curl", args)
+	real := false
+	if use(func(st *state) { real = st.Real }); real {
+		return execute("/usr/bin/curl", args...)
+	}
 	url := args[len(args)-1]
 	code := "000"
 	use(func(st *state) {
