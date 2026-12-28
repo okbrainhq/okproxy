@@ -1,0 +1,160 @@
+# The tunnel client (Go)
+
+`okproxy client` connects to your okproxy server and answers the requests for
+your domains from a program on this computer or in its network. It runs on Linux
+and macOS and needs nothing but the `okproxy` binary and an identity file.
+
+## Get an identity
+
+An identity file (`*.okproxy`) holds the keys of one client, the domains it may
+serve, the server address and the keys of the server. Make it where your CA is:
+
+```
+okproxy ca issue-client --name laptop --domain app.example.com --server tunnel.example.com:9443
+okproxy ca export --install registry.json     # then put this file on the server
+```
+
+Copy `laptop.okproxy` to the client. It is a private key: keep its mode at 0600.
+The client refuses files that others can read.
+
+- It is valid for one year. A new file for the same name (`--replace`) takes its
+  place; restart the client with it.
+- If the server gets new keys, clients need new files. If only its certificates
+  are renewed, they do not.
+
+## Run it
+
+```
+okproxy client --identity laptop.okproxy --target localhost:3000
+```
+
+It keeps the tunnel up until you stop it, and connects again by itself after
+lost connections, sleep and network changes. `okproxy app` is the same client
+with a web page.
+
+| Option | Meaning |
+|---|---|
+| `--identity FILE` | identity file; required |
+| `--target HOST:PORT` | local HTTP service; required. IPv6: `[::1]:3000` |
+| `--server HOST:PORT` | other address for the server. Its certificate must contain this name |
+| `--domain NAME` | serve only this domain of the identity; can be repeated |
+| `--preserve-host` | send the public host name to the target. Otherwise it sees `Host: HOST:PORT` of `--target` |
+| `--target-timeout T` | time for the target to answer after a request is complete (30 s) |
+| `--target-keepalive-timeout T` | how long idle connections to the target are kept (1 h) |
+| `--multipath` | connect over every network interface, see below |
+| `--parallel-sockets N` | connections, with `--multipath` per interface: 1 to 32 (1) |
+| `--owner NAME` | name shown to another program that wants the same identity |
+| `--lock-dir DIR` | place of the lock (`~/.okproxy-locks`) |
+| `--status-fd N`, `--status-file FILE` | status for other programs, see below |
+| `--exit-on-stdin-eof` | stop when standard input ends |
+
+`T` is a number of milliseconds or a duration such as `30s`. `0` means no limit.
+
+The target gets `X-Forwarded-For`, `-Host` and `-Proto`. Values that a browser
+sends under these names are dropped, and so are `Origin` and `Referer`, except
+for WebSockets.
+
+**One client per identity.** A second client with the same identity on this
+computer, also a copy or a renewed file, stops with exit code 3 and says which
+program is running. On another computer, the server refuses it.
+
+## Linux
+
+As a systemd user service, `~/.config/systemd/user/okproxy.service`:
+
+```
+[Service]
+ExecStart=%h/bin/okproxy client --identity %h/laptop.okproxy --target localhost:3000
+Restart=on-failure
+RestartPreventExitStatus=2 3
+
+[Install]
+WantedBy=default.target
+```
+
+```
+systemctl --user enable --now okproxy
+loginctl enable-linger        # keep it running without a login
+journalctl --user -u okproxy
+```
+
+In a hardened system service the home directory may be read-only. Then set
+`--lock-dir` to a directory that the service can write to.
+
+## macOS
+
+Use the menu bar app, or run the command in a terminal. While the Mac sleeps the
+tunnel is down; after waking up it is back within a few seconds. To keep a Mac
+awake: `caffeinate -i okproxy client …`.
+
+## Multipath
+
+`--multipath` opens connections over every interface that reaches the server,
+such as Wi-Fi and Ethernet, and each has its own source address. Every frame
+goes over all of them and the fastest copy wins, so a slow or jumpy network
+matters less. Media, range requests and large binary uploads use one connection
+each, to save bandwidth.
+
+- If an interface disappears, open requests are cut off once and the client
+  connects again over the others, usually within a second. If an interface goes
+  silent without disappearing, that takes about ten seconds.
+- Only IPv4 is used. VPN, bridge and other virtual interfaces of macOS are left out.
+- `--parallel-sockets` helps against packet loss on one interface, also without
+  `--multipath`. There are at most 64 connections in total.
+
+## Status for other programs
+
+`--status-fd 3` writes JSON lines to file descriptor 3. The first line is
+
+```
+{"v":1,"version":"1.2.3"}
+```
+
+and each further line is a complete status: at once when the state, the error or
+a connection changes, and at most every 2 seconds for the counters.
+
+```
+{"v":1,"state":"connected","since":"…","reconnects":0,"server":"tunnel.example.com:9443",
+ "target":"localhost:3000","name":"laptop","domains":["app.example.com"],"certExpires":"…",
+ "lanes":[{"name":"default","state":"connected","since":"…","rttMs":21.4}],
+ "activeStreams":2,"bytesIn":1200,"bytesOut":54000}
+```
+
+- `state` is `connecting`, `connected`, `reconnecting`, `stopped` or `failed`.
+  The last line has one of the last two.
+- `error` says why there is no connection. The client goes on trying: every
+  3 seconds after network errors, and up to every minute if the server refuses
+  the identity.
+- `--status-file FILE` keeps the same object in a file (mode 0600, replaced
+  atomically). It is not rewritten for the counters alone. After a crash it
+  still shows the last status.
+
+A program that starts the client as a child should also pass
+`--exit-on-stdin-eof` and hold a pipe to its standard input. The client then
+stops when that program ends, however it ends. Do not use this option with
+`/dev/null` as input.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | stopped by SIGTERM, SIGINT, SIGHUP or the end of standard input |
+| 1 | any other error |
+| 2 | wrong options, or an identity that is unusable or expired |
+| 3 | the identity is in use on this computer |
+
+The log goes to standard error. It contains paths of failed requests, but no
+query strings and no keys.
+
+## If it does not connect
+
+| Message | What to do |
+|---|---|
+| `the server refused this identity: unknown to the server` | install the newest `registry.json` on the server |
+| `… revoked`, `the identity has expired` | ask for a new identity file |
+| `… domain-active` | another client serves this domain; stop it there |
+| `session-active` | the server still holds the last connection; clears up within half a minute, unless another computer uses this identity |
+| `the server does not have the keys in this identity file` | the server got new keys and you need a new file. If nobody changed them, do not continue: this may not be your server |
+| `the server certificate is not valid at this time` | check the clock of this computer, then renew the certificates of the server |
+| `cannot connect: …` | network, address or firewall |
+
+The browser shows 502 if the target does not accept connections, and 504 if it
+does not answer in time.

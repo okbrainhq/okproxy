@@ -233,6 +233,27 @@ func TestResponse(t *testing.T) {
 	}
 }
 
+// These answers have no body, whatever their headers say.
+func TestAnswerWithoutBody(t *testing.T) {
+	r := tunnel(t, nil, func(w http.ResponseWriter, q *http.Request) {
+		w.Header().Set("ETag", `"1"`)
+		switch q.URL.Path {
+		case "/204":
+			w.WriteHeader(204)
+		case "/304":
+			w.WriteHeader(304)
+		default:
+			w.Header().Set("Content-Length", "1000")
+		}
+	})
+	for path, want := range map[string]int{"/": 200, "/204": 204, "/304": 304} {
+		resp := r.do(request1{Method: "HEAD", Path: path}, nil)
+		if resp.Status != want || len(resp.Body) != 0 || resp.Headers["etag"] == nil || resp.Headers["content-length"] != nil {
+			t.Errorf("%s: %+v", path, resp)
+		}
+	}
+}
+
 // The request to the target starts with the first DATA or the FIN.
 func TestRequestStart(t *testing.T) {
 	type start struct {
@@ -812,8 +833,14 @@ func TestSessionReset(t *testing.T) {
 
 func TestNoGoroutineLeaks(t *testing.T) {
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
-		if q.URL.Path == "/hang" {
+		switch q.URL.Path {
+		case "/hang":
 			<-q.Context().Done()
+		case "/ws":
+			c, _, _ := http.NewResponseController(w).Hijack()
+			defer c.Close()
+			io.WriteString(c, accept101+"\r\n")
+			io.Copy(io.Discard, c)
 		}
 	}))
 	defer target.Close()
@@ -825,8 +852,9 @@ func TestNoGoroutineLeaks(t *testing.T) {
 			r.do(request1{Method: "POST", Path: "/"}, strings.NewReader("x"))
 			fin(t, r.Open(request1{Path: "/hang"}))
 			r.Open(request1{Method: "POST", Path: "/never-finished"})
+			upgraded(t, r.Open(request1{Path: "/ws", Protocol: "websocket", Headers: map[string]any{"connection": "Upgrade", "upgrade": "websocket"}}))
 		}
-		eventually(t, "requests run", func() bool { return r.c.Status().ActiveStreams == 20 })
+		eventually(t, "requests run", func() bool { return r.c.Status().ActiveStreams == 30 })
 		r.end()
 		if st := r.c.Status(); st.ActiveStreams != 0 {
 			t.Fatalf("%+v", st)
