@@ -653,7 +653,7 @@ func TestManyRequests(t *testing.T) {
 // response fills the buffers of the session and ends it.
 func TestSlowReader(t *testing.T) {
 	t.Parallel()
-	const size = 64 << 20
+	const size = 24 << 20 // more than all buffers on the way
 	test := func(t *testing.T, s *site, legacy bool) {
 		block := strings.Repeat("x", 1<<20)
 		handle := func(c *call) {

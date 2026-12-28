@@ -218,8 +218,8 @@ install_identity() {
         return 0
     fi
     text=$(okp ca inspect new.okproxy) || die "the server identity is damaged"
-    printf '%s\n' "$text" | grep -Eq '^ *role +server$' || die "this is not a server identity"
-    ! printf '%s\n' "$text" | grep -q EXPIRED || die "the server identity has expired"
+    grep -Eq '^ *role +server$' <<<"$text" || die "this is not a server identity"
+    ! grep -q EXPIRED <<<"$text" || die "the server identity has expired"
     NEW_IDENTITY=$IDENTITY.new
     run install -m 600 -o okproxy -g okproxy new.okproxy "$NEW_IDENTITY"
     say "New server identity"
@@ -371,7 +371,7 @@ do_registry() {
     new=$(generation "$REGISTRY")
     for _ in 1 2 3 4 5 6 7 8 9 10; do
         if text=$("$RELEASE/bin/okproxy" status --status-file "$STATUS_FILE") &&
-            printf '%s\n' "$text" | grep -qx "generation $new"; then
+            grep -qx "generation $new" <<<"$text"; then
             say "The server uses generation $new now."
             return 0
         fi
@@ -391,7 +391,7 @@ do_end_legacy() {
     require_stage legacy ""
     RELEASE=$(current_release)
     text=$(expected_sessions) || die "not all EXPECT_SESSIONS are connected; nothing was changed"
-    if printf '%s\n' "$text" | grep '^session legacy:'; then
+    if grep '^session legacy:' <<<"$text"; then
         die "the old clients above are still connected and would be cut off"
     fi
     before_change proxy

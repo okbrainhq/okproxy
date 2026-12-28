@@ -134,8 +134,8 @@ prepare_files() {
         return 0
     fi
     text=$(okp ca inspect new.okproxy) || die "the identity is damaged"
-    printf '%s\n' "$text" | grep -Eq '^ *role +client$' || die "this is not a client identity"
-    ! printf '%s\n' "$text" | grep -q EXPIRED || die "the identity has expired"
+    grep -Eq '^ *role +client$' <<<"$text" || die "this is not a client identity"
+    ! grep -q EXPIRED <<<"$text" || die "the identity has expired"
     NEW_IDENTITY=$IDENTITY.new
     run install -m 600 ${OWNER:+-o "$OWNER" -g "$OWNER"} new.okproxy "$NEW_IDENTITY"
 }

@@ -77,7 +77,7 @@ verify_bundle() {
   test "$(/usr/libexec/PlistBuddy -c 'Print :LSUIElement' "$plist")" = "true"
 
   # Verify CGO_ENABLED=0 and version stamp on embedded Go binary.
-  go version -m "$go_bin" | grep -q 'CGO_ENABLED=0'
+  grep -q 'CGO_ENABLED=0' <<<"$(go version -m "$go_bin")"
   local ver_out
   ver_out="$("$go_bin" version)"
   [[ "$ver_out" == okproxy\ * ]]

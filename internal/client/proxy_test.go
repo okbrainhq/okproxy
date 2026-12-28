@@ -900,6 +900,11 @@ func TestSessionReset(t *testing.T) {
 				t.Fatalf("%+v, %v", s, sess.Err())
 			}
 		}
+		// Two quick requests can leave two kept connections. Start again with a
+		// session that has one, like before.
+		r.Drop()
+		r.Lanes(2)
+		r.do(request1{Path: "/new"}, nil)
 	})
 }
 

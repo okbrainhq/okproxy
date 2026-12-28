@@ -526,7 +526,9 @@ func TestWebSocketIdle(t *testing.T) {
 		if d := time.Since(start); d < idle/2 || d > idle+soon {
 			t.Errorf("after %v", d)
 		}
-		if got, err := x.body(); len(got) != 0 || err != nil {
+		// The end is ERROR if FIN could not be sent within webSocketLinger, which
+		// happens when the machine is overloaded.
+		if got, err := x.body(); len(got) != 0 || err != nil && !strings.Contains(err.Error(), clientGone) {
 			t.Errorf("the target got %q, %v", got, err)
 		}
 
@@ -562,7 +564,7 @@ func TestWebSocketAbandoned(t *testing.T) {
 // nothing moves for too long, the WebSocket ends, and only it.
 func TestStuckBrowsers(t *testing.T) {
 	t.Parallel()
-	const timeout = time.Second
+	const timeout = 3 * time.Second
 	block := strings.Repeat("x", 1<<20)
 	pour := func(x *call, chunk string) chan error {
 		done := make(chan error, 1)

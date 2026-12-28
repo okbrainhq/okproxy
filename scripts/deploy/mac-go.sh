@@ -85,9 +85,9 @@ start_app() {
 check_identity() {
     local text
     text=$("$2" ca inspect "$1") || die "the identity file is damaged: $1"
-    printf '%s\n' "$text" | grep -Eq '^ *role +client$' || die "this is not a client identity: $1"
-    ! printf '%s\n' "$text" | grep -q EXPIRED || die "the identity has expired: $1"
-    printf '%s\n' "$text" | grep -E '^ *domains ' | tr ', ' '\n\n' | grep -qxF "$3" ||
+    grep -Eq '^ *role +client$' <<<"$text" || die "this is not a client identity: $1"
+    ! grep -q EXPIRED <<<"$text" || die "the identity has expired: $1"
+    grep -qxF "$3" <<<"$(grep -E '^ *domains ' <<<"$text" | tr ', ' '\n\n')" ||
         die "the identity does not include $3: $1"
 }
 
