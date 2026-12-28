@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/okbrainhq/okproxy/internal/wire"
+	"github.com/okbrainhq/okproxy/internal/wire/wiretest"
 )
 
 // wsFrame builds a WebSocket frame. The mask is all zeros, so the payload can be
@@ -206,6 +207,22 @@ func TestWebSocketFrames(t *testing.T) {
 			}
 		}
 	})
+}
+
+// The idle timer, a stop of the server and the target can all want to close.
+func TestNothingFollowsACloseFrame(t *testing.T) {
+	a, b := wiretest.Pair(t)
+	ws := &webSocket{conn: a, idle: time.Second}
+	if err := ws.write(goingAway, true); err != nil {
+		t.Fatal(err)
+	}
+	if ws.write([]byte("x"), false) == nil || ws.write(goingAway, true) == nil {
+		t.Error("a second write succeeded")
+	}
+	a.Close()
+	if got, err := io.ReadAll(b); string(got) != string(goingAway) || err != nil {
+		t.Errorf("%q, %v", got, err)
+	}
 }
 
 func TestFrameLen(t *testing.T) {
@@ -580,10 +597,10 @@ func TestStuckBrowsers(t *testing.T) {
 		if err := <-done; err == nil {
 			t.Error("no error")
 		}
+		s.eventually("the request is over", func() bool { return s.session(id).ActiveStreams == 0 })
 		if _, err := io.Copy(io.Discard, res.Body); err == nil {
 			t.Error("the response ended as if it were complete")
 		}
-		s.eventually("the request is over", func() bool { return s.session(id).ActiveStreams == 0 })
 
 		_, x = s.openWebSocket(c)
 		done = pour(x, wsFrame(2, false, block))

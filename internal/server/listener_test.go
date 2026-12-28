@@ -223,6 +223,21 @@ func TestRefusals(t *testing.T) {
 		t.Errorf("%d sessions after refusals", n)
 	}
 
+	// The answer arrives even if the client is already sending more. Closing with
+	// unread input would reset the connection.
+	for range 10 {
+		lane := s.dial(revoked)
+		lane.Send(jsonFrame(wire.TypeInit, 0, 0, helloInit(wire.NewNonce(), "x")))
+		for range 20 {
+			lane.Send(wire.Frame{Type: wire.TypeData, Stream: 1, Seq: 1, Payload: make([]byte, 10000)})
+		}
+		time.Sleep(20 * time.Millisecond)
+		var r initReply
+		if err := readInit(lane, &r); err != nil || r.Error != refusedRevoked {
+			t.Fatal(r, err)
+		}
+	}
+
 	// Lanes of one session must agree with each other.
 	nonce := wire.NewNonce()
 	if got := try(s.dial(id), helloInit(nonce, "x", domain)); got != "" {

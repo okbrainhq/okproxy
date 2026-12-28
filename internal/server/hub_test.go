@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/okbrainhq/okproxy/internal/dualauth"
 	"github.com/okbrainhq/okproxy/internal/pki"
 	"github.com/okbrainhq/okproxy/internal/wire"
 	"github.com/okbrainhq/okproxy/internal/wire/wiretest"
@@ -175,6 +176,39 @@ func TestRevokeReplaceExpire(t *testing.T) {
 		s.want(domain, "/", 502, offline(domain))
 		s.want(other, "/", 200, "hi")
 	})
+}
+
+// A certificate forged with a stolen CA key can copy everything but the keys.
+func TestAuthorizeChecksTheIssuedKeys(t *testing.T) {
+	t.Parallel()
+	s := newSite(t)
+	id := s.Client("a", domain, other)
+	e, _ := s.Registry.Lookup(id.Serial)
+	server, _ := s.Registry.Lookup(s.Server.Serial)
+	h := newHub(s.Registry, nil, &s.config, discard)
+	peer := func(e pki.Entry) *dualauth.Peer {
+		return &dualauth.Peer{Name: e.Name, Serial: e.Serial, Domains: slices.Clone(e.Domains), NotAfter: e.NotAfter, PQKeyHash: e.PQKeyHash, ClassicKeyHash: e.ClassicKeyHash}
+	}
+	if err := h.authorize(peer(e)); err != nil {
+		t.Fatal(err)
+	}
+	for name, change := range map[string]func(*dualauth.Peer){
+		"other ML-DSA key":     func(p *dualauth.Peer) { p.PQKeyHash[47]++ },
+		"other P-384 key":      func(p *dualauth.Peer) { p.ClassicKeyHash[0]++ },
+		"one more domain":      func(p *dualauth.Peer) { p.Domains = append(p.Domains, third) },
+		"one domain less":      func(p *dualauth.Peer) { p.Domains = p.Domains[:1] },
+		"unknown serial":       func(p *dualauth.Peer) { p.Serial = strings.Repeat("0", 32) },
+		"identity of a server": func(p *dualauth.Peer) { *p = *peer(server) },
+	} {
+		p := peer(e)
+		change(p)
+		if h.authorize(p) == nil {
+			t.Errorf("%s: authorized", name)
+		}
+		if got := h.standing(dualCredential(p)); got != refusedUnknown {
+			t.Errorf("%s: standing %q", name, got)
+		}
+	}
 }
 
 func TestOneOwnerPerDomain(t *testing.T) {
@@ -444,6 +478,24 @@ func TestHandoverBothWays(t *testing.T) {
 	}
 	// It never gets a domain that is not in its certificate.
 	s.want(third, "/", 502, offline(third))
+}
+
+// The owner is here as soon as it is connected, also for the domains that it did
+// not ask for. This must not wait for the next look at the registry.
+func TestHandoverEndsForAllDomainsOfTheOwner(t *testing.T) {
+	t.Parallel()
+	s := newSite(t)
+	ca := s.withLegacy()
+	s.config.LegacyHandover = []string{domain, third}
+	id := s.Client("a", domain, third)
+	cert, _ := ca.client(nil, third)
+	s.start(func(s *Server) { s.pollInterval = time.Hour })
+	old := s.mustLegacy(ca, cert, who("old"))
+	s.want(third, "/", 200, "old")
+	s.connect(id, who("owner"), func(o *connectOptions) { o.domains = []string{domain} })
+	old.ended()
+	s.want(third, "/", 502, offline(third))
+	s.want(domain, "/", 200, "owner")
 }
 
 func TestHandoverOnlyForNamedDomains(t *testing.T) {

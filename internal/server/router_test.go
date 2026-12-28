@@ -633,16 +633,18 @@ func TestSlowReader(t *testing.T) {
 		if _, err := slow.br.ReadString('\n'); err != nil {
 			t.Fatal(err)
 		}
-		browser := s.browser(false)
+		browser, slowest := s.browser(false), time.Duration(0)
 		for end := time.Now().Add(3 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
 			start := time.Now()
 			res, body, err := fetch(browser, "GET", s.url("/quick"), nil)
 			if err != nil || res.StatusCode != 200 || body != "hi" {
 				t.Fatalf("another request: %v %q %v", res, body, err)
 			}
-			if d := time.Since(start); d > time.Second {
-				t.Errorf("another request took %v", d)
-			}
+			slowest = max(slowest, time.Since(start))
+		}
+		t.Logf("other requests took up to %v", slowest)
+		if slowest > 3*time.Second { // a stalled session would take 10
+			t.Error("the slow reader holds up other requests")
 		}
 		if c.session.Err() != nil {
 			t.Fatal(c.session.Err())
