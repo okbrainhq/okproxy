@@ -129,6 +129,11 @@ func (c *Config) checkServer(cs tls.ConnectionState) error {
 	return nil
 }
 
+// ErrNoProof means that TLS succeeded, but the peer closed the connection where
+// its proof belongs. A server does that when Authorize refuses a client, for
+// example because the registry does not list it.
+var ErrNoProof = errors.New("connection closed; the other side may have rejected this one")
+
 var errNotPinned = errors.New("the server does not have the keys in this identity file; " +
 	"if it was given new keys, this client needs a new file, otherwise this is not the real server")
 
@@ -273,7 +278,7 @@ func (c *Config) sendProof(w io.Writer, cs *tls.ConnectionState, self string) er
 func (c *Config) readProof(r io.Reader, cs *tls.ConnectionState, peer string) (*Peer, error) {
 	p, err := readProofMessage(r)
 	if errors.Is(err, io.EOF) {
-		return nil, fmt.Errorf("%s proof: connection closed; the %s may have rejected this side", peer, peer)
+		return nil, fmt.Errorf("%s proof: %w", peer, ErrNoProof)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("%s proof: %w", peer, err)

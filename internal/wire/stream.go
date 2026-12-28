@@ -22,6 +22,7 @@ type Stream struct {
 	sending  chan struct{} // held during Send
 	sendWake chan struct{}
 	recvWake chan struct{}
+	done     chan struct{} // closed once, by release
 
 	// Guarded by the session mutex.
 	err      error // set once the stream is released
@@ -54,6 +55,12 @@ type Stream struct {
 
 // ID returns the stream ID.
 func (st *Stream) ID() uint32 { return st.id }
+
+// Done is closed when the stream is released: by an ERROR from the peer, by
+// Close or Abort, by the client's FIN or because the session failed. It is for
+// a side that has read the peer's FIN and waits for something else, such as a
+// slow target, because Recv has nothing more to report then.
+func (st *Stream) Done() <-chan struct{} { return st.done }
 
 // Send queues a HEADERS, UPGRADE, DATA or FIN frame and copies the payload. It
 // waits while the lanes are congested or the peer has not granted credit. If it

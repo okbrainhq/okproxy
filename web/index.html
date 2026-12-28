@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="en" class="ok-theme">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="okproxy-token" content="__OKPROXY_TOKEN__">
+  <title>OkProxy</title>
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="vendor/okcore/ok-theme.css">
+  <link rel="stylesheet" href="app.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <header class="top">
+    <strong>OkProxy</strong>
+    <span class="muted" id="version"></span>
+    <span class="badge attention" id="mode" hidden></span>
+  </header>
+
+  <main>
+    <noscript><p class="notice error">This page needs JavaScript.</p></noscript>
+    <p class="notice attention" id="offline" role="status" hidden>This page lost contact with OkProxy. It tries again by itself. If OkProxy was closed, open it again.</p>
+    <p class="notice attention" id="warning" hidden></p>
+
+    <section class="card" id="hero" aria-labelledby="hero-title" hidden>
+      <div class="hero-head" role="status">
+        <span class="badge" id="hero-badge"></span>
+        <h1 id="hero-title"></h1>
+      </div>
+      <div class="hero-body">
+        <p class="route" id="route">
+          <span id="route-domains"></span>
+          <span class="muted" aria-hidden="true">→</span><span class="sr-only">goes to</span>
+          <span id="route-target"></span>
+        </p>
+        <p id="hero-detail"></p>
+        <p class="next" id="hero-next"></p>
+        <p class="muted small raw" id="hero-raw"></p>
+        <div class="actions">
+          <button type="button" class="primary" id="start">Start</button>
+          <button type="button" id="stop">Stop</button>
+          <span class="muted small" id="traffic"></span>
+        </div>
+        <p class="error-text" id="hero-error" role="alert"></p>
+      </div>
+      <div class="hero-foot">
+        <label class="check"><input type="checkbox" id="autostart" aria-describedby="autostart-error"> Start the tunnel when OkProxy opens</label>
+        <p class="error-text" id="autostart-error" role="alert"></p>
+      </div>
+    </section>
+
+    <section class="card" id="setup" aria-labelledby="setup-title" hidden>
+      <div class="card-head">
+        <h1 id="setup-title">Set up your tunnel</h1>
+        <p>OkProxy makes a program on this computer reachable under your own domain. Three steps:</p>
+      </div>
+      <ol class="steps">
+        <li id="step-identity">
+          <h2>Import your identity</h2>
+          <p class="muted">One file ending in <code>.okproxy</code>. The person who runs the server makes it with <code>okproxy ca issue-client</code>. It holds private keys, so do not send it by plain e-mail.</p>
+          <div class="step-body" id="setup-drop"></div>
+          <p class="done-text good" id="setup-identity"></p>
+        </li>
+        <li id="step-target">
+          <h2>Choose the local target</h2>
+          <p class="muted">The address of your program. Visitors of your domain will reach it.</p>
+          <form class="step-body row" id="setup-target-form" novalidate>
+            <label>Local target
+              <input id="setup-target" name="target" placeholder="localhost:3000" autocomplete="off" autocapitalize="off" spellcheck="false">
+            </label>
+            <button type="submit">Save</button>
+          </form>
+          <p class="error-text" id="setup-target-error" role="alert"></p>
+        </li>
+        <li id="step-start">
+          <h2>Start</h2>
+          <p class="muted">From then on, everyone who opens your domain can reach the target. <span id="setup-server"></span></p>
+          <div class="step-body"><button type="button" class="primary" id="setup-start">Start the tunnel</button></div>
+          <p class="error-text" id="setup-start-error" role="alert"></p>
+        </li>
+      </ol>
+    </section>
+
+    <section class="card" id="lanes-card" aria-labelledby="lanes-title" hidden>
+      <div class="card-head">
+        <h2 id="lanes-title">Connections to the server</h2>
+        <p id="lanes-note"></p>
+      </div>
+      <table class="table lanes">
+        <thead><tr><th scope="col">Name</th><th scope="col">State</th><th scope="col">For</th><th scope="col">Round trip</th></tr></thead>
+        <tbody id="lanes"></tbody>
+      </table>
+    </section>
+
+    <section class="card" id="settings-card" aria-labelledby="settings-title" hidden>
+      <div class="card-head">
+        <h2 id="settings-title">Connection settings</h2>
+      </div>
+      <form class="inset fields" id="settings" novalidate>
+        <label>Local target
+          <input name="target" placeholder="localhost:3000" autocomplete="off" autocapitalize="off" spellcheck="false">
+          <span class="hint">The program on this computer or in your network that visitors reach.</span>
+        </label>
+        <p class="error-text" id="error-target" role="alert"></p>
+        <label>Server
+          <input name="server" autocomplete="off" autocapitalize="off" spellcheck="false">
+          <span class="hint" id="server-hint"></span>
+        </label>
+        <p class="error-text" id="error-server" role="alert"></p>
+        <label>Domains
+          <textarea name="domains" rows="2" autocapitalize="off" spellcheck="false"></textarea>
+          <span class="hint">One per line. Leave this empty to serve every domain of your identity.</span>
+        </label>
+        <p class="error-text" id="error-domains" role="alert"></p>
+
+        <details class="disclosure" id="advanced">
+          <summary>More options</summary>
+          <div class="inset fields">
+            <div>
+              <label class="check"><input type="checkbox" name="preserveHost"> Send the public domain as Host</label>
+              <p class="hint">Normally the target sees its own address as the host name.</p>
+            </div>
+            <div>
+              <label class="check"><input type="checkbox" name="multipath"> Use all network interfaces at once</label>
+              <p class="hint">For example Wi-Fi and Ethernet together. Survives the loss of one, but sends most data twice.</p>
+            </div>
+            <label>Parallel connections
+              <input name="parallelSockets" type="number" min="1" max="32" step="1" inputmode="numeric">
+              <span class="hint">1 to 32 for each network interface. More can help with large files.</span>
+            </label>
+            <p class="error-text" id="error-parallelSockets" role="alert"></p>
+            <label>Response timeout, in seconds
+              <input name="targetTimeoutMs" type="number" min="0" step="any" inputmode="decimal">
+              <span class="hint">How long the target may take to answer. 0 means no limit.</span>
+            </label>
+            <p class="error-text" id="error-targetTimeoutMs" role="alert"></p>
+            <label>Keep idle connections to the target, in seconds
+              <input name="targetKeepaliveMs" type="number" min="0" step="any" inputmode="decimal">
+              <span class="hint">0 means no limit.</span>
+            </label>
+            <p class="error-text" id="error-targetKeepaliveMs" role="alert"></p>
+          </div>
+        </details>
+
+        <div class="actions">
+          <button type="submit" class="primary" id="save">Save</button>
+          <button type="button" class="quiet" id="discard">Discard changes</button>
+          <span class="muted small" id="settings-note" role="status"></span>
+        </div>
+        <p class="error-text" id="error-settings" role="alert"></p>
+      </form>
+    </section>
+
+    <section class="card" id="identity-card" aria-labelledby="identity-title" hidden>
+      <div class="card-head">
+        <h2 id="identity-title">Identity</h2>
+        <p>This file proves to the server who you are, and to you that it is the right server.</p>
+      </div>
+      <div class="inset fields">
+        <p class="notice" id="identity-notice" hidden></p>
+        <dl class="facts" id="identity-facts">
+          <dt>Name</dt><dd id="id-name"></dd>
+          <dt>Domains</dt><dd id="id-domains"></dd>
+          <dt>Server</dt><dd id="id-server"></dd>
+          <dt>Valid until</dt><dd id="id-expires"></dd>
+          <dt>Serial</dt><dd id="id-serial" class="long"></dd>
+        </dl>
+        <details class="disclosure" id="id-ca">
+          <summary>Fingerprints of the certificate authority</summary>
+          <div class="inset fields">
+            <p class="hint">Compare them with the output of <code>okproxy ca inspect</code> on the computer that made the file. If they differ, do not use the identity.</p>
+            <dl class="facts">
+              <dt>ML-DSA-87</dt><dd id="id-ca-pq" class="long"></dd>
+              <dt>P-384</dt><dd id="id-ca-classic" class="long"></dd>
+            </dl>
+          </div>
+        </details>
+        <div id="card-drop"></div>
+      </div>
+    </section>
+
+    <section class="card" id="logs-card" aria-labelledby="logs-title">
+      <div class="card-head logs-head">
+        <h2 id="logs-title">Log</h2>
+        <label class="check"><input type="checkbox" id="follow" checked> Follow</label>
+        <button type="button" id="copy">Copy</button>
+      </div>
+      <pre id="log" tabindex="0" role="log" aria-live="off" aria-labelledby="logs-title"></pre>
+      <p class="muted small log-file">All of it: <span id="log-file"></span></p>
+    </section>
+
+    <footer class="muted small">
+      <p id="encryption">Hybrid post-quantum: ML-KEM-1024 + P-384 key exchange, ML-DSA-87 + P-384 identity.</p>
+      <p>This protects the way between this computer and your server. The server itself reads the traffic to pass it on.</p>
+    </footer>
+  </main>
+
+  <template id="drop-template">
+    <div class="drop">
+      <label><span class="drop-label">Choose the identity file, or drop it here</span>
+        <input type="file" accept=".okproxy">
+      </label>
+      <p class="error-text" role="alert"></p>
+    </div>
+  </template>
+
+  <dialog id="replace" aria-labelledby="replace-title">
+    <form method="dialog">
+      <div class="dialog-body">
+        <h2 id="replace-title">Replace the identity?</h2>
+        <p id="replace-text"></p>
+      </div>
+      <div class="dialog-footer">
+        <button value="cancel" class="quiet">Keep the old one</button>
+        <button value="replace" class="primary">Replace</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>

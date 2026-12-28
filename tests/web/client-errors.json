@@ -1,0 +1,86 @@
+{
+  "server says revoked": {
+    "error": "the server refused this identity: revoked",
+    "page": "it was revoked"
+  },
+  "server says expired": {
+    "error": "the server refused this identity: the identity has expired",
+    "page": "identity has expired"
+  },
+  "server says unknown": {
+    "error": "the server refused this identity: unknown to the server",
+    "page": "does not know this identity"
+  },
+  "server says domain-active": {
+    "error": "the server refused this identity: domain-active, another client serves one of these domains",
+    "page": "Another client is serving"
+  },
+  "server says session-active": {
+    "error": "session-active, a client with this identity is still connected",
+    "page": "an earlier connection of this client"
+  },
+  "server says limit": {
+    "error": "the server refused this identity: the connection limit is reached",
+    "page": "too many connections"
+  },
+  "server says maintenance": {
+    "error": "the server refused this identity: maintenance",
+    "page": ""
+  },
+  "serial not in the registry": {
+    "error": "the server refused this identity: unknown to the server",
+    "page": "does not know this identity"
+  },
+  "server has other keys": {
+    "error": "no proof of identity: authentication failed: the server does not have the keys in this identity file; if it was given new keys, this client needs a new file, otherwise this is not the real server",
+    "page": "has other keys"
+  },
+  "server of another CA": {
+    "error": "no proof of identity: authentication failed: tls: failed to verify certificate: x509: certificate signed by unknown authority (possibly because of \"x509: ML-DSA verification failure: mldsa: invalid signature\" while trying to verify candidate authority certificate \"test ML-DSA-87 CA\")",
+    "page": "could not prove their identities"
+  },
+  "server certificate expired": {
+    "error": "the server certificate is not valid at this time",
+    "page": "certificate of the server is not valid"
+  },
+  "not an okproxy server": {
+    "error": "no proof of identity: authentication failed: tls: first record does not look like a TLS handshake",
+    "page": "Something else"
+  },
+  "server closes": {
+    "error": "the server closed the connection",
+    "page": "closed the connection"
+  },
+  "server is silent": {
+    "error": "cannot connect: timeout",
+    "page": "does not answer"
+  },
+  "name not found": {
+    "error": "cannot connect: no such host",
+    "page": "name of the server was not found"
+  },
+  "name server silent": {
+    "error": "cannot connect: timeout",
+    "page": "does not answer"
+  },
+  "name server broken": {
+    "error": "cannot connect: lookup t.example.com: server misbehaving",
+    "page": "name of the server was not found"
+  },
+  "port closed": {
+    "error": "cannot connect: connection refused",
+    "page": "okproxy does not answer"
+  },
+  "offline": {
+    "error": "cannot connect: network is unreachable",
+    "page": "no way to the server"
+  },
+  "identity in use": {
+    "error": "this identity is already in use by OkBrainCC (pid 5)",
+    "page": "Another program on this computer"
+  },
+  "identity expired": {
+    "error": "invalid configuration: the identity has expired on 2026-11-30",
+    "page": "identity has expired"
+  }
+}

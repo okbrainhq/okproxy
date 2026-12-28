@@ -691,3 +691,39 @@ func (g *errGroup) check(t *testing.T) {
 		t.Fatal(fmt.Sprint(len(g.errs), " errors, the first: ", g.errs[0]))
 	}
 }
+
+// After the request's FIN there is nothing left to Recv, but the end of the
+// stream must still reach a client that waits for its target.
+func TestDone(t *testing.T) {
+	over := func(st *wire.Stream) bool {
+		select {
+		case <-st.Done():
+			return true
+		default:
+			return false
+		}
+	}
+	for name, end := range map[string]func(s *wire.Session, st, peer *wire.Stream){
+		"peer's ERROR":   func(_ *wire.Session, st, _ *wire.Stream) { st.Abort("Public client closed connection") },
+		"own Abort":      func(_ *wire.Session, _, peer *wire.Stream) { peer.Abort("x"); peer.Abort("again") },
+		"Close":          func(_ *wire.Session, _, peer *wire.Stream) { peer.Close(); peer.Close() },
+		"session failed": func(s *wire.Session, _, _ *wire.Stream) { s.Fail("evicted") },
+		"client's FIN": func(_ *wire.Session, _, peer *wire.Stream) {
+			send(t, peer, headers, `{"status":200}`)
+			send(t, peer, fin, "")
+		},
+	} {
+		s, c, _, _ := link(t, 1, wire.Limits{}, wire.Limits{})
+		st := open(t, s, false)
+		send(t, st, headers, "")
+		send(t, st, fin, "")
+		peer := accept(t, c)
+		recv(t, peer, headers)
+		recv(t, peer, fin)
+		if _, err := peer.Recv(t.Context()); err != io.EOF || over(peer) {
+			t.Fatalf("%s: over too early, %v", name, err)
+		}
+		end(s, st, peer)
+		eventually(t, name, func() bool { return over(peer) })
+	}
+}

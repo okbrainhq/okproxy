@@ -309,6 +309,9 @@ func TestAuthorize(t *testing.T) {
 	s, c := connect(t, sc, w.clientCfg())
 	wantErr(t, s, "revoked")
 	wantErr(t, c, "may have rejected")
+	if !errors.Is(c.err, ErrNoProof) {
+		t.Fatalf("client: %v", c.err)
+	}
 	if !errors.Is(s.err, denied) || seen == nil || seen.Serial != w.client.Serial {
 		t.Fatalf("err %v, peer %+v", s.err, seen)
 	}
