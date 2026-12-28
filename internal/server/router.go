@@ -90,7 +90,7 @@ func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	x.session, x.domain = s, domain
-	if !s.cred.dual() && unframed[r.Method] && r.Body != nil && r.Body != http.NoBody {
+	if !s.cred.dual() && unframed[r.Method] && r.ContentLength != 0 { // -1 if the length is not known
 		w.Header().Set("Connection", "close") // the body stays unread
 		x.respond(http.StatusBadRequest, "Bad Request")
 		return

@@ -411,6 +411,32 @@ func TestEarlyResponse(t *testing.T) {
 	})
 }
 
+// The Node client would pass such a body on without a length, and the target
+// would take it for the next request.
+func TestBodiesThatNodeCannotSend(t *testing.T) {
+	t.Parallel()
+	overBoth(t, nil, func(t *testing.T, s *site, browser *http.Client) {
+		ca := s.withLegacy()
+		cert, _ := ca.client(nil, domain)
+		s.start()
+		s.mustLegacy(ca, cert, echo)
+		for _, method := range []string{"GET", "OPTIONS", "DELETE", "POST", "PUT"} {
+			if res, _, err := fetch(browser, method, s.url("/"), nil); err != nil || res.StatusCode != 200 {
+				t.Errorf("%s: %v %v", method, res, err)
+			}
+			want := 400
+			if method[0] == 'P' {
+				want = 200
+			}
+			for _, body := range []io.Reader{strings.NewReader("body"), struct{ io.Reader }{strings.NewReader("body")}} { // with and without a length
+				if res, _, err := fetch(browser, method, s.url("/"), body); err != nil || res.StatusCode != want {
+					t.Errorf("%s with a body: %v %v, want %d", method, res, err, want)
+				}
+			}
+		}
+	})
+}
+
 func TestExpectContinue(t *testing.T) {
 	t.Parallel()
 	s := newSite(t)
