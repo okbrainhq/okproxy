@@ -66,6 +66,17 @@ test("known errors get an explanation, unknown ones stay visible", () => {
   assert.deepEqual(explain("strange thing").why, "strange thing");
 });
 
+// internal/client/errors_test.go makes each of these errors happen.
+test("the errors of the tunnel client are explained", () => {
+  const errors = JSON.parse(readFileSync(new URL("client-errors.json", import.meta.url), "utf8"));
+  assert.ok(Object.keys(errors).length > 15);
+  for (const [name, { error, page }] of Object.entries(errors)) {
+    const { why, raw } = explain(error);
+    if (page) assert.ok(why.includes(page) && raw === error, `${name}: ${why}`);
+    else assert.equal(why, error, name); // new to the page: shown as it is
+  }
+});
+
 test("the setup guide asks for one thing at a time", () => {
   assert.equal(setupStep(state({}, { identity: null, settings: { target: "" } })), "identity");
   assert.equal(setupStep(state({}, { settings: { target: "" } })), "target");

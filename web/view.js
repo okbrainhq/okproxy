@@ -35,14 +35,20 @@ export function expiry(date, now) {
 }
 
 // Causes in the words of the tunnel client and of Go's network errors. The
-// first match wins. An unknown error is shown as it is.
+// first match wins. An unknown error is shown as it is. The errors of the real
+// client are in tests/web/client-errors.json.
 const CAUSES = [
   [/revoked/i, "The server no longer accepts this identity: it was revoked.", "Ask for a new identity file and import it below."],
   [/domain-active/i, "Another client is serving this domain right now.", "Stop the tunnel there, then start it here."],
-  [/\bunknown\b(?! (authority|port))/i, "The server does not know this identity.", "The server may not have the newest client list yet. Install it there with “okproxy ca export”, or import the right identity file."],
+  [/session-active/i, "The server still has an earlier connection of this client.", "This normally clears up within half a minute. If not, another computer uses the same identity file: stop the tunnel there."],
+  [/\bunknown\b(?! (certificate|authority|port))/i, "The server does not know this identity.", "The server may not have the newest client list yet. Install it there with “okproxy ca export”, or import the right identity file."],
   [/identity has expired|certificate has expired/i, "The identity has expired.", "Ask for a new identity file and import it below."],
   [/in use/i, "Another program on this computer already uses this identity.", "Stop the tunnel in that program, then start it here."],
   [/\blimit\b/i, "The server has too many connections from this client.", "Wait a minute, or choose fewer parallel connections."],
+  [/server certificate is not valid at this time/i, "The certificate of the server is not valid at this time.", "Check the date and time of this computer. If they are right, the server needs renewed certificates."],
+  [/keys in this identity file/i, "The server has other keys than this identity file expects.", "If the server was given new keys, ask for a new identity file and import it below. Otherwise this may not be the real server."],
+  [/not okproxy|not look like a TLS handshake/i, "Something else than okproxy answers at this address.", "Check the server address and its port."],
+  [/server closed the connection/i, "The server closed the connection.", "okproxy may be restarting there. If this stays, the log of the server tells more."],
   [/no such host|server misbehaving/i, "The name of the server was not found.", "Check the internet connection and the server address."],
   [/network is unreachable|no route to host|network is down/i, "This computer has no way to the server.", "Check the internet connection."],
   [/connection refused/i, "The server is there, but okproxy does not answer.", "Check that okproxy runs on the server, and the port."],
