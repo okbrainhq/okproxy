@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -32,6 +33,21 @@ var built struct {
 }
 
 func TestMain(m *testing.M) {
+	// Non-interactive and nohup shells ignore SIGHUP (and sometimes SIGINT);
+	// okproxy client preserves an ignored disposition on purpose. Keeping any
+	// ignored stop signal caught here causes execve to reset it to SIG_DFL in
+	// child processes while still discarding signals sent to the test runner.
+	var caught []os.Signal
+	for _, sig := range []os.Signal{syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP} {
+		if signal.Ignored(sig) {
+			caught = append(caught, sig)
+		}
+	}
+	if len(caught) > 0 {
+		ch := make(chan os.Signal, 1)
+		signal.Notify(ch, caught...)
+		defer signal.Stop(ch)
+	}
 	code := m.Run()
 	if built.dir != "" {
 		os.RemoveAll(built.dir)
