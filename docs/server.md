@@ -1,0 +1,176 @@
+# okproxy server (Go)
+
+`okproxy server` accepts tunnel clients on one port and passes requests from
+browsers to the client that owns the domain. It replaces `apps/server`.
+
+```
+okproxy server --identity server.okproxy --registry registry.json --status-file /run/okproxy/status.json
+```
+
+It stops on SIGTERM or SIGINT: WebSockets get a close frame (1001) at once,
+running requests have 5 s, and the process ends within 10 s. A second signal
+ends it immediately.
+
+## Files
+
+| File | Read | Notes |
+|---|---|---|
+| `--identity` (`/var/lib/okproxy/server.okproxy`) | at start | from `okproxy ca issue-server`; restart after a renewal |
+| `--registry` (`/var/lib/okproxy/registry.json`) | at start, then every 5 s | from `okproxy ca export`; decides who may serve which domain |
+| `--legacy-dir` | see below | only during the move from Node |
+| `--edge-state-dir` (`/var/lib/okproxy/acme`) | by the edge | ACME account, certificates and keys |
+| `--status-file` | written | see below |
+
+The server does not start if a file it needs is missing or damaged.
+
+While it runs, a new registry takes effect within 5 seconds. Clients that were
+revoked or replaced, or that have expired, lose their session with all requests
+and WebSockets. If the new file is damaged, or older than the current one, the
+last good version stays in force, and the status says so. A bad upload locks
+nobody out and brings no revoked client back.
+
+Install the registry with `okproxy ca export --install PATH` or with a rename, so
+that the server never sees half a file.
+
+## Modes
+
+**Behind a proxy** (default, `--behind-proxy`): plain HTTP on `--http-addr`
+(`127.0.0.1:8080`) for a proxy such as Caddy on the same machine.
+
+- `X-Forwarded-Proto` is believed only from a loopback address.
+- Targets see the proxy's address (`127.0.0.1`) as `X-Forwarded-For`, as they did
+  with Node. `--forward-client-ip` sends the browser's address instead.
+- `GET /_okproxy/caddy-ask?domain=D` tells the proxy whether it may get a
+  certificate for D: 200 or 404. It answers only the proxy itself. A request that
+  the proxy forwards for a browser goes to the target.
+
+**Edge** (`--edge --accept-tos`): serves browsers directly over HTTPS, HTTP/2
+included, and gets certificates by ACME. Port 80 must be reachable from the
+internet. Options: `--edge-http-addr` (`:80`), `--edge-https-addr` (`:443`),
+`--edge-state-dir`, `--acme-directory`, `--acme-contact`.
+
+To take over the certificates of Caddy, run this once before the first start, as
+the user of the service. It prints the domains and exits:
+
+```
+okproxy server --import-caddy /var/lib/caddy/.local/share/caddy --edge-state-dir /var/lib/okproxy/acme
+```
+
+## Limits and timers
+
+Times are milliseconds, as in Node, or durations such as `5m`.
+
+| Option | Default | |
+|---|---|---|
+| `--max-streams` | 100 | concurrent requests per client; more get 503; at most 4096 |
+| `--max-body-size` | 230686720 | bytes per request body; more get 413 |
+| `--stream-timeout` | 5m | a request without any progress gets 504, or is cut |
+| `--keepalive-interval` | 10s | PING to clients |
+| `--keepalive-timeout` | 25s | a client that does not answer for so long is disconnected |
+| `--http-keepalive-timeout` | 1h | idle connections of the proxy; 0 is unlimited |
+| `--http-headers-timeout` | 1h 5s | at least the value above plus 5 s |
+
+Fixed: 50 WebSockets per client, 5 minutes until an idle WebSocket is closed, 64
+connections per client, 128 connections that are not authenticated yet, 16 of
+them from one address (loopback has no such limit).
+
+What a browser gets when there is no answer from the target:
+
+| Status | Meaning |
+|---|---|
+| 400 | the Host header is not a domain name |
+| 404 `Unknown tunnel domain` | no client is registered for it |
+| 502 `Tunnel client not connected for D` | the client is offline |
+| 502 `Bad Gateway` | the client gave up, or its connection broke |
+| 503 | a limit was reached, or the registry cannot be read and does not list the domain |
+| 504 | timeout |
+
+A response that breaks off in the middle ends the connection. It never looks
+complete.
+
+One session can carry 65,536 requests. After 57,344 the server ends it at the
+first moment without requests, and the client is back half a second later. A
+session that is never idle, for example because a WebSocket is always open, ends
+at the hard limit with everything in it, as it did with Node.
+
+## Status
+
+`--status-file` is JSON with mode 0600. It is replaced atomically at start, on every
+change and at least every 5 seconds, and removed on a clean stop.
+
+```json
+{
+  "v": 1, "pid": 4711, "mode": "behind-proxy",
+  "started": "...", "updated": "...", "identityExpires": "...",
+  "registry": {"generation": 7, "healthy": true},
+  "legacy": {"healthy": false, "error": "why"},
+  "sessions": [{
+    "key": "dual:<hex serial>", "name": "mac", "domains": ["app.example.com"],
+    "since": "...", "activeStreams": 2,
+    "lanes": [{"name": "en0", "since": "...", "rttMs": 11.5}]
+  }],
+  "handover": [{"domain": "app.example.com", "holder": "legacy:12", "takeovers": 1, "last": "..."}]
+}
+```
+
+`legacy` and `handover` are present only if they are in use. The key of a Node
+client is `legacy:<decimal serial>`.
+
+Scripts do not have to parse it:
+
+```
+okproxy status --status-file PATH [--wait 90s] [--expect KEY_OR_NAME]...
+```
+
+| Exit code | |
+|---|---|
+| 0 | written in the last 15 s, registry and legacy files healthy, every `--expect` connected |
+| 1 | anything else, after waiting for `--wait`; the reason is on stderr |
+| 2 | wrong options |
+
+The output has a line `generation N`, and one line per client that starts with
+`session KEY`. The command also reads the status file of `okproxy client`: then
+0 means `connected`, and the output has a line `state S`.
+
+## Moving from Node
+
+`--legacy-dir DIR` accepts the existing Node clients (protocol v2) on the same port.
+DIR is a release of the old server, or a symlink to one:
+
+```
+certs/server-key.pem  certs/server-cert.pem  ca/ca-cert.pem     read at start
+ca/crl.txt  ca/issued-domains.json                              read every 5 s
+```
+
+`crl.txt` must exist, even if it is empty. A line that is not a decimal serial is an
+error, not an unknown entry. While the server runs, a serial that was revoked
+once stays revoked.
+
+A domain with an owner in the registry belongs to that owner only, also while it
+is offline. So **the upload of a registry that lists the domain of a Node client
+disconnects that client within 5 seconds.** To let it serve until the new client
+is there, name the domain:
+
+```
+--legacy-handover app.example.com      (repeatable)
+```
+
+- While the owner is not connected, the Node client serves the domain.
+- When the owner connects, it takes the domain at once and the Node client is
+  disconnected. While the owner is there, the Node client gets nothing.
+- When the owner leaves, the Node client can have it back. That is the way back
+  if the new client does not work.
+- Every change is logged as a warning and counted in the status file.
+
+Steps: start with `--legacy-dir` and `--legacy-handover`, wait for the Node client
+(`okproxy status --expect legacy:<serial>`), upload the registry, start the new
+client, wait for it (`--expect <name>`), and test. At the end stop the Node
+client and remove both options.
+
+Differences that a Node client may notice:
+
+- A response that runs more than 4 MiB ahead of a slow browser is cut, because
+  that protocol has no flow control. Other requests go on. The Node server ended
+  the whole session in this case. New clients do not have the problem.
+- When the client process hangs or its network changes, a new session replaces the
+  old one after 2 seconds without an answer, not after 25.
