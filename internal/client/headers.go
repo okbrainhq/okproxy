@@ -72,12 +72,20 @@ func (r *request) requestHeaders(drop map[string]bool) http.Header {
 }
 
 // responseHeaders returns the target's headers in the form of the wire. Names
-// are in lower case, as Node sends them.
+// are in lower case, as Node sends them. Without drop it returns all of them.
 func responseHeaders(h http.Header, drop map[string]bool) map[string]headerValue {
+	// What Connection lists was meant for this client only (RFC 9110, 7.6.1).
+	// net/http hides the list if it also contains "close".
+	listed := map[string]bool{}
+	if drop != nil {
+		for name := range strings.SplitSeq(strings.Join(h["Connection"], ","), ",") {
+			listed[strings.ToLower(strings.TrimSpace(name))] = true
+		}
+	}
 	out := map[string]headerValue{}
 	for name, values := range h {
 		name = strings.ToLower(name)
-		if drop[name] {
+		if drop[name] || listed[name] {
 			continue
 		}
 		for _, v := range values {

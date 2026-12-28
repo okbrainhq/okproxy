@@ -19,7 +19,7 @@ var singletons = map[string]bool{
 // lower-case names, one string per name, and the bytes of a value as Latin-1
 // characters, because JSON cannot hold arbitrary bytes.
 func wireHeaders(r *http.Request) map[string]string {
-	h := map[string]string{"host": latin1(r.Host)}
+	h := map[string]string{}
 	for name, values := range r.Header {
 		name = strings.ToLower(name)
 		switch {
@@ -33,6 +33,16 @@ func wireHeaders(r *http.Request) map[string]string {
 			h[name] = latin1(strings.Join(values, ", "))
 		}
 	}
+	// What Connection lists was meant for this server only (RFC 9110, 7.6.1).
+	upgrade := h["upgrade"]
+	for _, name := range splitList(h["connection"]) {
+		delete(h, strings.ToLower(name))
+	}
+	delete(h, "connection")
+	if isUpgrade(r) {
+		h["connection"], h["upgrade"] = "Upgrade", upgrade
+	}
+	h["host"] = latin1(r.Host)
 	return h
 }
 

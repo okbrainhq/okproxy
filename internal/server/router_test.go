@@ -68,6 +68,32 @@ func TestOpeningPayload(t *testing.T) {
 	})
 }
 
+// RFC 9110, 7.6.1: Connection lists headers that end here.
+func TestConnectionHeaders(t *testing.T) {
+	t.Parallel()
+	s := newSite(t)
+	id := s.Client("a", domain)
+	s.start()
+	c := s.connect(id, nil)
+	for lines, want := range map[string][]string{
+		"Connection: keep-alive":                        {"host", "x-a", "x-b"},
+		"Connection: X-A, close":                        {"host", "x-b"},
+		"Connection: x-a\r\nConnection: ,X-B ,, x-none": {"host"},
+		"Connection: upgrade\r\nHTTP2-Settings: x":      {"host", "http2-settings", "x-a", "x-b"},
+		"Connection: Host, X-A":                         {"host", "x-b"},
+	} {
+		b := s.raw()
+		b.send("GET / HTTP/1.1\r\nHost: " + domain + "\r\nX-A: 1\r\nX-B: 2\r\n" + lines + "\r\n\r\n")
+		x := c.next()
+		got := slices.Sorted(maps.Keys(x.raw["headers"].(map[string]any)))
+		if !slices.Equal(got, want) {
+			t.Errorf("%q: %v, want %v", lines, got, want)
+		}
+		x.reply(200, "")
+		b.response()
+	}
+}
+
 func TestRequestTargets(t *testing.T) {
 	t.Parallel()
 	s := newSite(t)

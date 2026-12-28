@@ -637,9 +637,9 @@ func TestSessionIsRecycledWhenIdle(t *testing.T) {
 	}
 	slow.Close()
 	c.ended()
-	if !strings.Contains(s.logs.value("client disconnected", "err"), "stream-ids-nearly-used-up") {
-		t.Error("the log does not say why")
-	}
+	s.eventually("the log says why", func() bool {
+		return strings.Contains(s.logs.value("client disconnected", "err"), "stream-ids-nearly-used-up")
+	})
 	s.connect(id, who("b"))
 	s.want(domain, "/", 200, "b")
 }

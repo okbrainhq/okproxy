@@ -222,7 +222,7 @@ func TestResponse(t *testing.T) {
 	r := tunnelTo(t, rawTarget(t, func(c net.Conn, br *bufio.Reader) {
 		head(br)
 		io.WriteString(c, "HTTP/1.1 103 Early Hints\r\nLink: </x>\r\n\r\nHTTP/1.1 418 Teapot\r\nContent-Length: 2\r\nContent-Type: text/x\r\nSet-Cookie: a=1; Path=/\r\n"+
-			"Set-Cookie: b=2\r\nX-Name: caf\xc3\xa9\r\nX-One: 1\r\nConnection: close\r\nKeep-Alive: 5\r\nUpgrade: h2\r\nX-Forwarded-For: 1\r\nForwarded: x\r\n"+
+			"Set-Cookie: b=2\r\nX-Name: caf\xc3\xa9\r\nX-One: 1\r\nConnection: keep-alive, x-HOP\r\nConnection: X-Hop2\r\nX-Hop: 1\r\nX-Hop2: 1\r\nKeep-Alive: 5\r\nUpgrade: h2\r\nX-Forwarded-For: 1\r\nForwarded: x\r\n"+
 			"Content-Encoding: gzip\r\nLocation: http://127.0.0.1/\r\n\r\nhi")
 	}), nil)
 	resp := r.do(request1{Path: "/"}, nil)
@@ -352,6 +352,77 @@ func TestTargetConnections(t *testing.T) {
 	wg.Wait()
 	if most.Load() > 4 || total.Load() > 8 {
 		t.Fatalf("%d at once, %d in total", most.Load(), total.Load())
+	}
+}
+
+// net/http would repeat these requests: they are harmless by their method or
+// carry a key. But the target may have worked on them, and its answer is lost.
+func TestRequestIsSentOnce(t *testing.T) {
+	var mu sync.Mutex
+	seen := map[string]int{}
+	r := tunnelTo(t, rawTarget(t, func(c net.Conn, br *bufio.Reader) {
+		for {
+			lines := head(br)
+			if len(lines) == 0 {
+				return
+			}
+			mu.Lock()
+			seen[lines[0]]++
+			mu.Unlock()
+			if !strings.HasPrefix(lines[0], "GET /first") {
+				return // without an answer
+			}
+			io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+		}
+	}), nil)
+	key := map[string]any{"idempotency-key": "1"}
+	for i, req := range []request1{
+		{Method: "GET", Path: "/x"}, {Method: "HEAD", Path: "/x"}, {Method: "OPTIONS", Path: "/x"}, {Method: "TRACE", Path: "/x"},
+		{Method: "POST", Path: "/x", Headers: key}, {Method: "DELETE", Path: "/x"},
+		{Method: "GET", Path: "/ws", Protocol: "websocket", Headers: map[string]any{"connection": "Upgrade", "upgrade": "websocket"}},
+	} {
+		for range 3 { // several kept connections, each of which could get a copy
+			var firsts sync.WaitGroup
+			for range 3 {
+				firsts.Go(func() { r.do(request1{Path: fmt.Sprintf("/first%d", i)}, nil) })
+			}
+			firsts.Wait()
+			mu.Lock()
+			clear(seen)
+			mu.Unlock()
+			st := r.Open(req)
+			what := "Target error: ECONNRESET"
+			if req.Protocol == "" {
+				fin(t, st)
+			} else {
+				what = "Upgrade failed: ECONNRESET"
+			}
+			aborted(t, st, what)
+			mu.Lock()
+			if n := seen[req.Method+" "+req.Path+" HTTP/1.1"]; n != 1 || len(seen) != 1 {
+				t.Errorf("%s %s: the target got %v", req.Method, req.Path, seen)
+			}
+			mu.Unlock()
+		}
+	}
+}
+
+// If the target has closed the kept connection, nothing was sent, and the
+// request uses a new one.
+func TestKeptConnectionIsGone(t *testing.T) {
+	var kept atomic.Pointer[net.Conn]
+	r := tunnelTo(t, rawTarget(t, func(c net.Conn, br *bufio.Reader) {
+		kept.Store(&c)
+		for len(head(br)) > 0 {
+			io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+		}
+	}), nil)
+	for i := range 20 {
+		if resp := r.do(request1{Path: "/"}, nil); resp.Status != 200 {
+			t.Fatal(i, resp.Status)
+		}
+		(*kept.Load()).Close()
+		time.Sleep(20 * time.Millisecond) // for the FIN to arrive
 	}
 }
 

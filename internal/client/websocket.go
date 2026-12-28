@@ -92,7 +92,7 @@ func (r *request) upgrade(ctx context.Context, early *frameBuffer) (*http.Respon
 	go func() {
 		defer close(done)
 		defer answered()
-		resp, err = r.transport.RoundTrip(r.out)
+		resp, err = r.send()
 	}()
 	for {
 		f, err := r.st.Recv(waiting)

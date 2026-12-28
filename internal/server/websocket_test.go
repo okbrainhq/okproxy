@@ -120,7 +120,7 @@ func TestWebSocketUpgrade(t *testing.T) {
 		b := s.raw()
 		early := wsFrame(text, true, "early")
 		// The first frames may arrive together with the request.
-		b.send("GET /ws?a=%2F HTTP/1.1\r\nHost: " + domain + "\r\nUpgrade: WebSocket\r\nConnection: keep-alive, UPGRADE\r\n" +
+		b.send("GET /ws?a=%2F HTTP/1.1\r\nHost: " + domain + "\r\nUpgrade: WebSocket\r\nConnection: keep-alive, UPGRADE, X-Hop\r\nX-Hop: 1\r\n" +
 			"Sec-WebSocket-Key: " + sampleKey + "\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: a, b\r\nSec-WebSocket-Protocol: c\r\n" +
 			"Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits, x-other\r\nOrigin: https://" + domain + "\r\n\r\n" + early + early[:3])
 		x := c.next()
@@ -129,12 +129,15 @@ func TestWebSocketUpgrade(t *testing.T) {
 		}
 		headers := x.raw["headers"].(map[string]any)
 		for name, want := range map[string]string{
-			"host": domain, "upgrade": "WebSocket", "connection": "keep-alive, UPGRADE", "sec-websocket-key": sampleKey, "origin": "https://" + domain,
+			"host": domain, "upgrade": "WebSocket", "connection": "Upgrade", "sec-websocket-key": sampleKey, "origin": "https://" + domain,
 			"sec-websocket-protocol": "a, b, c", "sec-websocket-extensions": "permessage-deflate; client_max_window_bits, x-other",
 		} {
 			if headers[name] != want {
 				t.Errorf("header %s = %q, want %q", name, headers[name], want)
 			}
+		}
+		if headers["x-hop"] != nil {
+			t.Error("a header that Connection lists was passed on")
 		}
 		x.raw["headers"] = nil
 		proto := "http"

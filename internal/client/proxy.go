@@ -9,9 +9,11 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -40,12 +42,11 @@ func newProxy(c *Config, maxStreams int, t *traffic, log *slog.Logger) *proxy {
 	idle := min(maxStreams, maxIdleTarget)
 	return &proxy{
 		target: c.Target, preserveHost: c.PreserveHost, timeout: c.TargetTimeout, traffic: t, log: log,
-		// Used directly and not through http.Client, which follows redirects.
-		// It repeats a request by itself only if it is a GET, HEAD, OPTIONS or
-		// TRACE on a kept connection that the target closed without an answer.
+		// Used through request.send, and not through http.Client, which follows
+		// redirects.
 		transport: &http.Transport{
 			Proxy:                  nil, // never through $HTTP_PROXY
-			DialContext:            (&net.Dialer{}).DialContext,
+			DialContext:            dialTarget,
 			DisableCompression:     true,
 			Protocols:              http1,
 			MaxConnsPerHost:        maxStreams,
@@ -202,7 +203,7 @@ func (r *request) http(ctx context.Context) {
 		}()
 	}
 
-	resp, err := r.transport.RoundTrip(r.out)
+	resp, err := r.send()
 	limit.stop()
 	if err == nil {
 		defer resp.Body.Close()
@@ -222,6 +223,53 @@ func (r *request) http(ctx context.Context) {
 	default:
 		r.respond(ctx, resp, complete)
 	}
+}
+
+// targetConn counts what was written to it, for request.send.
+type targetConn struct {
+	net.Conn
+	written atomic.Int64
+}
+
+func (c *targetConn) Write(p []byte) (int, error) {
+	c.written.Add(int64(len(p))) // before, because a failed write may have arrived too
+	return c.Conn.Write(p)
+}
+
+func dialTarget(ctx context.Context, network, address string) (net.Conn, error) {
+	conn, err := (&net.Dialer{}).DialContext(ctx, network, address)
+	if err != nil {
+		return nil, err
+	}
+	return &targetConn{Conn: conn}, nil
+}
+
+var errSentBefore = fmt.Errorf("the target closed a kept connection without an answer: %w", syscall.ECONNRESET)
+
+// send sends the request to the target, at most once.
+//
+// By itself, net/http repeats some requests, such as GET, if the target closes a
+// kept connection before it answers. But nobody knows whether the target has
+// acted on the first copy. So a second connection is refused, unless not a
+// single byte went to the first.
+func (r *request) send() (*http.Response, error) {
+	ctx, cancel := context.WithCancelCause(r.out.Context()) // which ends with the stream
+	var first *targetConn
+	var before int64
+	trace := &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
+		conn := info.Conn.(*targetConn)
+		if first != nil && first.written.Load() != before {
+			cancel(errSentBefore) // no third attempt
+			conn.Close()          // and nothing can be written in this one
+			return
+		}
+		first, before = conn, conn.written.Load()
+	}}
+	resp, err := r.transport.RoundTrip(r.out.WithContext(httptrace.WithClientTrace(ctx, trace)))
+	if err != nil && context.Cause(ctx) == errSentBefore {
+		err = errSentBefore
+	}
+	return resp, err
 }
 
 // upload feeds the request body to the target. It is the only reader of the
