@@ -179,6 +179,11 @@ func TestStatusCommand(t *testing.T) {
 		{"stale", serverFile(old, healthy, ""), nil, 1},
 		{"unhealthy", serverFile(now, `{"generation":5,"healthy":false,"error":"x"}`, ""), nil, 1},
 		{"legacy unhealthy", serverFile(now, healthy, `,"legacy":{"healthy":false}`), nil, 1},
+		{"registry ok despite legacy unhealthy", serverFile(now, `{"generation":12,"healthy":true}`, `,"legacy":{"healthy":false,"error":"crl missing"}`), []string{"--registry-generation", "12"}, 0},
+		{"registry generation too old", serverFile(now, `{"generation":11,"healthy":true}`, `,"legacy":{"healthy":true}`), []string{"--registry-generation", "12"}, 1},
+		{"registry unhealthy with flag", serverFile(now, `{"generation":12,"healthy":false,"error":"bad"}`, ""), []string{"--registry-generation", "12"}, 1},
+		{"registry stale with flag", serverFile(old, `{"generation":12,"healthy":true}`, ""), []string{"--registry-generation", "12"}, 1},
+		{"registry flag on client status", `{"v":1,"state":"connected","name":"mac","server":"s:1"}`, []string{"--registry-generation", "1"}, 1},
 		{"by key and name", serverFile(now, healthy, sessions), []string{"--expect", "legacy:12", "--expect", "old"}, 0},
 		{"one missing", serverFile(now, healthy, sessions), []string{"--expect", "legacy:12", "--expect", "dual:1"}, 1},
 		{"damaged", "{", nil, 1},
@@ -194,19 +199,27 @@ func TestStatusCommand(t *testing.T) {
 			t.Errorf("%s: %d (%v), want %d", tt.name, code, err, tt.code)
 		}
 	}
-	for _, args := range [][]string{{}, {"--status-file", path, "extra"}, {"--status-file", path, "--wait", "x"}, {"--nonsense"}} {
+	for _, args := range [][]string{
+		{}, {"--status-file", path, "extra"}, {"--status-file", path, "--wait", "x"}, {"--nonsense"},
+		{"--status-file", path, "--registry-generation", "5", "--expect", "mac"},
+	} {
 		if err := runStatus(args); codeOf(err) != 2 {
 			t.Errorf("%q: %v", args, err)
 		}
 	}
-	summary, _ := loadStatus(path, nil)
+	summary, _ := loadStatus(path, nil, 0)
 	if want := "state reconnecting\nerror refused\n"; !strings.HasPrefix(summary, want) {
 		t.Errorf("%q", summary)
 	}
-	os.WriteFile(path, []byte(serverFile(now, healthy, sessions)), 0o600)
-	summary, _ = loadStatus(path, nil)
-	if !strings.Contains(summary, "\ngeneration 5\nsession legacy:12 old: a.example.test, 2 lane(s), 0 active, since ") {
+	os.WriteFile(path, []byte(serverFile(now, healthy, sessions+`,"legacy":{"healthy":false,"error":"no crl"}`)), 0o600)
+	summary, _ = loadStatus(path, nil, 0)
+	if !strings.Contains(summary, "\ngeneration 5\nsession legacy:12 old: a.example.test, 2 lane(s), 0 active, since ") ||
+		!strings.Contains(summary, "\nregistry healthy\nlegacy unhealthy: no crl\n") {
 		t.Errorf("%q", summary)
+	}
+	summary, problems := loadStatus(path, nil, 5)
+	if len(problems) != 0 || !strings.Contains(summary, "\nlegacy unhealthy: no crl\n") {
+		t.Errorf("registry-only check: problems=%v summary=%q", problems, summary)
 	}
 }
 

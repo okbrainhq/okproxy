@@ -29,11 +29,13 @@ func runServer(args []string) error {
 		return usageError{err}
 	}
 	if importFrom != "" {
-		domains, err := edge.ImportCaddy(c.Edge.StateDir, importFrom, log)
+		res, err := edge.ImportCaddyResult(c.Edge.StateDir, importFrom, log)
 		if err != nil {
 			return err
 		}
-		fmt.Printf("Imported %d certificate(s): %s\n", len(domains), strings.Join(domains, " "))
+		fmt.Printf("Imported %d certificate(s): %s\n", len(res.Imported), strings.Join(res.Imported, " "))
+		fmt.Printf("Retained %d certificate(s): %s\n", len(res.Retained), strings.Join(res.Retained, " "))
+		fmt.Printf("Usable %d certificate(s): %s\n", len(res.Usable), strings.Join(res.Usable, " "))
 		return nil
 	}
 	s, err := server.New(*c, log)

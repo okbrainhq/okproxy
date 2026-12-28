@@ -57,7 +57,8 @@ func (s *sandbox) expectClient(scope, want string) {
 	}
 	base, identity, unit := s.clientFiles(scope)
 	for _, path := range []string{
-		base + "/current.new", base + "/deploy/okproxy", base + "/deploy/new.okproxy", identity + ".new", unit + ".new",
+		base + "/current.new", base + "/pending.state", base + "/rollback-backup",
+		base + "/deploy/okproxy", base + "/deploy/new.okproxy", identity + ".new", unit + ".new",
 		s.root + "/run/systemd/system/okproxy-client-go-a0.service", s.root + "/run/user/systemd/user/okproxy-client-go-a0.service",
 		s.home + "/.okproxy-upload/new.okproxy",
 	} {
@@ -252,4 +253,83 @@ func TestClientDryRun(t *testing.T) {
 		t.Error("files changed")
 	}
 	s.expectClient("system", "old")
+}
+
+func TestClientWebsiteChecks(t *testing.T) {
+	t.Run("rejects partial transfer (curl exit 18 with 200)", func(t *testing.T) {
+		s := newClient(t, "system")
+		s.fault("curl partial body", -1)
+		out := s.fails("transfer failed (curl exit 18, status 200)", clientScript, "install")
+		s.contains(out, "The old state is back.")
+		s.expectClient("system", "old")
+	})
+
+	t.Run("rejects unknown-domain 404", func(t *testing.T) {
+		s := newClient(t, "system")
+		s.fault("curl returns 404 unknown", -1)
+		out := s.fails("returned tunnel error (404)", clientScript, "install")
+		s.contains(out, "The old state is back.")
+		s.expectClient("system", "old")
+	})
+
+	t.Run("rejects unconfigured 401 and accepts explicit CHECK_STATUS", func(t *testing.T) {
+		s := newClient(t, "system")
+		s.fault("curl returns 401", -1)
+		s.fails("answers 401 (expected 2xx/3xx)", clientScript, "install")
+		s.expectClient("system", "old")
+
+		s.useClient("SCOPE", "system", "CHECK_STATUS", "401,403")
+		s.ok(clientScript, "install")
+		s.expectClient("system", "new")
+	})
+
+	t.Run("validates CHECK_STATUS syntax", func(t *testing.T) {
+		s := newClient(t, "system")
+		s.useClient("SCOPE", "system", "CHECK_STATUS", "200;bad")
+		s.fails("CHECK_STATUS must be comma-separated 3-digit HTTP codes", clientScript, "install")
+	})
+}
+
+func TestClientCommitStageRollbackAndInstallIdentity(t *testing.T) {
+	t.Run("update commit failure restores identity, release and unit", func(t *testing.T) {
+		s := newClient(t, "system")
+		s.useClient("SCOPE", "system", "OLD_UNIT", "", "CHECK_URL", "")
+		s.must(os.Remove(s.dir + "/etc/okproxy-client-a0.service"))
+		s.change(func(st *state) { st.Active, st.Enabled = map[string]bool{}, map[string]bool{} })
+		s.ok(clientScript, "install", "--local")
+
+		base, identity, unit := s.clientFiles("system")
+		oldRel, err := os.Readlink(base + "/current")
+		s.must(err)
+		oldUnit := s.read(unit)
+
+		s.binaries("v2")
+		s.write(s.local+"/a0.okproxy", clientIdentity+"  serial        2\n")
+		s.fault("mv -f "+unit+".new", 1)
+		out := s.fails("The old state is back.", clientScript, "update", "--local")
+		s.contains(out, "RESULT: failed")
+		if gotRel, _ := os.Readlink(base + "/current"); gotRel != oldRel {
+			t.Errorf("current=%s, want %s", gotRel, oldRel)
+		}
+		if s.read(identity) != clientIdentity {
+			t.Error("client identity was not restored")
+		}
+		if s.read(unit) != oldUnit {
+			t.Error("client unit was not restored")
+		}
+	})
+
+	t.Run("install refuses missing IDENTITY file instead of silent fallback", func(t *testing.T) {
+		s := newClient(t, "system")
+		s.useClient("SCOPE", "system", "OLD_UNIT", "", "CHECK_URL", "")
+		s.must(os.Remove(s.dir + "/etc/okproxy-client-a0.service"))
+		s.change(func(st *state) { st.Active, st.Enabled = map[string]bool{}, map[string]bool{} })
+		s.ok(clientScript, "install", "--local")
+
+		os.Remove(s.local + "/a0.okproxy")
+		s.fails("first install requires a fresh .okproxy file", clientScript, "install", "--local")
+		// update without local IDENTITY keeps installed identity as documented.
+		s.binaries("v2")
+		s.contains(s.ok(clientScript, "update", "--local"), "keeps its installed identity")
+	})
 }

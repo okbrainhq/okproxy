@@ -216,6 +216,35 @@ func TestStatusProblems(t *testing.T) {
 	}
 }
 
+func TestStatusRegistryProblems(t *testing.T) {
+	now := time.Now()
+	good := func() *Status {
+		return &Status{
+			Version: 1, Updated: now,
+			Registry: RegistryStatus{Generation: 12, Health: Health{Healthy: true}},
+			Legacy:   &Health{Healthy: false, Error: "cannot read CRL"},
+		}
+	}
+	for name, tt := range map[string]struct {
+		change func(*Status)
+		minGen uint64
+		want   string
+	}{
+		"healthy registry despite legacy error": {func(s *Status) {}, 12, ""},
+		"newer generation accepted":             {func(s *Status) {}, 10, ""},
+		"older generation":                      {func(s *Status) {}, 13, "registry generation is 12, want at least 13"},
+		"registry unhealthy":                    {func(s *Status) { s.Registry.Health = Health{Error: "bad sig"} }, 12, "registry: bad sig"},
+		"stale status":                          {func(s *Status) { s.Updated = now.Add(-20 * time.Second) }, 12, "20s old"},
+	} {
+		s := good()
+		tt.change(s)
+		got := strings.Join(s.RegistryProblems(tt.minGen, now), "; ")
+		if tt.want == "" && got != "" || tt.want != "" && !strings.Contains(got, tt.want) {
+			t.Errorf("%s: %q, want %q", name, got, tt.want)
+		}
+	}
+}
+
 func TestRun(t *testing.T) {
 	t.Parallel()
 	s := newSite(t)

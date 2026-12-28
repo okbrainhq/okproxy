@@ -10,7 +10,10 @@ ROOT=${OKPROXY_TEST_ROOT:-} # tests only; sudo does not pass it on
 SELF=client-remote-go.sh
 UNIT=okproxy-client-go-$CLIENT_NAME
 DEPLOY_UNIT=$UNIT-deploy
+RECOVER_UNIT=okproxy-client-recovery-$CLIENT_NAME
 NEW_IDENTITY=''
+REGISTRY=''
+NEW_REGISTRY=''
 RELEASE=''
 if [ "$SCOPE" = system ]; then
     BASE=$ROOT/opt/okproxy-client-go/$CLIENT_NAME
@@ -32,7 +35,8 @@ else
     TARGET_WANTS=default.target
     ctl() { systemctl --user "$@"; }
 fi
-PENDING=$RUN/$UNIT-pending
+PENDING=$BASE/pending.state
+BACKUP_DIR=$BASE/rollback-backup
 IDENTITY=$DATA/$CLIENT_NAME.okproxy
 STATUS_FILE=$RUN/$UNIT/status.json
 SCRATCH=$BASE/scratch
@@ -100,20 +104,55 @@ WantedBy=$TARGET_WANTS
 UNIT
 }
 
+# verify_recovered checks that restored OLD units are active and, when UNIT is
+# among them, that the restored Go client actually reconnects.
+verify_recovered() {
+    local unit rel
+    for unit in $OLD; do
+        if ! is_active "$unit"; then
+            say "Recovered unit $unit is not active"
+            return 1
+        fi
+    done
+    if contains "$OLD" "$UNIT"; then
+        rel=$(current_release)
+        if [ -z "$rel" ] || [ ! -x "$rel/bin/okproxy" ]; then
+            say "Recovered release is missing"
+            return 1
+        fi
+        if ! "$rel/bin/okproxy" status --status-file "$STATUS_FILE" --wait 15s >/dev/null; then
+            say "Recovered $UNIT did not reconnect"
+            return 1
+        fi
+    fi
+}
+
 connected() { "$RELEASE/bin/okproxy" status --status-file "$STATUS_FILE" "$@"; }
 
-# public_works TRIES asks through the internet, so it also proves the server side.
+# public_works TRIES asks through the internet, requiring a full successful
+# transfer, rejecting okproxy's own router error bodies, and checking
+# CHECK_STATUS (default 2xx/3xx).
 public_works() {
-    local code try=1
+    local try=1 body last_err=''
     [ -n "$CHECK_URL" ] || return 0
+    body=$(mktemp)
     while :; do
-        code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "$CHECK_URL" || true)
-        case "$code" in [234]??) return 0 ;; esac
+        if ! http_probe "$body" "$CHECK_URL"; then
+            last_err="$CHECK_URL transfer failed (curl exit $PROBE_RC, status ${PROBE_CODE:-none})"
+        elif is_tunnel_error_body "$body"; then
+            last_err="$CHECK_URL returned tunnel error ($PROBE_CODE)"
+        elif status_matches "$PROBE_CODE" "${CHECK_STATUS:-}"; then
+            rm -f "${body:?}"
+            return 0
+        else
+            last_err="$CHECK_URL answers $PROBE_CODE (expected ${CHECK_STATUS:-2xx/3xx})"
+        fi
         [ "$try" -lt "$1" ] || break
         try=$((try + 1))
         sleep 3
     done
-    say "$CHECK_URL answers $code"
+    rm -f "${body:?}"
+    say "$last_err"
     return 1
 }
 
@@ -191,7 +230,10 @@ do_update() {
 # do_uninstall gives the tunnel back to OLD_UNIT, if there is one.
 do_uninstall() {
     run ctl disable --now "$UNIT" || say "Warning: $UNIT could not be disabled"
-    run rm -f "${UNIT_DIR:?}/$UNIT.service" "${TRIAL_DIR:?}/$UNIT.service" "${IDENTITY:?}"
+    run ctl disable "$RECOVER_UNIT" 2>/dev/null || true
+    run rm -f "${UNIT_DIR:?}/$UNIT.service" "${UNIT_DIR:?}/$RECOVER_UNIT.service" \
+        "${TRIAL_DIR:?}/$UNIT.service" "${IDENTITY:?}" "${PENDING:?}"
+    run rm -rf "${BACKUP_DIR:?}"
     run ctl daemon-reload
     if [ -n "$OLD_UNIT" ] && has_unit "$OLD_UNIT"; then
         run ctl enable --now "$OLD_UNIT" || die "$OLD_UNIT does not start"

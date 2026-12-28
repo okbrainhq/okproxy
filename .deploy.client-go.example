@@ -6,11 +6,12 @@
 DEPLOY_HOST=me@client.example.com
 # SSH_PORT=2222
 
-# Names the unit okproxy-client-go-NAME.
+# Choose a distinct name for each client (names the unit okproxy-client-go-NAME).
 CLIENT_NAME=nas
 
-# From `okproxy ca issue-client`. It also contains the address of the server.
-# Needed for the first install and to renew. Delete it here afterwards.
+# From `okproxy ca issue-client`. It also contains the server address.
+# First `install` MUST supply a fresh existing .okproxy file. Delete the local
+# copy afterwards; `update` without the file keeps the installed identity.
 IDENTITY=~/nas.okproxy
 
 # The local web app.
@@ -20,14 +21,23 @@ TARGET=localhost:3000
 # user:   runs as you, without sudo.
 # SCOPE=system
 
-# An existing unit that this client replaces. If the new client does not
-# connect, the old unit runs again. `uninstall` also brings it back.
+# Leave OLD_UNIT empty for an independent Go service (recommended for fresh
+# installs and rolling one-client-at-a-time adoption). Only set OLD_UNIT when
+# intentionally replacing an existing systemd unit on this host.
 # OLD_UNIT=okproxy-client
 
-# A public address of this client that must answer after each change.
-CHECK_URL=https://nas.example.com/
+# Optional public URL to verify end-to-end after install/update.
+# Leave empty before DNS points to the new server (otherwise pre-DNS checks can
+# fail or hit an old server). Set only for an already-live new hostname/canary.
+# CHECK_URL=https://nas.new.example.com/
 
-# Use all network interfaces at once.
+# Optional comma-separated expected HTTP status codes for CHECK_URL.
+# Default (empty): accepts 2xx/3xx only and requires a complete curl transfer
+# (never accepts 404 or okproxy's "Unknown tunnel domain"). Set e.g. 401,403
+# for apps that intentionally require auth on CHECK_URL.
+# CHECK_STATUS=200
+
+# Use all eligible IPv4 network interfaces at once.
 # MULTIPATH=yes
 # Connections per interface. More keep the app quick during large transfers.
 # PARALLEL_SOCKETS=1

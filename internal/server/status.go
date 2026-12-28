@@ -149,3 +149,19 @@ func (s *Status) Problems(expected []string, now time.Time) []string {
 	}
 	return problems
 }
+
+// RegistryProblems checks freshness and registry health/generation independently
+// of legacy-file or session faults.
+func (s *Status) RegistryProblems(minGeneration uint64, now time.Time) []string {
+	var problems []string
+	if age := now.Sub(s.Updated); age > staleAfter {
+		problems = append(problems, fmt.Sprintf("the status is %s old: the server is not running or hangs", age.Round(time.Second)))
+	}
+	if !s.Registry.Healthy {
+		problems = append(problems, "registry: "+s.Registry.Error)
+	}
+	if minGeneration > 0 && s.Registry.Generation < minGeneration {
+		problems = append(problems, fmt.Sprintf("registry generation is %d, want at least %d", s.Registry.Generation, minGeneration))
+	}
+	return problems
+}

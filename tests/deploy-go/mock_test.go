@@ -49,8 +49,9 @@ type state struct {
 	Real    bool           // units and curl run for real, see real_test.go
 	Runners map[string]int // unit to the process that runs it
 
-	DeployPID int
-	Imported  string // argument of --import-caddy
+	DeployPID       int
+	Imported        string // argument of --import-caddy
+	ImportedDomains []string
 
 	// Mac
 	System            string // uname -s
@@ -254,6 +255,25 @@ func install(args []string) int {
 
 func move(args []string) int {
 	if record("mv", args) {
+		return 1
+	}
+	var rebootAfter bool
+	var group int
+	use(func(st *state) {
+		if len(args) > 0 && strings.Contains(strings.Join(args, " "), "/current.new ") && st.fault("reboot during commit") {
+			rebootAfter = true
+			group = st.DeployPID
+		}
+	})
+	if rebootAfter {
+		// Complete the move (partial commit), then simulate a sudden power loss
+		// and reboot before the rest of keep runs.
+		cmd := exec.Command("/usr/bin/mv", args...)
+		cmd.Run()
+		performReboot()
+		if group > 1 {
+			syscall.Kill(-group, syscall.SIGKILL)
+		}
 		return 1
 	}
 	return execute("/usr/bin/mv", args...)
@@ -546,13 +566,68 @@ func (st *state) reboot() {
 	st.Active = map[string]bool{}
 	st.reload()
 	for unit, enabled := range st.Enabled {
-		if enabled {
+		if enabled && directive(st.Loaded[unit], "Type") != "oneshot" {
 			st.start(unit)
 		}
 	}
 }
 
-func serverStatus(st *state, unit string, expect []string) (lines []string, ok bool) {
+// performReboot simulates a full reboot including enabled oneshot boot-recovery
+// units with ConditionPathExists before starting normal services.
+func performReboot() {
+	var oneshots [][]string
+	var deployUnits []string
+	use(func(st *state) {
+		for u, active := range st.Active {
+			if active && strings.HasSuffix(u, "-deploy") {
+				deployUnits = append(deployUnits, u)
+			}
+		}
+		os.RemoveAll(st.Dir + "/root/run")
+		os.MkdirAll(st.Dir+"/root/run", 0o755)
+		st.Active = map[string]bool{}
+		// Keep deploy unit marked active until boot finishes so the caller's
+		// detach loop doesn't race ahead of the simulated reboot.
+		for _, u := range deployUnits {
+			st.Active[u] = true
+		}
+		st.reload()
+		for unit, enabled := range st.Enabled {
+			if !enabled {
+				continue
+			}
+			text := st.Loaded[unit]
+			if directive(text, "Type") != "oneshot" {
+				continue
+			}
+			cond := directive(text, "ConditionPathExists")
+			if cond != "" {
+				if _, err := os.Stat(cond); err != nil {
+					continue
+				}
+			}
+			if w := words(directive(text, "ExecStart")); len(w) > 0 {
+				oneshots = append(oneshots, w)
+			}
+		}
+	})
+	for _, w := range oneshots {
+		exec.Command(w[0], w[1:]...).Run()
+	}
+	use(func(st *state) {
+		for _, u := range deployUnits {
+			st.Active[u] = false
+		}
+		st.reload()
+		for unit, enabled := range st.Enabled {
+			if enabled && directive(st.Loaded[unit], "Type") != "oneshot" {
+				st.start(unit)
+			}
+		}
+	})
+}
+
+func serverStatus(st *state, unit string, expect []string, minGen int) (lines []string, ok bool) {
 	args := st.Running[unit]
 	if !st.Active[unit] || st.fault("unhealthy") {
 		return []string{"the server is not healthy"}, false
@@ -562,7 +637,31 @@ func serverStatus(st *state, unit string, expect []string) (lines []string, ok b
 	if st.fault("old generation") {
 		generation = "generation 0"
 	}
+	genNum := 0
+	fmt.Sscanf(generation, "generation %d", &genNum)
+	regHealthy := !st.fault("registry unhealthy")
+	legacyUnhealthy := st.fault("legacy unhealthy")
+
 	lines, ok = append(lines, generation), true
+	if regHealthy {
+		lines = append(lines, "registry healthy")
+	} else {
+		lines = append(lines, "registry unhealthy: bad signature")
+		ok = false
+	}
+	if legacyUnhealthy {
+		lines = append(lines, "legacy unhealthy: crl missing")
+		if minGen == 0 {
+			ok = false
+		}
+	}
+	if minGen > 0 {
+		if genNum < minGen {
+			lines = append(lines, fmt.Sprintf("registry generation is %d, want at least %d", genNum, minGen))
+			ok = false
+		}
+		return lines, ok
+	}
 	var connected []string
 	if option(args, "--tls-addr") == ":9443" {
 		for name, domain := range st.Clients {
@@ -609,8 +708,21 @@ func okproxy(args []string) int {
 		for i := range found {
 			found[i] = filepath.Base(found[i])
 		}
-		fmt.Printf("Imported %d certificate(s): %s\n", len(found), strings.Join(found, " "))
-		use(func(st *state) { st.Imported = dir })
+		var imported, retained []string
+		use(func(st *state) {
+			st.Imported = dir
+			for _, d := range found {
+				if slices.Contains(st.ImportedDomains, d) {
+					retained = append(retained, d)
+				} else {
+					imported = append(imported, d)
+					st.ImportedDomains = append(st.ImportedDomains, d)
+				}
+			}
+		})
+		fmt.Printf("Imported %d certificate(s): %s\n", len(imported), strings.Join(imported, " "))
+		fmt.Printf("Retained %d certificate(s): %s\n", len(retained), strings.Join(retained, " "))
+		fmt.Printf("Usable %d certificate(s): %s\n", len(found), strings.Join(found, " "))
 	case "status":
 		return okproxyStatus(args)
 	default:
@@ -626,9 +738,13 @@ func okproxyStatus(args []string) int {
 		unit = "okproxy-go"
 	}
 	var expect []string
+	minGen := 0
 	for i, a := range args {
-		if a == "--expect" {
+		if a == "--expect" && i+1 < len(args) {
 			expect = append(expect, args[i+1])
+		}
+		if a == "--registry-generation" && i+1 < len(args) {
+			fmt.Sscanf(args[i+1], "%d", &minGen)
 		}
 	}
 	if option(args, "--wait") != "" {
@@ -664,7 +780,7 @@ func okproxyStatus(args []string) int {
 			}
 			return
 		}
-		lines, ok := serverStatus(st, unit, expect)
+		lines, ok := serverStatus(st, unit, expect, minGen)
 		fmt.Println(strings.Join(lines, "\n"))
 		if !ok {
 			code = 1
@@ -680,45 +796,89 @@ func curl(args []string) int {
 		return execute("/usr/bin/curl", args...)
 	}
 	url := args[len(args)-1]
+	outFile := option(args, "-o")
 	code := "000"
+	body := ""
+	rc := 0
 	use(func(st *state) {
 		if st.System == "Darwin" {
 			code = macAnswer(st, url)
 			return
 		}
+		// Faults that simulate realistic transfer and HTTP edge cases.
+		_, noTrial := os.Stat(st.Dir + "/root/run/systemd/system/okproxy-go.service")
+		_, noClientTrial := os.Stat(st.Dir + "/root/run/systemd/system/okproxy-client-go-a0.service")
+		_, noUserTrial := os.Stat(st.Dir + "/root/run/user/systemd/user/okproxy-client-go-a0.service")
+		inTrial := noTrial == nil || noClientTrial == nil || noUserTrial == nil
+
 		if strings.HasPrefix(url, "https://a0.") { // through the internet, for the client tests
 			if st.Active["okproxy-client-a0"] || st.Active["okproxy-client-go-a0"] {
-				code = "200"
+				code, body = "200", "ok"
+				if st.fault("curl returns 401") {
+					code, body = "401", "Unauthorized"
+				}
 			} else {
-				code = "502"
+				code, body = "502", "Tunnel client not connected for a0.example.com"
 			}
-			if st.Active["okproxy-client-go-a0"] && st.fault("public address broken") {
-				code = "502"
+			if st.Active["okproxy-client-go-a0"] {
+				switch {
+				case st.fault("public address broken"):
+					code, body = "502", "Bad Gateway"
+				case st.fault("curl partial body"):
+					code, body, rc = "200", "truncated", 18
+				case st.fault("curl returns 404 unknown"):
+					code, body = "404", "Unknown tunnel domain"
+				}
 			}
 			return
 		}
 		domain := strings.TrimPrefix(option(args, "-H"), "Host: ")
+		reqPath := "/"
+		if rest, ok := strings.CutPrefix(url, "http://127.0.0.1:8080"); ok && rest != "" {
+			reqPath = rest
+		}
 		goArgs := st.Running["okproxy-go"]
 		live := st.Active["okproxy-go"] && option(goArgs, "--http-addr") == "127.0.0.1:8080"
 		if rest, ok := strings.CutPrefix(url, "https://"); ok {
-			domain = strings.TrimSuffix(rest, "/")
+			d, p, hasSlash := strings.Cut(rest, "/")
+			domain = d
+			if hasSlash {
+				reqPath = "/" + p
+			}
 			edge := st.Active["okproxy-go"] && slices.Contains(goArgs, "--edge")
 			if !strings.Contains(option(args, "--resolve"), domain+":443:127.0.0.1") || !edge && !st.Active["caddy"] {
 				return
 			}
 			live = live || edge
 		}
-		_, noTrial := os.Stat(st.Dir + "/root/run/systemd/system/okproxy-go.service")
-		if live && noTrial == nil && st.fault("the new state answers 502") {
-			code = "502"
+		if live && inTrial && st.fault("the new state answers 502") {
+			code, body = "502", "Bad Gateway"
+		} else if live && inTrial && st.fault("curl partial body") {
+			code, body, rc = "200", "truncated", 18
+		} else if live && inTrial && st.fault("curl returns 404 unknown") {
+			code, body = "404", "Unknown tunnel domain"
+		} else if live && st.fault("curl returns 401") {
+			code, body = "401", "Unauthorized"
+		} else if live && st.fault("curl path healthz") {
+			if reqPath == "/healthz" {
+				code, body = "200", "healthy"
+			} else {
+				code, body = "500", "root broken"
+			}
 		} else if live || st.Active["okproxy"] && st.Faults["node is broken"] == 0 {
-			code = "404"
+			code, body = "404", "Unknown tunnel domain"
 			if slices.Contains(clientDomains(st), domain) {
-				code = "200"
+				code, body = "200", "ok"
 			}
 		}
 	})
+	if outFile != "" && outFile != "/dev/null" {
+		os.WriteFile(outFile, []byte(body), 0o600)
+	}
 	fmt.Print(code)
+	if rc != 0 {
+		return rc
+	}
 	if code == "000" {
 		return 7
 	}

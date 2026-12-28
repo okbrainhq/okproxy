@@ -139,9 +139,11 @@ func (s *sandbox) expectStage(stage string) {
 func (s *sandbox) nothingPending() {
 	s.Helper()
 	for _, path := range []string{
-		"/run/okproxy-go-pending", "/run/systemd/system/okproxy-go.service", "/usr/local/lib/systemd/system/okproxy-go.service.new",
+		"/run/okproxy-go-pending", "/opt/okproxy-go/pending.state", "/opt/okproxy-go/rollback-backup",
+		"/run/systemd/system/okproxy-go.service", "/usr/local/lib/systemd/system/okproxy-go.service.new",
 		"/opt/okproxy-go/current.new", "/opt/okproxy-go/deploy/new.okproxy", "/opt/okproxy-go/deploy/okproxy",
-		"/var/lib/okproxy/server.okproxy.new", "/var/lib/okproxy/caddy-import",
+		"/opt/okproxy-go/deploy/new-registry.json", "/var/lib/okproxy/server.okproxy.new",
+		"/var/lib/okproxy/registry.json.new", "/var/lib/okproxy/caddy-import",
 	} {
 		if s.exists(s.root + path) {
 			s.Errorf("left behind: %s", path)
@@ -406,10 +408,13 @@ func TestServerRecoveryFails(t *testing.T) {
 
 func TestServerEnableFails(t *testing.T) {
 	s := serverAt(t, "side")
+	unit := s.read(s.unitPath())
 	s.fault("systemctl enable okproxy-go", 1)
-	s.fails("the new state runs, but okproxy-go is not enabled", serverScript, "cutover")
-	if st := s.state(); !st.Active["okproxy-go"] || !st.Enabled["okproxy"] {
-		t.Error("the live server was stopped, or nothing starts at boot")
+	s.fails("failed to enable okproxy-go", serverScript, "cutover")
+	// B2: enable failure inside keep must roll back cleanly to the prior stage.
+	s.expectStage("side")
+	if s.read(s.unitPath()) != unit {
+		t.Error("the permanent unit was not restored after enable failure")
 	}
 }
 
@@ -474,13 +479,23 @@ func TestServerUpdate(t *testing.T) {
 			s.must(err)
 			s.binaries("v2")
 			s.write(s.local+"/server.okproxy", identity2)
+			// M2: even when the local CA has a newer pending registry, update must NOT publish it.
 			s.write(s.local+"/registry.json", "generation 2\n")
 			s.ok(serverScript, "update")
 			s.expectStage(stage)
 			release, _ := os.Readlink(s.root + "/opt/okproxy-go/current")
 			s.contains(release, "/releases/v2-")
-			if s.read(s.root+"/var/lib/okproxy/server.okproxy") != identity2 || s.read(s.root+"/var/lib/okproxy/registry.json") != "generation 2\n" {
-				t.Error("the identity or the registry is old")
+			if s.read(s.root+"/var/lib/okproxy/server.okproxy") != identity2 {
+				t.Error("the identity was not updated")
+			}
+			if got := s.read(s.root + "/var/lib/okproxy/registry.json"); got != "generation 1\n" {
+				t.Errorf("update touched registry: got %q, want generation 1", got)
+			}
+
+			// Explicit registry publication updates it separately.
+			s.ok(serverScript, "registry")
+			if got := s.read(s.root + "/var/lib/okproxy/registry.json"); got != "generation 2\n" {
+				t.Errorf("registry: got %q, want generation 2", got)
 			}
 
 			s.ok(serverScript, "update", "--previous")
@@ -566,13 +581,30 @@ func TestServerRegistry(t *testing.T) {
 		t.Errorf("registry: %q", got)
 	}
 
+	// B1: an unrelated legacy health error must NOT fail a healthy registry update or downgrade it.
 	s.write(s.local+"/registry.json", "generation 6\n")
-	s.fault("old generation", -1)
-	s.fails("the previous file is back", serverScript, "registry")
-	if got := s.read(path); got != "generation 5\n" {
+	s.fault("legacy unhealthy", -1)
+	out := s.ok(serverScript, "registry")
+	s.contains(out, "The server uses generation 6 now", "unrelated legacy health fault")
+	if got := s.read(path); got != "generation 6\n" {
 		t.Errorf("registry: %q", got)
 	}
 	s.change(func(st *state) { st.Faults = map[string]int{} })
+
+	// B1: if confirmation times out or registry is unhealthy, NEVER downgrade registry.json on disk.
+	s.write(s.local+"/registry.json", "generation 7\n")
+	s.fault("old generation", -1)
+	s.fails("was kept on disk", serverScript, "registry")
+	if got := s.read(path); got != "generation 7\n" {
+		t.Errorf("registry was downgraded to %q, must preserve generation 7", got)
+	}
+	s.change(func(st *state) { st.Faults = map[string]int{} })
+
+	// Re-uploading the identical generation 7 confirms cleanly without ever moving an old file back.
+	s.contains(s.ok(serverScript, "registry"), "The registry is unchanged", "The server uses generation 7 now")
+	if got := s.read(path); got != "generation 7\n" {
+		t.Errorf("registry: %q", got)
+	}
 	s.expectStage("legacy")
 }
 
@@ -820,4 +852,436 @@ func TestServerNoValueInRemoteCommands(t *testing.T) {
 		}
 		return nil
 	})
+}
+
+// newFreshHost creates a completely clean Linux host with no Node, Caddy or prior okproxy state.
+func newFreshHost(t *testing.T) *sandbox {
+	t.Helper()
+	s := newSandbox(t)
+	s.binaries("v1")
+	s.write(s.local+"/server.okproxy", identity1)
+	s.write(s.local+"/registry.json", "generation 1\n")
+	s.useFresh()
+	return s
+}
+
+func (s *sandbox) useFresh(pairs ...string) {
+	s.settings(with(map[string]string{
+		"DIST":            s.local + "/dist",
+		"SERVER_IDENTITY": s.local + "/server.okproxy",
+		"REGISTRY":        s.local + "/registry.json",
+		"ACCEPT_TOS":      "yes",
+		"ACME_CONTACT":    "ops@new.example.com",
+		"LIVE_DOMAINS":    "",
+		"EXPECT_SESSIONS": "",
+	}, pairs...))
+}
+
+func TestServerFreshInstallAndLifecycle(t *testing.T) {
+	for _, mode := range []string{"local", "ssh"} {
+		t.Run(mode, func(t *testing.T) {
+			s := newFreshHost(t)
+			targetArgs := func(action string, extra ...string) []string {
+				args := []string{action}
+				if mode == "local" {
+					args = append(args, "--local")
+				} else {
+					args = append(args, "deploy@new-server.example.com")
+				}
+				return append(args, extra...)
+			}
+
+			// Dry-run changes nothing on the fresh host.
+			before := s.snapshot(s.root)
+			dryOut := s.ok(serverScript, targetArgs("fresh", "--dry-run")...)
+			s.contains(dryOut, "Dry run", "--edge", "--accept-tos")
+			if s.snapshot(s.root) != before {
+				t.Error("fresh --dry-run changed files")
+			}
+
+			// Real fresh install directly to native Go edge (no Node/Caddy, 0 clients connected).
+			s.forgetCalls()
+			out := s.ok(serverScript, targetArgs("fresh")...)
+			s.contains(out, "The Go edge server is live on ports 80, 443 and 9443", "RESULT: ok")
+			if mode == "local" {
+				s.lacks(s.calls(), "ssh ", "scp ")
+			} else {
+				s.contains(s.calls(), "ssh -T deploy@new-server.example.com")
+			}
+			s.nothingPending()
+			st := s.state()
+			if !st.Active["okproxy-go"] || !st.Enabled["okproxy-go"] {
+				t.Fatalf("fresh server not active/enabled: active=%v enabled=%v", st.Active, st.Enabled)
+			}
+			args := strings.Join(st.Running["okproxy-go"], " ")
+			s.contains(args, "--edge", "--edge-http-addr :80", "--edge-https-addr :443", "--tls-addr :9443",
+				"--accept-tos", "--acme-contact ops@new.example.com")
+			s.lacks(args, "--legacy", "--behind-proxy", "--http-addr")
+			unitText := s.read(s.unitPath())
+			s.contains(unitText, "# stage: edge\n", "AmbientCapabilities=CAP_NET_BIND_SERVICE")
+			s.lacks(unitText, "okproxy.service", "caddy.service")
+			for path, wantMode := range map[string]os.FileMode{"server.okproxy": 0o600, "registry.json": 0o644} {
+				info, err := os.Stat(s.root + "/var/lib/okproxy/" + path)
+				s.must(err)
+				if info.Mode().Perm() != wantMode {
+					t.Errorf("%s mode %v, want %v", path, info.Mode(), wantMode)
+				}
+			}
+
+			// Status works without legacy units.
+			stOut := s.ok(serverScript, targetArgs("status")...)
+			s.contains(stOut, "Stage:   edge", "Release: v1-", "generation 1", "registry healthy")
+			s.lacks(stOut, "Unit:    okproxy ", "Unit:    caddy ")
+
+			// Bootstrap update (before any client connects): updates binary & identity, NEVER touches registry (M2).
+			s.binaries("v2")
+			s.write(s.local+"/server.okproxy", identity2)
+			s.write(s.local+"/registry.json", "generation 2\n")
+			s.contains(s.ok(serverScript, targetArgs("update")...), "bootstrap update", "RESULT: ok")
+			if s.read(s.root+"/var/lib/okproxy/server.okproxy") != identity2 {
+				t.Error("server identity was not updated")
+			}
+			if got := s.read(s.root + "/var/lib/okproxy/registry.json"); got != "generation 1\n" {
+				t.Errorf("bootstrap update modified registry: got %q", got)
+			}
+
+			// Separate registry publication updates registry to generation 2.
+			s.contains(s.ok(serverScript, targetArgs("registry")...), "The server uses generation 2 now")
+			if got := s.read(s.root + "/var/lib/okproxy/registry.json"); got != "generation 2\n" {
+				t.Errorf("registry: got %q", got)
+			}
+
+			// Roll back binary with update --previous (bootstrap mode).
+			s.ok(serverScript, targetArgs("update", "--previous")...)
+			rel, _ := os.Readlink(s.root + "/opt/okproxy-go/current")
+			s.contains(rel, "/releases/v1-")
+
+			// Once a client connects, update with empty LIVE_DOMAINS/EXPECT_SESSIONS is refused.
+			s.change(func(st *state) { st.Clients = map[string]string{"app1": "app1.new.example.com"} })
+			s.binaries("v3")
+			s.fails("clients are connected; set LIVE_DOMAINS and EXPECT_SESSIONS", serverScript, targetArgs("update")...)
+
+			// Configure LIVE_DOMAINS and EXPECT_SESSIONS and update cleanly.
+			s.useFresh("LIVE_DOMAINS", "app1.new.example.com", "EXPECT_SESSIONS", "app1")
+			s.ok(serverScript, targetArgs("update")...)
+			rel, _ = os.Readlink(s.root + "/opt/okproxy-go/current")
+			s.contains(rel, "/releases/v3-")
+			s.nothingPending()
+		})
+	}
+}
+
+func TestServerFreshRefuses(t *testing.T) {
+	t.Run("missing explicit target even with DEPLOY_HOST set", func(t *testing.T) {
+		s := newFreshHost(t)
+		s.useFresh("DEPLOY_HOST", "deploy@old-server.example.com")
+		s.fails("fresh requires an explicit target", serverScript, "fresh")
+		if s.calls() != "" {
+			t.Errorf("unexpected remote calls: %s", s.calls())
+		}
+	})
+	t.Run("host and local both given", func(t *testing.T) {
+		s := newFreshHost(t)
+		s.fails("not both", serverScript, "fresh", "deploy@new.example.com", "--local")
+	})
+	t.Run("missing ACME consent", func(t *testing.T) {
+		s := newFreshHost(t)
+		s.useFresh("ACCEPT_TOS", "")
+		s.fails("ACCEPT_TOS=yes", serverScript, "fresh", "--local")
+	})
+	for name, pair := range map[string][]string{
+		"LEGACY_DIR":        {"LEGACY_DIR", "/var/lib/okproxy/current"},
+		"CADDY_DATA":        {"CADDY_DATA", "/var/lib/caddy"},
+		"CADDYFILE":         {"CADDYFILE", "/etc/caddy/Caddyfile"},
+		"FORWARD_CLIENT_IP": {"FORWARD_CLIENT_IP", "yes"},
+	} {
+		t.Run("rejects "+name, func(t *testing.T) {
+			s := newFreshHost(t)
+			s.useFresh(pair...)
+			s.fails("does not allow legacy or Caddy settings", serverScript, "fresh", "--local")
+		})
+	}
+	t.Run("missing SERVER_IDENTITY", func(t *testing.T) {
+		s := newFreshHost(t)
+		os.Remove(s.local + "/server.okproxy")
+		s.fails("fresh requires SERVER_IDENTITY", serverScript, "fresh", "--local")
+	})
+	t.Run("missing REGISTRY", func(t *testing.T) {
+		s := newFreshHost(t)
+		os.Remove(s.local + "/registry.json")
+		s.fails("fresh requires REGISTRY", serverScript, "fresh", "--local")
+	})
+	for name, setup := range map[string]func(*sandbox){
+		"existing okproxy-go": func(s *sandbox) {
+			s.ok(serverScript, "fresh", "--local")
+		},
+		"existing legacy Node unit": func(s *sandbox) {
+			s.write(s.dir+"/etc/okproxy.service", "ExecStart="+s.dir+"/bin/true\n")
+			s.change(func(st *state) { st.reload(); st.start("okproxy") })
+		},
+		"existing legacy dir": func(s *sandbox) {
+			s.write(s.root+"/var/lib/okproxy/current/ca/ca-cert.pem", "old")
+		},
+		"existing server.okproxy": func(s *sandbox) {
+			s.write(s.root+"/var/lib/okproxy/server.okproxy", identity1)
+		},
+		"existing registry.json": func(s *sandbox) {
+			s.write(s.root+"/var/lib/okproxy/registry.json", "generation 1\n")
+		},
+		"active caddy": func(s *sandbox) {
+			s.write(s.dir+"/etc/caddy.service", "ExecStart="+s.dir+"/bin/true\n")
+			s.change(func(st *state) { st.reload(); st.start("caddy") })
+		},
+	} {
+		t.Run("existing host: "+name, func(t *testing.T) {
+			s := newFreshHost(t)
+			setup(s)
+			s.fails("host is not fresh", serverScript, "fresh", "--local")
+		})
+	}
+}
+
+func TestServerFreshFailureCleanupAndRetry(t *testing.T) {
+	for name, setupFault := range map[string]func(*sandbox){
+		"unhealthy on first start": func(s *sandbox) {
+			s.fault("unhealthy", -1)
+		},
+		"commit fails moving unit": func(s *sandbox) {
+			s.fault("mv -f "+s.unitPath()+".new", 1)
+		},
+		"commit fails enabling unit": func(s *sandbox) {
+			s.fault("systemctl enable okproxy-go", 1)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newFreshHost(t)
+			setupFault(s)
+			out := s.fails("failed installation was cleaned up", serverScript, "fresh", "--local")
+			s.lacks(out, "The old state is back")
+			s.change(func(st *state) { st.Faults = map[string]int{} })
+			if s.exists(s.root+"/var/lib/okproxy/server.okproxy") ||
+				s.exists(s.root+"/var/lib/okproxy/registry.json") ||
+				s.exists(s.root+"/opt/okproxy-go/current") ||
+				s.exists(s.unitPath()) {
+				t.Error("failed fresh install left permanent artifacts behind")
+			}
+			s.nothingPending()
+			// Retry succeeds cleanly.
+			s.ok(serverScript, "fresh", "--local")
+			if st := s.state(); !st.Active["okproxy-go"] || !st.Enabled["okproxy-go"] {
+				t.Error("retry of fresh install did not leave okproxy-go running and enabled")
+			}
+		})
+	}
+}
+
+func TestServerCommitStageRollback(t *testing.T) {
+	setupFreshLive := func(t *testing.T) (*sandbox, string) {
+		t.Helper()
+		s := newFreshHost(t)
+		s.ok(serverScript, "fresh", "--local")
+		s.change(func(st *state) { st.Clients = map[string]string{"app1": "app1.new.example.com"} })
+		s.useFresh("LIVE_DOMAINS", "app1.new.example.com", "EXPECT_SESSIONS", "app1")
+		oldRel, err := os.Readlink(s.root + "/opt/okproxy-go/current")
+		s.must(err)
+		return s, oldRel
+	}
+
+	// Failure at every commit stage inside keep must restore identity, release symlink,
+	// permanent unit, and enabled state.
+	for name, faultFn := range map[string]func(*sandbox){
+		"mv current fails after identity moved": func(s *sandbox) {
+			s.fault("mv -fT", 1)
+		},
+		"mv unit fails after identity and current moved": func(s *sandbox) {
+			s.fault("mv -f "+s.unitPath()+".new", 1)
+		},
+		"enable fails after files moved": func(s *sandbox) {
+			s.fault("systemctl enable okproxy-go", 1)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, oldRel := setupFreshLive(t)
+			oldUnit := s.read(s.unitPath())
+			s.binaries("v2")
+			s.write(s.local+"/server.okproxy", identity2)
+			faultFn(s)
+
+			out := s.fails("The old state is back.", serverScript, "update", "--local")
+			s.contains(out, "RESULT: failed")
+			s.change(func(st *state) { st.Faults = map[string]int{} })
+			s.nothingPending()
+
+			gotRel, _ := os.Readlink(s.root + "/opt/okproxy-go/current")
+			if gotRel != oldRel {
+				t.Errorf("current release=%s, want %s", gotRel, oldRel)
+			}
+			if gotID := s.read(s.root + "/var/lib/okproxy/server.okproxy"); gotID != identity1 {
+				t.Errorf("identity was not restored: %q", gotID)
+			}
+			if gotUnit := s.read(s.unitPath()); gotUnit != oldUnit {
+				t.Errorf("permanent unit was not restored")
+			}
+			st := s.state()
+			if !st.Active["okproxy-go"] || !st.Enabled["okproxy-go"] {
+				t.Errorf("restored service state bad: active=%v enabled=%v", st.Active, st.Enabled)
+			}
+		})
+	}
+
+	t.Run("disable old unit fails during cutover commit", func(t *testing.T) {
+		s := serverAt(t, "side")
+		oldUnit := s.read(s.unitPath())
+		s.fault("systemctl disable okproxy", 1)
+		s.fails("The old state is back.", serverScript, "cutover")
+		s.expectStage("side")
+		if s.read(s.unitPath()) != oldUnit {
+			t.Error("unit not restored after disable failure")
+		}
+	})
+
+	t.Run("honest failure when recovered service fails health check", func(t *testing.T) {
+		s, oldRel := setupFreshLive(t)
+		s.binaries("v2")
+		s.write(s.local+"/server.okproxy", identity2)
+		s.fault("mv -f "+s.unitPath()+".new", 1)
+		// Recovery restores files, starts okproxy-go, then health check fails.
+		s.fault("okproxy status --status-file "+s.root+"/run/okproxy/status.json --wait 15s", -1)
+		out := s.fails("MANUAL ACTION NEEDED", serverScript, "update", "--local")
+		s.lacks(out, "The old state is back.")
+		if gotRel, _ := os.Readlink(s.root + "/opt/okproxy-go/current"); gotRel != oldRel {
+			t.Errorf("current release=%s, want %s", gotRel, oldRel)
+		}
+		if s.read(s.root+"/var/lib/okproxy/server.okproxy") != identity1 {
+			t.Error("identity was not restored")
+		}
+	})
+
+	t.Run("incomplete restore keeps backup and blocks new deploys until recovered", func(t *testing.T) {
+		s, oldRel := setupFreshLive(t)
+		s.binaries("v2")
+		s.write(s.local+"/server.okproxy", identity2)
+		// Fail both permanent unit move and restore move of unit file.
+		s.fault("mv -f "+s.unitPath()+".new", 1)
+		s.fault("mv -f "+s.unitPath()+".restore", 1)
+		out := s.fails("MANUAL ACTION NEEDED: incomplete rollback", serverScript, "update", "--local")
+		s.lacks(out, "The old state is back.")
+		if !s.exists(s.root + "/opt/okproxy-go/pending.state") {
+			t.Fatal("pending.state was deleted despite incomplete rollback")
+		}
+		s.contains(s.ok(serverScript, "status", "--local"), "interrupted commit pending recovery")
+		s.fails("interrupted during commit", serverScript, "update", "--local")
+
+		// Manual recover completes rollback cleanly.
+		cmd := exec.Command("bash", s.root+"/opt/okproxy-go/deploy/server-remote-go.sh", "recover")
+		cmd.Env = s.env
+		s.finish(cmd)
+		s.nothingPending()
+		if gotRel, _ := os.Readlink(s.root + "/opt/okproxy-go/current"); gotRel != oldRel {
+			t.Errorf("current release=%s, want %s", gotRel, oldRel)
+		}
+		if s.read(s.root+"/var/lib/okproxy/server.okproxy") != identity1 {
+			t.Error("identity not restored after manual recover")
+		}
+	})
+
+	t.Run("reboot mid-commit recovers via boot recovery unit", func(t *testing.T) {
+		s, oldRel := setupFreshLive(t)
+		s.binaries("v2")
+		s.write(s.local+"/server.okproxy", identity2)
+		// Trigger a simulated power loss + reboot right after current.new moves over current.
+		s.fault("reboot during commit", 1)
+		s.fails("", serverScript, "update", "--local")
+		s.nothingPending()
+		if gotRel, _ := os.Readlink(s.root + "/opt/okproxy-go/current"); gotRel != oldRel {
+			t.Errorf("after boot recovery current=%s, want %s", gotRel, oldRel)
+		}
+		if s.read(s.root+"/var/lib/okproxy/server.okproxy") != identity1 {
+			t.Error("after boot recovery identity was not restored")
+		}
+		st := s.state()
+		if !st.Active["okproxy-go"] || !st.Enabled["okproxy-go"] {
+			t.Errorf("after boot recovery service not active/enabled: %v %v", st.Active, st.Enabled)
+		}
+		s.contains(s.deployLog(), "Boot recovery restored the previous permanent state.")
+	})
+}
+
+func TestServerWebsiteChecks(t *testing.T) {
+	setupFreshLive := func(t *testing.T) *sandbox {
+		t.Helper()
+		s := newFreshHost(t)
+		s.ok(serverScript, "fresh", "--local")
+		s.change(func(st *state) { st.Clients = map[string]string{"app1": "app1.new.example.com"} })
+		s.useFresh("LIVE_DOMAINS", "app1.new.example.com", "EXPECT_SESSIONS", "app1")
+		return s
+	}
+
+	t.Run("rejects partial transfer (curl exit 18 with 200)", func(t *testing.T) {
+		s := setupFreshLive(t)
+		s.binaries("v2")
+		s.fault("curl partial body", -1)
+		out := s.fails("transfer failed (curl exit 18, status 200)", serverScript, "update", "--local")
+		s.contains(out, "The old state is back.")
+	})
+
+	t.Run("rejects unknown-domain 404", func(t *testing.T) {
+		s := setupFreshLive(t)
+		s.binaries("v2")
+		s.fault("curl returns 404 unknown", -1)
+		out := s.fails("returned tunnel error (404)", serverScript, "update", "--local")
+		s.contains(out, "The old state is back.")
+	})
+
+	t.Run("rejects tunnel unknown-domain 404 even if LIVE_CHECKS lists 404", func(t *testing.T) {
+		s := setupFreshLive(t)
+		s.useFresh("LIVE_DOMAINS", "app1.new.example.com", "EXPECT_SESSIONS", "app1",
+			"LIVE_CHECKS", "app1.new.example.com/=200,404")
+		s.binaries("v2")
+		s.fault("curl returns 404 unknown", -1)
+		s.fails("returned tunnel error (404)", serverScript, "update", "--local")
+	})
+
+	t.Run("rejects unconfigured 401 and accepts intentional LIVE_CHECKS 401", func(t *testing.T) {
+		s := setupFreshLive(t)
+		s.fault("curl returns 401", -1)
+		s.binaries("v2")
+		s.fails("answers 401 (expected 2xx/3xx)", serverScript, "update", "--local")
+
+		s.useFresh("LIVE_DOMAINS", "app1.new.example.com", "EXPECT_SESSIONS", "app1",
+			"LIVE_CHECKS", "app1.new.example.com/=401,403")
+		s.ok(serverScript, "update", "--local")
+	})
+
+	t.Run("supports configured health path in LIVE_CHECKS", func(t *testing.T) {
+		s := setupFreshLive(t)
+		s.fault("curl path healthz", -1)
+		s.binaries("v2")
+		s.fails("answers 500", serverScript, "update", "--local")
+
+		s.useFresh("LIVE_DOMAINS", "app1.new.example.com", "EXPECT_SESSIONS", "app1",
+			"LIVE_CHECKS", "app1.new.example.com/healthz=200")
+		s.ok(serverScript, "update", "--local")
+	})
+
+	t.Run("validates LIVE_CHECKS syntax", func(t *testing.T) {
+		s := setupFreshLive(t)
+		s.useFresh("LIVE_DOMAINS", "app1.new.example.com", "EXPECT_SESSIONS", "app1",
+			"LIVE_CHECKS", "other.example.com/=200")
+		s.fails("is not in LIVE_DOMAINS", serverScript, "update", "--local")
+	})
+}
+
+func TestServerEdgeRetryAfterImport(t *testing.T) {
+	s := serverAt(t, "proxy")
+	s.fault("the new state answers 502", -1)
+	out := s.fails("The old state is back.", serverScript, "edge")
+	s.contains(out, "Imported 1 certificate(s): app.example.com", "Usable 1 certificate(s): app.example.com")
+	s.change(func(st *state) { st.Faults = map[string]int{} })
+	s.expectStage("proxy")
+
+	// Retry with unchanged Caddy certs: 0 newly imported, 1 retained, 1 usable -> must succeed (M4).
+	out = s.ok(serverScript, "edge")
+	s.contains(out, "Imported 0 certificate(s):", "Retained 1 certificate(s): app.example.com", "Usable 1 certificate(s): app.example.com")
+	s.expectStage("edge")
 }

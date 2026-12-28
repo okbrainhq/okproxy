@@ -1022,6 +1022,21 @@ func TestImportCaddy(t *testing.T) {
 	if names, err := importCaddy(w.dir, caddy, w.ca.Roots, now, nil); err != nil || len(names) != 0 {
 		t.Errorf("second import: %q, %v", names, err)
 	}
+	res, err := importCaddyResult(w.dir, caddy, w.ca.Roots, now, nil)
+	if err != nil || len(res.Imported) != 0 || !reflect.DeepEqual(res.Retained, []string{domain}) || !reflect.DeepEqual(res.Usable, []string{domain}) {
+		t.Errorf("second import result: %+v, %v", res, err)
+	}
+	// Adding a second domain in Caddy retains the first and imports the second.
+	write("acme-v02.api.letsencrypt.org-directory", other, issue(w.ca, other, now.Add(-day), 70*day), keyData)
+	// An untrusted stored certificate with a longer lifetime must be replaced, not retained.
+	untrusted := acmetest.New(t)
+	if err := (store{w.dir}).saveCertificate(other, issue(untrusted, other, now.Add(-day), 200*day), keyData, record{}); err != nil {
+		t.Fatal(err)
+	}
+	res, err = importCaddyResult(w.dir, caddy, w.ca.Roots, now, nil)
+	if err != nil || !reflect.DeepEqual(res.Imported, []string{other}) || !reflect.DeepEqual(res.Retained, []string{domain}) || !reflect.DeepEqual(res.Usable, []string{domain, other}) {
+		t.Errorf("partial import result: %+v, %v", res, err)
+	}
 	if _, err := ImportCaddy(w.dir, filepath.Join(caddy, "nothing"), nil); err == nil {
 		t.Error("a missing directory is not an error")
 	}

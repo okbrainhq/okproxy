@@ -123,11 +123,18 @@ func TestUnitsAreValid(t *testing.T) {
 		t.Run(stage, func(t *testing.T) {
 			s := serverAt(t, stage)
 			verify(t, s.unitPath())
+			verify(t, s.root+"/usr/local/lib/systemd/system/okproxy-recovery-go.service")
 			s.ok(serverScript, "status")
 			// The unit of the deployment itself stays in /run until the next boot.
 			verify(t, s.root+"/run/systemd/system/okproxy-go-deploy.service")
 		})
 	}
+	t.Run("fresh edge", func(t *testing.T) {
+		s := newFreshHost(t)
+		s.ok(serverScript, "fresh", "--local")
+		verify(t, s.unitPath())
+		verify(t, s.root+"/usr/local/lib/systemd/system/okproxy-recovery-go.service")
+	})
 	for _, scope := range []string{"system", "user"} {
 		t.Run(scope, func(t *testing.T) {
 			s := newClient(t, scope)

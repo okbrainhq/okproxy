@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# Installs and operates the Go client on a Linux machine. See docs/deploy.md.
+# Installs and operates the Go client on a Linux machine. See docs/fresh-install.md and docs/deploy.md.
 set -euo pipefail
 
 usage() {
     cat <<'TEXT'
 usage: scripts/deploy/client-go.sh ACTION [user@host | --local] [--dry-run]
 
-  install     install the client and start it; replaces OLD_UNIT if that is set.
-              Returns to the old state by itself if the tunnel does not connect
-  update      new binary and identity, with the same check.
+  install     install the client and start it; requires a fresh IDENTITY file.
+              Replaces OLD_UNIT only if that is set; rolls back if checks fail
+  update      new binary and/or renewed identity, with the same check.
               With --previous: back to the previous binary
   uninstall   remove the client; starts OLD_UNIT again if that is set
   status      show the state and the last deployment
@@ -42,7 +42,7 @@ esac
 
 CONFIG=${OKPROXY_CONFIG:-.deploy.client-go}
 DEPLOY_HOST='' SSH_PORT='' DIST=dist CLIENT_NAME='' IDENTITY='' TARGET='' SCOPE=system
-OLD_UNIT='' CHECK_URL='' MULTIPATH='' PRESERVE_HOST='' PARALLEL_SOCKETS=1
+OLD_UNIT='' CHECK_URL='' CHECK_STATUS='' MULTIPATH='' PRESERVE_HOST='' PARALLEL_SOCKETS=1
 [ -f "$CONFIG" ] || die "$CONFIG is missing: copy .deploy.client-go.example"
 # shellcheck source=/dev/null
 . "$CONFIG"
@@ -57,7 +57,11 @@ done
 [ -n "$TARGET" ] || die "TARGET is not set in $CONFIG"
 case "$SCOPE" in system | user) ;; *) die "SCOPE must be system or user" ;; esac
 case "$PARALLEL_SOCKETS" in '' | *[!0-9]*) die "PARALLEL_SOCKETS must be a number" ;; esac
-clean_values TARGET CHECK_URL
+clean_values TARGET CHECK_URL CHECK_STATUS
+if [ -n "$CHECK_STATUS" ]; then
+    grep -Eq '^[0-9]{3}(,[0-9]{3})*$' <<<"$CHECK_STATUS" ||
+        die "CHECK_STATUS must be comma-separated 3-digit HTTP codes (e.g. 200 or 401,403)"
+fi
 OLD_UNIT=${OLD_UNIT%.service}
 if [ -z "$LOCAL" ]; then
     HOST=${HOST:-$DEPLOY_HOST}
@@ -68,16 +72,22 @@ STAGE=$(mktemp -d)
 at_exit 'rm -rf "${STAGE:?}"'
 stage scripts/deploy/lib-go.sh lib-go.sh
 stage scripts/deploy/client-remote-go.sh client-remote-go.sh
-stage_settings DRY_RUN PREVIOUS CLIENT_NAME TARGET SCOPE OLD_UNIT CHECK_URL \
+stage_settings DRY_RUN PREVIOUS CLIENT_NAME TARGET SCOPE OLD_UNIT CHECK_URL CHECK_STATUS \
     MULTIPATH PRESERVE_HOST PARALLEL_SOCKETS
 
-if [ "$ACTION" = install ] || { [ "$ACTION" = update ] && [ -z "$PREVIOUS" ]; }; then
-    machine=$(on_target "uname -m") || die "cannot reach $HOST"
+if [ "$ACTION" = install ]; then
+    [ -n "$IDENTITY" ] && [ -f "$IDENTITY" ] ||
+        die "IDENTITY is not set or file not found: ${IDENTITY:-<empty>} (first install requires a fresh .okproxy file)"
+    machine=$(on_target "uname -m") || die "cannot reach ${HOST:-localhost}"
     stage_binary "$machine"
-    if [ -f "$IDENTITY" ]; then
+    stage "$IDENTITY" new.okproxy
+elif [ "$ACTION" = update ] && [ -z "$PREVIOUS" ]; then
+    machine=$(on_target "uname -m") || die "cannot reach ${HOST:-localhost}"
+    stage_binary "$machine"
+    if [ -n "$IDENTITY" ] && [ -f "$IDENTITY" ]; then
         stage "$IDENTITY" new.okproxy
     else
-        say "No file IDENTITY here: the client keeps its identity."
+        say "No file IDENTITY here: the client keeps its installed identity."
     fi
 fi
 

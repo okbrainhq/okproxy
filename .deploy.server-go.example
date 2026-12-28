@@ -1,41 +1,45 @@
 # Settings of scripts/deploy/server-go.sh. Copy to .deploy.server-go (ignored by git).
 # The file is read by bash: quote values with spaces.
+# See docs/fresh-install.md for a brand-new Go-only edge server.
 
-# The server, as user@host. The user needs sudo.
-DEPLOY_HOST=deploy@tunnel.example.com
+# Target server as user@host (used by update, registry, status, firewall).
+# Not needed with --local. Note: `fresh` always requires an explicit user@host
+# or --local on the command line so an existing config cannot be hit by mistake.
+# DEPLOY_HOST=deploy@new-tunnel.example.com
 
 # SSH port. Default: what ssh uses. `firewall` also opens it.
 # SSH_PORT=2222
 
-# From `okproxy ca issue-server`. Needed for the first install and to renew.
-# Delete the file here once it is on the server.
+# From `okproxy ca issue-server`. Required for `fresh` and server identity renewal.
+# Delete the local copy once it is installed on the server.
 SERVER_IDENTITY=~/server.okproxy
 
-# The public list of valid identities. The CA keeps it up to date.
+# The public list of valid identities. Used by `fresh` and `registry` only
+# (`update` never touches the server's registry).
 # REGISTRY=~/.okproxy-ca/registry.json
 
 # Output of scripts/build-go.sh.
 # DIST=dist
 
-# Every domain that is online now. After each change they must answer, or the
-# server returns to the old state. During the migration these are also the
-# domains that an old Node client may still hold (--legacy-handover).
-LIVE_DOMAINS="app.example.com"
-
-# The clients that must come back after each change: the name of a Go client, or
-# legacy:N for an old Node client with certificate serial N. `status` lists them.
-EXPECT_SESSIONS="legacy:2"
-
-# The certificates of the old server: the directory with certs/ and ca/.
-# LEGACY_DIR=/var/lib/okproxy/current
-
-# Tell the web app the address of the visitor (X-Forwarded-For), behind Caddy.
-# FORWARD_CLIENT_IP=yes
-
-# Only for the action `edge`: HTTPS without Caddy. ACCEPT_TOS=yes means that you
-# agree to the terms of Let's Encrypt, or of the ACME server that you set here.
+# Native Go HTTPS (--edge on ports 80/443). ACCEPT_TOS=yes confirms you agree
+# to the terms of Let's Encrypt (or ACME_DIRECTORY). Required for `fresh`.
 # ACCEPT_TOS=yes
 # ACME_CONTACT=you@example.com
 # ACME_DIRECTORY=https://acme-v02.api.letsencrypt.org/directory
+
+# Live domains and connected clients to verify during `update`.
+# Leave both empty for initial `fresh` bootstrap (and bootstrap updates before
+# any client is connected). Fill both in once your first client is connected.
+LIVE_DOMAINS=""
+EXPECT_SESSIONS=""
+
+# Optional per-domain health path and expected HTTP status codes for `update`
+# (format: "domain[/path]=code[,code...]"). Defaults to "/" expecting 2xx/3xx.
+# Use this for apps that intentionally return 401/403 or expose a health path.
+# LIVE_CHECKS="app.example.com/healthz=200 admin.example.com/=401,403"
+
+# --- Legacy/migration only (leave unset for fresh installs) ---
+# LEGACY_DIR=/var/lib/okproxy/current
+# FORWARD_CLIENT_IP=yes
 # CADDY_DATA=/var/lib/caddy/.local/share/caddy
 # CADDYFILE=/etc/caddy/Caddyfile

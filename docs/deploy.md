@@ -1,12 +1,18 @@
 # Deploying okproxy (Go)
 
-You run every command yourself, in the repository, on your own computer. The
-Mac script is the exception: it runs on the Mac.
+> **Deploying to a brand-new server?** Follow **[fresh-install.md](fresh-install.md)**
+> (`scripts/deploy/server-go.sh fresh <user@new-host | --local>`). It installs
+> native Go `--edge` (ports 80/443 + 9443) directly with no Node, Caddy, or SSH
+> requirement, and leaves any old setup untouched.
+
+You run every command in the repository on your own computer, or directly on a
+Linux server/client with `--local` (no SSH required). The Mac script runs on
+the Mac.
 
 - [1. How it works](#1-how-it-works)
 - [2. Prepare](#2-prepare)
-- [3. First installation](#3-first-installation)
-- [4. Moving the live system from Node to Go](#4-moving-the-live-system-from-node-to-go)
+- [3. First installation (fresh server)](#3-first-installation-fresh-server)
+- [4. Moving a live system from Node to Go](#4-moving-a-live-system-from-node-to-go)
 - [5. Moving away from Caddy](#5-moving-away-from-caddy)
 - [6. Updates](#6-updates)
 - [7. Renewal](#7-renewal)
@@ -15,29 +21,45 @@ Mac script is the exception: it runs on the Mac.
 
 ## 1. How it works
 
-The server is always in one stage. Each action goes one step, and `rollback`
-goes one step back.
+A **fresh server** starts directly in stage `edge` using `server-go.sh fresh`
+(native Go ACME HTTPS on ports 80/443 and tunnel on 9443, no Node or Caddy).
+Legacy hosts migrating from Node/Caddy move through four stages:
 
 | Stage | Reached with | Port 9443 and 127.0.0.1:8080 | Browsers reach | Old Node clients |
 |---|---|---|---|---|
 | `side` | `install` | Node server; Go tests on 127.0.0.1:9444 and :8081 | Caddy | work |
 | `legacy` | `cutover` | Go | Caddy | work |
 | `proxy` | `end-legacy` | Go | Caddy | refused |
-| `edge` | `edge` | Go (only 9443) | Go | refused |
+| `edge` | `fresh` or `edge` | Go (only 9443) | Go | refused |
 
 Every change of a stage and every update works like this:
 
 1. All checks run first. If one fails, nothing was changed.
-2. The new state starts. Clients reconnect within a few seconds.
-3. The gate waits up to 90 seconds for all `EXPECT_SESSIONS`, then all
-   `LIVE_DOMAINS` must answer.
-4. If anything fails, the old state starts again by itself.
+2. Pre-commit state (prior release target, permanent unit, identity, and
+   enabled states) is backed up persistently under `/opt/okproxy-go/` (or
+   `/opt/okproxy-client-go/<name>/`).
+3. The new state starts in `/run`. Clients reconnect within a few seconds.
+4. The gate waits up to 90 seconds for all `EXPECT_SESSIONS`, then probes all
+   `LIVE_DOMAINS` (requiring a complete `curl` transfer, rejecting okproxy's
+   own router errors such as `Unknown tunnel domain`, and checking `2xx`/`3xx`
+   or explicit `LIVE_CHECKS` codes).
+5. `keep` commits permanent files, reloads systemd, and updates boot enablement
+   while keeping the persistent recovery marker active until every step
+   succeeds.
+6. If any trial, gate, or commit step fails (or a reboot interrupts commit),
+   recovery restores every modified object and boot state and verifies the
+   recovered service before claiming `The old state is back.`. If restoration or
+   verification fails, it prints `MANUAL ACTION NEEDED` and preserves the
+   backup.
 
 This runs on the server as its own systemd unit. **If your SSH connection drops,
 do nothing**: it finishes or goes back alone. Look at the result with `status`.
-A reboot in the middle also returns to the old state.
+A boot-recovery oneshot unit (`okproxy-recovery-go.service` /
+`okproxy-client-recovery-<name>.service`) reconciles interrupted commits on
+startup.
 
-Add `--dry-run` to any action to see what it would do.
+Add `--dry-run` to any action to see what it would do. Add `--local` to run
+directly on the target Linux host without SSH.
 
 Files on the server:
 
@@ -45,10 +67,12 @@ Files on the server:
 |---|---|
 | `/opt/okproxy-go/current`, `previous` | the release in use and the one before |
 | `/opt/okproxy-go/deploy.log` | the last deployment |
-| `/usr/local/lib/systemd/system/okproxy-go.service` | the unit |
+| `/opt/okproxy-go/pending.state`, `rollback-backup/` | persistent recovery state during a deployment (removed on completion) |
+| `/usr/local/lib/systemd/system/okproxy-go.service` | the server unit |
+| `/usr/local/lib/systemd/system/okproxy-recovery-go.service` | boot-recovery oneshot for interrupted commits |
 | `/var/lib/okproxy/server.okproxy` | private keys of the server |
-| `/var/lib/okproxy/registry.json` | who may connect |
-| `/var/lib/okproxy/current/` | certificates of the old Node server, only read |
+| `/var/lib/okproxy/registry.json` | who may connect (updated only by `fresh`, `install`, or `registry`) |
+| `/var/lib/okproxy/acme/` | ACME account and TLS certificates (`--edge`) |
 
 ## 2. Prepare
 
@@ -78,41 +102,53 @@ okproxy ca issue-server --host tunnel.example.com --out ~/server.okproxy
 `--host` is the name that clients connect to. Copy `~/.okproxy-ca` to an offline
 place now. Without it and its passphrase you can never issue anything again.
 
-## 3. First installation
+## 3. First installation (fresh server)
 
-For a new server without the old okproxy. DNS for the tunnel host and for every
-app domain must already point to the server.
+See **[fresh-install.md](fresh-install.md)** for the full step-by-step guide
+with file transfer boundaries, separate hostnames, and `--local` (no-SSH) setup.
 
-1. **Server.** Set `DEPLOY_HOST` and `SERVER_IDENTITY`. Leave `LIVE_DOMAINS` and
-   `EXPECT_SESSIONS` empty for now.
+Summary for a brand-new server (no Node or Caddy):
+
+1. **Server.** In `.deploy.server-go`, set `SERVER_IDENTITY`, `REGISTRY`, and
+   `ACCEPT_TOS=yes` (and optional `ACME_CONTACT`). Leave `LIVE_DOMAINS` and
+   `EXPECT_SESSIONS` empty for initial bootstrap, and leave legacy/Caddy
+   settings unset. Run with an explicit target (`--local` on the server or
+   `user@new-host` over SSH):
 
    ```bash
-   okproxy ca issue-client --name nas --domain nas.example.com \
-     --server tunnel.example.com:9443 --out ~/nas.okproxy
-   scripts/deploy/server-go.sh install
-   scripts/deploy/server-go.sh firewall    # allows SSH first, then turns UFW on
-   scripts/deploy/server-go.sh cutover
+   scripts/deploy/server-go.sh fresh --local          # or: fresh deploy@new-tunnel.example.com
+   scripts/deploy/server-go.sh firewall --local       # allows SSH + 80, 443, 9443, enables UFW
+   scripts/deploy/server-go.sh status --local
    ```
 
    If your provider has its own firewall, open 80, 443 and 9443 there.
 
-2. **Client.** Leave `CHECK_URL` empty for now, because HTTPS does not work yet.
+2. **First client.** Issue the client identity on your admin machine and publish
+   the registry separately:
 
    ```bash
-   scripts/deploy/client-go.sh install             # or: install --local
+   okproxy ca issue-client --name nas --domain nas.new.example.com \
+     --server new-tunnel.example.com:9443 --out ~/nas.okproxy
+   scripts/deploy/server-go.sh registry --local       # or: registry
    ```
 
-3. **HTTPS.** Set `LIVE_DOMAINS="nas.example.com"`, `EXPECT_SESSIONS="nas"` and
-   `ACCEPT_TOS=yes`.
+   In `.deploy.client-go`, pick a distinct `CLIENT_NAME`, set `IDENTITY` to the
+   fresh `.okproxy` file, leave `OLD_UNIT` blank for an independent service, and
+   leave `CHECK_URL` blank until DNS points to the new server:
 
    ```bash
-   scripts/deploy/server-go.sh edge
+   scripts/deploy/client-go.sh install --local        # or: install
    ```
 
-4. **Check:** `https://nas.example.com/` works in a browser. Then set `CHECK_URL`
-   and delete `~/server.okproxy` and `~/nas.okproxy`.
+3. **Verify and lock in gates.** Open `https://nas.new.example.com/` (native
+   `--edge` obtains its ACME certificate automatically). Then set
+   `LIVE_DOMAINS="nas.new.example.com"` and `EXPECT_SESSIONS="nas"` in
+   `.deploy.server-go` (plus `LIVE_CHECKS` if an app intentionally returns
+   `401`/`403` or uses a health path), optionally set `CHECK_URL` (and
+   `CHECK_STATUS` if needed) in `.deploy.client-go`, and delete the local
+   transfer copies `~/server.okproxy` and `~/nas.okproxy`.
 
-## 4. Moving the live system from Node to Go
+## 4. Moving a live system from Node to Go
 
 Do the phases in this order. You can stop after any phase and continue days later.
 
@@ -291,9 +327,21 @@ Public certificates now renew by themselves. Port 80 must stay open for that.
 
 ```bash
 git pull && scripts/build-go.sh
-scripts/deploy/server-go.sh update
-scripts/deploy/client-go.sh update
+scripts/deploy/server-go.sh update                 # or: update --local
+scripts/deploy/client-go.sh update                 # or: update --local
 ```
+
+- `server-go.sh update` updates only the binary and/or server identity — it
+  **never** stages or modifies `/var/lib/okproxy/registry.json`. Publish
+  registry changes separately with `scripts/deploy/server-go.sh registry`.
+- Website checks require a complete `curl` transfer (exit code 0), reject
+  okproxy's own router errors (`Unknown tunnel domain`), and accept `2xx`/`3xx`
+  by default. Use `LIVE_CHECKS="domain[/path]=code[,code...]"` on the server or
+  `CHECK_STATUS=401,403` on Linux clients for intentional non-2xx/3xx codes or
+  custom health paths.
+- `server-go.sh registry` checks `--registry-generation N` independently of
+  unrelated legacy faults and **never** downgrades `registry.json` to an older
+  generation on timeout or error (fix by publishing a newer generation).
 
 On the Mac:
 
@@ -374,6 +422,7 @@ For a stolen server file or CA, follow "If something is stolen" in
 
 ```bash
 sudo bash /opt/okproxy-go/deploy/server-remote-go.sh status
+sudo bash /opt/okproxy-go/deploy/server-remote-go.sh recover
 sudo bash /opt/okproxy-go/deploy/server-remote-go.sh rollback
 sudo journalctl -u okproxy-go -n 100
 ```

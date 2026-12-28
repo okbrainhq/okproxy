@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The part of server-go.sh that runs as root on the server. After the first
 # installation it also works there without SSH:
-#   sudo bash /opt/okproxy-go/deploy/server-remote-go.sh status|rollback|...
+#   sudo bash /opt/okproxy-go/deploy/server-remote-go.sh status|recover|rollback|...
 set -euo pipefail
 cd "$(dirname "$0")"
 . ./lib-go.sh
@@ -13,15 +13,23 @@ BASE=$ROOT/opt/okproxy-go
 DATA=$ROOT/var/lib/okproxy
 UNIT=okproxy-go
 DEPLOY_UNIT=okproxy-go-deploy
+RECOVER_UNIT=okproxy-recovery-go
 UNIT_DIR=$ROOT/usr/local/lib/systemd/system # /run/systemd/system overrides it
 TRIAL_DIR=$ROOT/run/systemd/system
-PENDING=$ROOT/run/okproxy-go-pending
+TARGET_WANTS=multi-user.target
+PENDING=$BASE/pending.state
+BACKUP_DIR=$BASE/rollback-backup
+OWNER=okproxy
 IDENTITY=$DATA/server.okproxy
 NEW_IDENTITY=''
 SCRATCH=$DATA/caddy-import
 RELEASE=''
 REGISTRY=$DATA/registry.json
+NEW_REGISTRY=''
 STATUS_FILE=$ROOT/run/okproxy/status.json
+LEGACY_DIR_RAW=${LEGACY_DIR:-}
+CADDY_DATA_RAW=${CADDY_DATA:-}
+CADDYFILE_RAW=${CADDYFILE:-}
 LEGACY_DIR=${LEGACY_DIR:-/var/lib/okproxy/current}
 CADDY_DATA=${CADDY_DATA:-/var/lib/caddy/.local/share/caddy}
 CADDYFILE=${CADDYFILE:-/etc/caddy/Caddyfile}
@@ -30,17 +38,19 @@ CADDY=caddy
 
 ctl() { systemctl "$@"; }
 
-# The server moves through four stages. rollback goes one step back.
+# The server moves through stages. A fresh Go-only install starts directly in
+# `edge` without Node or Caddy.
 #   side    next to the Node server, on loopback ports
 #   legacy  live behind Caddy, and still accepts the old Node clients
 #   proxy   live behind Caddy
-#   edge    live, with its own HTTPS instead of Caddy
+#   edge    live, with its own HTTPS (ports 80/443 + tunnel 9443)
 stage_now() { sed -n 's/^# stage: //p' "$UNIT_DIR/$UNIT.service" 2>/dev/null || true; }
 
-# render_unit STAGE BINARY IDENTITY
+# render_unit STAGE BINARY IDENTITY [REGISTRY_PATH]
 render_unit() {
+    local reg=${4:-$REGISTRY}
     local args conflicts='' capability='' writable='' domain
-    args=("$2" server --identity "$3" --registry "$REGISTRY" --status-file "$STATUS_FILE")
+    args=("$2" server --identity "$3" --registry "$reg" --status-file "$STATUS_FILE")
     case "$1" in
         side) args+=(--tls-addr 127.0.0.1:9444 --behind-proxy --http-addr 127.0.0.1:8081) ;;
         legacy | proxy) args+=(--tls-addr :9443 --behind-proxy --http-addr 127.0.0.1:8080) ;;
@@ -58,9 +68,13 @@ render_unit() {
         for domain in $LIVE_DOMAINS; do args+=(--legacy-handover "$domain"); done
     fi
     if [ "$1" != edge ] && [ "$FORWARD_CLIENT_IP" = yes ]; then args+=(--forward-client-ip); fi
-    # Only one of them can own the ports, whatever starts first after a boot.
-    [ "$1" = side ] || conflicts=$NODE.service
-    [ "$1" != edge ] || conflicts="$conflicts $CADDY.service"
+    # Only add Conflicts for legacy/Caddy units when present or in legacy stages.
+    if [ "$1" != side ]; then
+        if [ "$1" != edge ] || has_unit "$NODE"; then conflicts=$NODE.service; fi
+    fi
+    if [ "$1" = edge ] && has_unit "$CADDY"; then
+        conflicts="${conflicts:+$conflicts }$CADDY.service"
+    fi
 
     cat <<UNIT
 # Written by server-go.sh. Do not edit: the next deployment replaces it.
@@ -115,17 +129,67 @@ WantedBy=multi-user.target
 UNIT
 }
 
+# verify_recovered checks that restored OLD units are active and, when UNIT is
+# among them, that the restored Go server actually reports healthy.
+verify_recovered() {
+    local unit rel
+    for unit in $OLD; do
+        if ! is_active "$unit"; then
+            say "Recovered unit $unit is not active"
+            return 1
+        fi
+    done
+    if contains "$OLD" "$UNIT"; then
+        rel=$(current_release)
+        if [ -z "$rel" ] || [ ! -x "$rel/bin/okproxy" ]; then
+            say "Recovered release is missing"
+            return 1
+        fi
+        if ! "$rel/bin/okproxy" status --status-file "$STATUS_FILE" --wait 15s >/dev/null; then
+            say "Recovered $UNIT did not become healthy"
+            return 1
+        fi
+    fi
+}
+
 # --------------------------------------------------------------------- checks
+
+check_live_checks() {
+    local entry target codes domain path
+    for entry in ${LIVE_CHECKS:-}; do
+        case "$entry" in
+            *=*) ;;
+            *) die "bad entry in LIVE_CHECKS (want domain[/path]=code[,code...]): $entry" ;;
+        esac
+        target=${entry%%=*}
+        codes=${entry#*=}
+        case "$target" in
+            */*) domain=${target%%/*}; path=/${target#*/} ;;
+            *) domain=$target; path=/ ;;
+        esac
+        case "$domain" in
+            '' | *[!a-z0-9.-]* | -*) die "bad domain in LIVE_CHECKS: $domain" ;;
+        esac
+        contains "$LIVE_DOMAINS" "$domain" || die "domain $domain in LIVE_CHECKS is not in LIVE_DOMAINS"
+        case "$path" in
+            /*) ;;
+            *) die "bad path in LIVE_CHECKS: $entry" ;;
+        esac
+        grep -Eq '^[0-9]{3}(,[0-9]{3})*$' <<<"$codes" ||
+            die "bad status code list in LIVE_CHECKS: $entry"
+    done
+}
 
 check_settings() {
     local tool domain
-    clean_values LEGACY_DIR LIVE_DOMAINS ACME_CONTACT ACME_DIRECTORY
+    clean_values LEGACY_DIR LIVE_DOMAINS LIVE_CHECKS ACME_CONTACT ACME_DIRECTORY
     for domain in $LIVE_DOMAINS; do
         case "$domain" in
             *[!a-z0-9.-]* | -*) die "bad domain in LIVE_DOMAINS: $domain" ;;
         esac
     done
-    for tool in curl systemctl runuser; do
+    check_live_checks
+    for tool in curl systemctl; do
         command -v "$tool" >/dev/null || die "$tool is not installed on the server"
     done
 }
@@ -144,20 +208,70 @@ expected_sessions() {
     "$RELEASE/bin/okproxy" status --status-file "$STATUS_FILE" "${args[@]}"
 }
 
-http_code() { curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$@" || true; }
+# domain_check_spec DOMAIN sets CHECK_PATH (default /) and CHECK_CODES (default
+# empty, meaning 2xx/3xx).
+domain_check_spec() {
+    local entry target domain
+    CHECK_PATH=/
+    CHECK_CODES=''
+    for entry in ${LIVE_CHECKS:-}; do
+        target=${entry%%=*}
+        case "$target" in
+            */*) domain=${target%%/*} ;;
+            *) domain=$target ;;
+        esac
+        if [ "$domain" = "$1" ]; then
+            case "$target" in
+                */*) CHECK_PATH=/${target#*/} ;;
+                *) CHECK_PATH=/ ;;
+            esac
+            CHECK_CODES=${entry#*=}
+            return 0
+        fi
+    done
+}
 
-# domain_answers DOMAIN STAGE asks like a visitor: through the local HTTPS port
-# if there is one, and through the loopback port behind the proxy.
+# domain_answers DOMAIN STAGE verifies a complete HTTP transfer and expected
+# status code (default 2xx/3xx, rejecting okproxy's own router error bodies).
 domain_answers() {
-    local code
+    local body
+    domain_check_spec "$1"
+    body=$(mktemp)
     if [ "$2" = edge ] || is_active "$CADDY"; then
-        code=$(http_code --resolve "$1:443:127.0.0.1" "https://$1/")
-        case "$code" in [234]??) ;; *) say "https://$1/ answers $code" && return 1 ;; esac
+        if ! http_probe "$body" --resolve "$1:443:127.0.0.1" "https://$1$CHECK_PATH"; then
+            rm -f "${body:?}"
+            say "https://$1$CHECK_PATH transfer failed (curl exit $PROBE_RC, status ${PROBE_CODE:-none})"
+            return 1
+        fi
+        if is_tunnel_error_body "$body"; then
+            rm -f "${body:?}"
+            say "https://$1$CHECK_PATH returned tunnel error ($PROBE_CODE)"
+            return 1
+        fi
+        if ! status_matches "$PROBE_CODE" "$CHECK_CODES"; then
+            rm -f "${body:?}"
+            say "https://$1$CHECK_PATH answers $PROBE_CODE (expected ${CHECK_CODES:-2xx/3xx})"
+            return 1
+        fi
     fi
     if [ "$2" != edge ]; then
-        code=$(http_code -H "Host: $1" -H 'X-Forwarded-Proto: https' http://127.0.0.1:8080/)
-        case "$code" in [234]??) ;; *) say "$1 answers $code on port 8080" && return 1 ;; esac
+        if ! http_probe "$body" -H "Host: $1" -H 'X-Forwarded-Proto: https' "http://127.0.0.1:8080$CHECK_PATH"; then
+            rm -f "${body:?}"
+            say "$1$CHECK_PATH transfer failed on port 8080 (curl exit $PROBE_RC, status ${PROBE_CODE:-none})"
+            return 1
+        fi
+        if is_tunnel_error_body "$body"; then
+            rm -f "${body:?}"
+            say "$1$CHECK_PATH returned tunnel error on port 8080 ($PROBE_CODE)"
+            return 1
+        fi
+        if ! status_matches "$PROBE_CODE" "$CHECK_CODES"; then
+            rm -f "${body:?}"
+            say "$1$CHECK_PATH answers $PROBE_CODE on port 8080 (expected ${CHECK_CODES:-2xx/3xx})"
+            return 1
+        fi
     fi
+    rm -f "${body:?}"
 }
 
 domains_answer() { # STAGE TRIES
@@ -199,7 +313,7 @@ gate() { # STAGE
 
 generation() { okp ca inspect "$1" | sed -n 's/^generation //p'; }
 
-prepare_files() {
+prepare_base_files() {
     if ! id okproxy >/dev/null 2>&1; then
         run useradd --system --no-create-home --shell /usr/sbin/nologin okproxy
     fi
@@ -207,7 +321,6 @@ prepare_files() {
     run install -d -m 700 -o okproxy -g okproxy "$DATA/acme"
     [ -n "$RELEASE" ] || add_release
     install_identity
-    install_registry
 }
 
 install_identity() {
@@ -225,6 +338,19 @@ install_identity() {
     say "New server identity"
 }
 
+# stage_fresh_registry validates and stages the initial registry for fresh
+# install; keep moves it into REGISTRY only after the server starts healthy.
+stage_fresh_registry() {
+    local new
+    [ -f new-registry.json ] || die "REGISTRY is not set"
+    new=$(generation new-registry.json) || die "the registry is damaged"
+    [ -n "$new" ] || die "this is not a registry"
+    NEW_REGISTRY=$REGISTRY.new
+    run install -m 644 new-registry.json "$NEW_REGISTRY"
+    run sync "$NEW_REGISTRY"
+    say "Registry generation $new (fresh install)"
+}
+
 # install_registry never goes back to an older list: that would undo revocations.
 install_registry() {
     local new old=0
@@ -237,10 +363,10 @@ install_registry() {
     [ -n "$new" ] || die "this is not a registry"
     if [ -f "$REGISTRY" ]; then old=$(generation "$REGISTRY") || die "the installed registry is damaged"; fi
     [ "$new" -gt "$old" ] || die "the server has registry generation $old, this file has $new"
-    [ ! -f "$REGISTRY" ] || run cp -p "$REGISTRY" "$REGISTRY.previous"
     run install -m 644 new-registry.json "$REGISTRY.new"
     run sync "$REGISTRY.new"
     run mv -f "$REGISTRY.new" "$REGISTRY"
+    run sync "$DATA"
     say "Registry generation $new (was $old)"
 }
 
@@ -281,11 +407,49 @@ ssh_ports() {
 
 # -------------------------------------------------------------------- actions
 
+ensure_fresh_host() {
+    local existing=''
+    ! has_unit "$UNIT" && ! is_active "$UNIT" && [ ! -f "$UNIT_DIR/$UNIT.service" ] || existing="$existing unit:$UNIT"
+    [ ! -e "$BASE/current" ] || existing="$existing release:$BASE/current"
+    [ ! -e "$IDENTITY" ] || existing="$existing identity:$IDENTITY"
+    [ ! -e "$REGISTRY" ] || existing="$existing registry:$REGISTRY"
+    ! has_unit "$NODE" && ! is_active "$NODE" || existing="$existing legacy-unit:$NODE"
+    [ ! -e "$ROOT/var/lib/okproxy/current" ] || existing="$existing legacy-dir:/var/lib/okproxy/current"
+    ! is_active "$CADDY" || existing="$existing active-unit:$CADDY"
+    [ -z "$existing" ] || die "host is not fresh (found:$existing); refusing to overwrite an existing install"
+}
+
+do_fresh() {
+    local new_gen=''
+    check_settings
+    [ -z "$LEGACY_DIR_RAW" ] && [ -z "$FORWARD_CLIENT_IP" ] && [ -z "$CADDY_DATA_RAW" ] && [ -z "$CADDYFILE_RAW" ] ||
+        die "fresh does not allow legacy or Caddy settings"
+    [ "$ACCEPT_TOS" = yes ] ||
+        die "set ACCEPT_TOS=yes if you agree to the terms of the ACME certificate authority"
+    ensure_fresh_host
+    prepare_base_files
+    [ -n "$NEW_IDENTITY" ] || die "SERVER_IDENTITY is not set"
+    stage_fresh_registry
+    if [ -z "${DRY_RUN:-}" ]; then new_gen=$(generation "$NEW_REGISTRY"); fi
+    open_ports 80 443 9443
+    try edge "" "$UNIT"
+    if [ -z "${DRY_RUN:-}" ]; then
+        say "Waiting for the server to become healthy (up to 20 s)"
+        "$RELEASE/bin/okproxy" status --status-file "$STATUS_FILE" --registry-generation "$new_gen" --wait 20s ||
+            die "the server did not become healthy with registry generation $new_gen"
+        "$RELEASE/bin/okproxy" status --status-file "$STATUS_FILE" --wait 10s >/dev/null ||
+            die "the server is not healthy"
+    fi
+    keep
+    say "The Go edge server is live on ports 80, 443 and 9443 (bootstrap ready; connect clients next)."
+}
+
 do_install() {
     check_settings
     require_stage "none side" "It is live already: use update."
     if [ -d "$LEGACY_DIR" ]; then check_legacy_files; fi
-    prepare_files
+    prepare_base_files
+    install_registry
     [ -f "$IDENTITY" ] || [ -n "$NEW_IDENTITY" ] || die "SERVER_IDENTITY is not set"
     [ -f "$REGISTRY" ] || [ -n "${DRY_RUN:-}" ] || die "REGISTRY is not set"
     if is_active "$UNIT"; then try side "$UNIT" "$UNIT"; else try side "" "$UNIT"; fi
@@ -346,43 +510,58 @@ do_cutover() {
 }
 
 do_update() {
-    local stage
+    local stage current_status='' bootstrap=''
     check_settings
     stage=$(stage_now)
-    require_stage "legacy proxy edge" "Run install."
+    require_stage "legacy proxy edge" "Run fresh (or install)."
     RELEASE=$(current_release)
-    before_change "$stage"
-    expected_sessions || die "not all EXPECT_SESSIONS are connected now; nothing was changed"
+    if [ -z "$LIVE_DOMAINS" ] && [ -z "$EXPECT_SESSIONS" ]; then
+        current_status=$("$RELEASE/bin/okproxy" status --status-file "$STATUS_FILE" 2>/dev/null || true)
+        if grep -q '^session ' <<<"$current_status"; then
+            die "clients are connected; set LIVE_DOMAINS and EXPECT_SESSIONS before update"
+        fi
+        bootstrap=yes
+        say "No clients connected (bootstrap update): gating on server health."
+    else
+        before_change "$stage"
+        expected_sessions || die "not all EXPECT_SESSIONS are connected now; nothing was changed"
+    fi
     RELEASE=''
     if [ "$PREVIOUS" = yes ]; then use_previous_release; fi
-    prepare_files
+    # Never publish a registry during binary/identity updates (M2).
+    prepare_base_files
     try "$stage" "$UNIT" "$UNIT"
-    gate "$stage"
+    if [ -n "$bootstrap" ]; then
+        if [ -z "${DRY_RUN:-}" ]; then
+            "$RELEASE/bin/okproxy" status --status-file "$STATUS_FILE" --wait 20s || die "the updated server is not healthy"
+            sleep 5
+            "$RELEASE/bin/okproxy" status --status-file "$STATUS_FILE" --wait 10s >/dev/null || die "the updated server did not stay healthy"
+        fi
+    else
+        gate "$stage"
+    fi
     keep
 }
 
 do_registry() {
     local text='' new
     RELEASE=$(current_release)
-    [ -n "$RELEASE" ] || die "run install first"
+    [ -n "$RELEASE" ] || die "run fresh (or install) first"
     [ -f new-registry.json ] || die "REGISTRY is not set"
     install_registry
     is_active "$UNIT" && [ -z "${DRY_RUN:-}" ] || return 0
     new=$(generation "$REGISTRY")
-    for _ in 1 2 3 4 5 6 7 8 9 10; do
-        if text=$("$RELEASE/bin/okproxy" status --status-file "$STATUS_FILE") &&
-            grep -qx "generation $new" <<<"$text"; then
-            say "The server uses generation $new now."
-            return 0
+    if text=$("$RELEASE/bin/okproxy" status --status-file "$STATUS_FILE" --registry-generation "$new" --wait 20s); then
+        say "The server uses generation $new now."
+        if grep -q '^legacy unhealthy:' <<<"$text"; then
+            say "Warning: unrelated legacy health fault reported while registry generation $new is healthy:"
+            grep '^legacy unhealthy:' <<<"$text"
         fi
-        sleep 2
-    done
-    printf '%s\n' "$text"
-    if [ -f "$REGISTRY.previous" ]; then
-        # The running server kept its old list. A restart must find the same.
-        mv -f "$REGISTRY.previous" "$REGISTRY"
+        return 0
     fi
-    die "the server did not accept the registry; the previous file is back"
+    printf '%s\n' "$text"
+    # Never replace REGISTRY with an older generation (monotonicity).
+    die "the server did not confirm registry generation $new; $REGISTRY was kept on disk (reconciliation required; fix by publishing a newer generation)"
 }
 
 do_end_legacy() {
@@ -402,13 +581,14 @@ do_end_legacy() {
 }
 
 do_edge() {
-    local old=$UNIT other imported domain
+    local old=$UNIT other imported usable domain
     check_settings
     require_stage proxy "End the legacy mode first."
     [ "$ACCEPT_TOS" = yes ] || die "set ACCEPT_TOS=yes if you agree to the terms of the certificate authority"
     RELEASE=$(current_release)
     before_change proxy
     if is_active "$CADDY"; then
+        command -v runuser >/dev/null || die "runuser is not installed on the server"
         [ -f "$CADDYFILE" ] || die "$CADDYFILE is missing (CADDYFILE): cannot see what else Caddy serves"
         other=$(grep -En '^[[:space:]]*(reverse_proxy|root|file_server|php_fastcgi|respond|import)\b' "$CADDYFILE" |
             grep -Ev 'reverse_proxy (127\.0\.0\.1|localhost):8080$' || true)
@@ -422,8 +602,10 @@ $other"
         imported=$(run runuser -u okproxy -- "$RELEASE/bin/okproxy" server --edge-state-dir "$DATA/acme" --import-caddy "$SCRATCH") ||
             die "the certificates of Caddy cannot be imported"
         say "$imported"
+        usable=$(sed -n 's/^Usable [0-9][0-9]* certificate(s): //p' <<<"$imported")
+        [ -n "$usable" ] || usable=$imported
         for domain in $LIVE_DOMAINS; do
-            [ -n "${DRY_RUN:-}" ] || contains "$imported" "$domain" ||
+            [ -n "${DRY_RUN:-}" ] || contains "$usable" "$domain" ||
                 die "Caddy has no certificate for $domain in CADDY_DATA; nothing was changed"
         done
     fi
@@ -464,11 +646,12 @@ do_rollback() {
 }
 
 local_answer() {
-    local unit
+    local unit code
     for _ in 1 2 3 4 5 6 7 8 9 10; do
         sleep 2
         for unit in $NEW; do is_active "$unit" || continue 2; done
-        [ "$(http_code http://127.0.0.1:8080/)" = 000 ] || return 0
+        code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 http://127.0.0.1:8080/ || true)
+        [ "$code" = 000 ] || return 0
     done
     return 1
 }
@@ -493,11 +676,13 @@ do_firewall() {
 }
 
 do_status() {
-    local unit
+    local unit units="$UNIT"
     RELEASE=$(current_release)
     say "Stage:   $(stage_now)"
     say "Release: ${RELEASE##*/}"
-    for unit in "$NODE" "$UNIT" "$CADDY"; do
+    if has_unit "$NODE" || is_active "$NODE"; then units="$NODE $units"; fi
+    if has_unit "$CADDY" || is_active "$CADDY"; then units="$units $CADDY"; fi
+    for unit in $units; do
         say "Unit:    $unit $(ctl is-active "$unit" 2>/dev/null || true), at boot $(ctl is-enabled "$unit" 2>/dev/null || true)"
     done
     if [ -n "$RELEASE" ]; then
