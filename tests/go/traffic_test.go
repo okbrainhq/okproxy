@@ -52,6 +52,13 @@ func (target) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/blob", "/film.mp4":
 		w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 		io.Copy(w, blob(size))
+	case "/zero": // costs nothing, to measure the tunnel
+		w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+		for zeros := make([]byte, 1<<20); size > 0; size -= int64(len(zeros)) {
+			if _, err := w.Write(zeros[:min(size, int64(len(zeros)))]); err != nil {
+				return
+			}
+		}
 	case "/echo":
 		rc.EnableFullDuplex()
 		rc.Flush()
