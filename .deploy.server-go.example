@@ -1,0 +1,41 @@
+# Settings of scripts/deploy/server-go.sh. Copy to .deploy.server-go (ignored by git).
+# The file is read by bash: quote values with spaces.
+
+# The server, as user@host. The user needs sudo.
+DEPLOY_HOST=deploy@tunnel.example.com
+
+# SSH port. Default: what ssh uses. `firewall` also opens it.
+# SSH_PORT=2222
+
+# From `okproxy ca issue-server`. Needed for the first install and to renew.
+# Delete the file here once it is on the server.
+SERVER_IDENTITY=~/server.okproxy
+
+# The public list of valid identities. The CA keeps it up to date.
+# REGISTRY=~/.okproxy-ca/registry.json
+
+# Output of scripts/build-go.sh.
+# DIST=dist
+
+# Every domain that is online now. After each change they must answer, or the
+# server returns to the old state. During the migration these are also the
+# domains that an old Node client may still hold (--legacy-handover).
+LIVE_DOMAINS="app.example.com"
+
+# The clients that must come back after each change: the name of a Go client, or
+# legacy:N for an old Node client with certificate serial N. `status` lists them.
+EXPECT_SESSIONS="legacy:2"
+
+# The certificates of the old server: the directory with certs/ and ca/.
+# LEGACY_DIR=/var/lib/okproxy/current
+
+# Tell the web app the address of the visitor (X-Forwarded-For), behind Caddy.
+# FORWARD_CLIENT_IP=yes
+
+# Only for the action `edge`: HTTPS without Caddy. ACCEPT_TOS=yes means that you
+# agree to the terms of Let's Encrypt, or of the ACME server that you set here.
+# ACCEPT_TOS=yes
+# ACME_CONTACT=you@example.com
+# ACME_DIRECTORY=https://acme-v02.api.letsencrypt.org/directory
+# CADDY_DATA=/var/lib/caddy/.local/share/caddy
+# CADDYFILE=/etc/caddy/Caddyfile
