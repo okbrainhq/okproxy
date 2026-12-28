@@ -316,6 +316,7 @@ func (s *Session) newStream(id uint32) *Stream {
 		sending:  make(chan struct{}, 1),
 		sendWake: make(chan struct{}, 1),
 		recvWake: make(chan struct{}, 1),
+		done:     make(chan struct{}),
 		expected: 1,
 		pin:      -1,
 	}
@@ -607,6 +608,7 @@ func (s *Session) release(st *Stream, err error) {
 	s.waiting = slices.DeleteFunc(s.waiting, is)
 	signal(st.recvWake)
 	signal(st.sendWake)
+	close(st.done)
 }
 
 // targets returns the lanes for the next frame of st: one for a single-flow
