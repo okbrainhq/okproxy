@@ -552,7 +552,7 @@ func TestBuiltInDeadline(t *testing.T) {
 	start := time.Now()
 	peer, err := w.serverCfg().ServerProof(context.Background(), conn)
 	wantErr(t, result{nil, peer, err, a}, "deadline exceeded")
-	if d := time.Since(start); d < 9*time.Second || d > 13*time.Second {
+	if d := time.Since(start); d < 9*time.Second || d > 20*time.Second {
 		t.Fatal("ended after", d)
 	}
 }

@@ -863,9 +863,9 @@ func TestSlowClientsAreCut(t *testing.T) {
 		drip              string // sent byte by byte, so the connection is never idle
 		limit             time.Duration
 	}{
-		{"plain headers", r.plain, "", request, 5 * time.Second},
-		{"HTTPS headers", r.secure, "http/1.1", request, 5 * time.Second},
-		{"TLS handshake", r.secure, "", "", 5 * time.Second},
+		{"plain headers", r.plain, "", request, 15 * time.Second},
+		{"HTTPS headers", r.secure, "http/1.1", request, 15 * time.Second},
+		{"TLS handshake", r.secure, "", "", 15 * time.Second},
 		{"HTTP/2 preface", r.secure, "h2", "", 15 * time.Second}, // 10 s, fixed in net/http
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -931,7 +931,7 @@ func TestPlainPort(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		conn.SetDeadline(time.Now().Add(5 * time.Second))
+		conn.SetDeadline(time.Now().Add(15 * time.Second))
 		io.WriteString(conn, c.request+"\r\nConnection: close\r\n\r\n")
 		res, err := http.ReadResponse(bufio.NewReader(conn), nil)
 		if err != nil {

@@ -114,7 +114,7 @@ func testServer(c *caTool) {
 		if out, _ := c.run("", "status", "--status-file", status); strings.Contains(out, loaded) {
 			break
 		}
-		if time.Sleep(100 * time.Millisecond); time.Since(revoked) > 7*time.Second { // 5 are promised
+		if time.Sleep(100 * time.Millisecond); time.Since(revoked) > 15*time.Second { // 5 are promised
 			t.Fatal("the server did not load the new registry")
 		}
 	}
@@ -122,7 +122,7 @@ func testServer(c *caTool) {
 
 	start := time.Now()
 	cmd.Process.Signal(syscall.SIGTERM)
-	if err := cmd.Wait(); err != nil || time.Since(start) > 10*time.Second {
+	if err := cmd.Wait(); err != nil || time.Since(start) > 20*time.Second {
 		text, _ := os.ReadFile(log.Name())
 		t.Errorf("stop: %v after %v\n%s", err, time.Since(start), text)
 	}

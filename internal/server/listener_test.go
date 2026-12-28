@@ -451,7 +451,7 @@ func TestWhoMayConnect(t *testing.T) {
 func TestPingPong(t *testing.T) {
 	t.Parallel()
 	s := newSite(t)
-	s.config.KeepAliveInterval, s.config.KeepAliveTimeout = 50*time.Millisecond, 400*time.Millisecond
+	s.config.KeepAliveInterval, s.config.KeepAliveTimeout = 50*time.Millisecond, 2*time.Second
 	id := s.Client("a", domain)
 	s.start()
 	lane := s.dial(id)
@@ -486,7 +486,7 @@ func TestPingPong(t *testing.T) {
 			break
 		}
 	}
-	if d := time.Since(start); d < 200*time.Millisecond || d > 5*time.Second {
+	if d := time.Since(start); d < time.Second || d > 2*time.Second+soon {
 		t.Errorf("the lane was closed after %v", d)
 	}
 	s.eventually("no session", func() bool { return s.session(id) == nil })

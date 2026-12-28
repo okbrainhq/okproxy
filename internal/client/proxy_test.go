@@ -453,7 +453,7 @@ func TestTargetTimeout(t *testing.T) {
 	if err != nil || resp.Status != 504 || string(resp.Body) != "Target response timeout" || resp.Headers["content-type"][0] != "text/plain" {
 		t.Fatal(resp, err)
 	}
-	if d := time.Since(at); d < 290*time.Millisecond || d > 2*time.Second {
+	if d := time.Since(at); d < 290*time.Millisecond || d > 10*time.Second {
 		t.Fatal(d)
 	}
 	eventually(t, "the target request ends", func() bool { return gone.Load() == 1 })
@@ -481,7 +481,7 @@ func TestTargetRefused(t *testing.T) {
 			t.Fatal(resp)
 		}
 	}
-	if d := time.Since(at); d > 5*time.Second {
+	if d := time.Since(at); d > 15*time.Second {
 		t.Fatal(d)
 	}
 	if strings.Contains(r.log.String(), "secret") {

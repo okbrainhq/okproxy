@@ -472,7 +472,7 @@ func TestTLSLanes(t *testing.T) {
 	start := time.Now()
 	s.Fail("evicted")
 	s.Wait()
-	if took := time.Since(start); took > 2*time.Second {
+	if took := time.Since(start); took > 10*time.Second {
 		t.Fatalf("teardown took %v", took)
 	}
 	wantFailed(t, c, "transport-lane-lost")

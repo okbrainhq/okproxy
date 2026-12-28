@@ -377,14 +377,14 @@ func TestWebSocketTimeout(t *testing.T) {
 	r := tunnelTo(t, rawTarget(t, func(c net.Conn, br *bufio.Reader) {
 		if strings.Contains(head(br)[0], "/fast") {
 			io.WriteString(c, accept101+"\r\n")
-			time.Sleep(300 * time.Millisecond) // longer than the timeout, which is over by now
+			time.Sleep(1300 * time.Millisecond) // longer than the timeout, which is over by now
 			c.Write(wsFrame(1, []byte("still here"), false, 0))
 		}
 		io.Copy(io.Discard, br)
-	}), func(c *Config) { c.TargetTimeout = 150 * time.Millisecond })
+	}), func(c *Config) { c.TargetTimeout = time.Second })
 	at := time.Now()
 	aborted(t, r.Open(wsRequest), "Upgrade timeout")
-	if d := time.Since(at); d < 140*time.Millisecond || d > 2*time.Second {
+	if d := time.Since(at); d < 990*time.Millisecond || d > 10*time.Second {
 		t.Fatal(d)
 	}
 	fast := wsRequest

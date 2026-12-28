@@ -503,17 +503,17 @@ func TestWebSocketLimits(t *testing.T) {
 
 func TestWebSocketIdle(t *testing.T) {
 	t.Parallel()
-	const idle = time.Second
+	const idle = 3 * time.Second
 	overWebSocketModes(t, func(s *Server) { s.router.idleTimeout = idle }, func(t *testing.T, s *site, c *tunnelClient) {
 		b, x := s.openWebSocket(c)
 		frame := wsFrame(text, true, "x")
 		for range 4 { // traffic in either direction counts
-			time.Sleep(idle / 2)
+			time.Sleep(idle / 4)
 			b.send(frame)
 			if _, _, err := x.receive(len(frame)); err != nil {
 				t.Fatal(err)
 			}
-			time.Sleep(idle / 2)
+			time.Sleep(idle / 4)
 			x.data(wsFrame(text, false, "y"))
 			if _, err := b.br.Discard(3); err != nil {
 				t.Fatal(err)
@@ -523,7 +523,7 @@ func TestWebSocketIdle(t *testing.T) {
 		if got, err := io.ReadAll(b.br); string(got) != string(goingAway) || err != nil {
 			t.Errorf("the browser got %q, %v", got, err)
 		}
-		if d := time.Since(start); d < idle/2 || d > idle*6 {
+		if d := time.Since(start); d < idle/2 || d > idle+soon {
 			t.Errorf("after %v", d)
 		}
 		if got, err := x.body(); len(got) != 0 || err != nil {

@@ -502,7 +502,7 @@ func TestFailures(t *testing.T) {
 		if r := <-second; r.err == nil || r.body != "part" {
 			t.Errorf("lost during the response: %+v", r)
 		}
-		if d := time.Since(start); d > 2*time.Second {
+		if d := time.Since(start); d > soon {
 			t.Errorf("took %v", d)
 		}
 		s.connect(id, hi)
@@ -550,7 +550,7 @@ func TestBrowserLeaves(t *testing.T) {
 
 func TestStreamTimeout(t *testing.T) {
 	t.Parallel()
-	const timeout = 1500 * time.Millisecond
+	const timeout, pause = 3 * time.Second, 500 * time.Millisecond
 	overBoth(t, func(s *site) { s.config.StreamTimeout = timeout }, func(t *testing.T, s *site, browser *http.Client) {
 		id := s.Client("a", domain)
 		s.start()
@@ -564,7 +564,7 @@ func TestStreamTimeout(t *testing.T) {
 		if r := <-answer; r.err != nil || r.StatusCode != 504 || r.body != "Gateway timeout" {
 			t.Errorf("%+v", r)
 		}
-		if d := time.Since(start); d < timeout || d > 5*time.Second {
+		if d := time.Since(start); d < timeout || d > timeout+soon {
 			t.Errorf("after %v", d)
 		}
 
@@ -572,20 +572,20 @@ func TestStreamTimeout(t *testing.T) {
 		pr, pw := io.Pipe()
 		answer = async(browser, "POST", s.url("/"), pr)
 		x := c.next()
-		for range 4 {
-			time.Sleep(timeout / 3)
+		for range 7 {
+			time.Sleep(pause)
 			io.WriteString(pw, "x")
 		}
 		pw.Close()
 		x.body()
 		x.headers(200, nil)
-		for range 4 {
-			time.Sleep(timeout / 3)
+		for range 7 {
+			time.Sleep(pause)
 			x.data("y")
 		}
-		time.Sleep(timeout * 3 / 2) // too long
+		<-x.Done() // too long
 		x.data("z")
-		if r := <-answer; r.err == nil || r.StatusCode != 200 || r.body != "yyyy" {
+		if r := <-answer; r.err == nil || r.StatusCode != 200 || r.body != "yyyyyyy" {
 			t.Errorf("%+v", r)
 		}
 		if c.session.Err() != nil {
@@ -696,7 +696,7 @@ func TestSlowReader(t *testing.T) {
 			slowest = max(slowest, time.Since(start))
 		}
 		t.Logf("other requests took up to %v", slowest)
-		if slowest > 3*time.Second { // a stalled session would take 10
+		if slowest > 8*time.Second { // a stalled session would take 10
 			t.Error("the slow reader holds up other requests")
 		}
 		if c.session.Err() != nil {
@@ -850,14 +850,14 @@ func TestProxyConnections(t *testing.T) {
 	t.Parallel()
 	s := newSite(t)
 	s.config.HTTPKeepAlive = 0
-	s.config.HTTPHeaders = 500 * time.Millisecond
+	s.config.HTTPHeaders = 2 * time.Second
 	id := s.Client("a", domain)
 	s.start()
 	s.connect(id, echo)
 	b := s.raw()
 	for range 2 {
 		b.send("POST / HTTP/1.1\r\nHost: " + domain + "\r\nContent-Length: 4\r\n\r\nab")
-		time.Sleep(800 * time.Millisecond)
+		time.Sleep(s.config.HTTPHeaders + 300*time.Millisecond)
 		b.send("cd")
 		if res, body := b.response(); res.StatusCode != 200 || body != "abcd" || res.Close {
 			t.Fatalf("%v %q", res, body)

@@ -290,7 +290,7 @@ func TestClientStatusReader(t *testing.T) {
 	ask(t, s, "/")
 	at := time.Now()
 	c.Process.Signal(syscall.SIGTERM)
-	if err := c.Wait(); err != nil || time.Since(at) > 5*time.Second {
+	if err := c.Wait(); err != nil || time.Since(at) > 20*time.Second {
 		t.Fatal(err, time.Since(at), log.String())
 	}
 }

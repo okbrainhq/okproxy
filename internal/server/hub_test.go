@@ -142,7 +142,7 @@ func TestRevokeReplaceExpire(t *testing.T) {
 		if early := time.Until(id.NotAfter); early > 0 {
 			t.Errorf("ended %v before the identity expired", early)
 		}
-		if d := time.Since(id.NotAfter); d > 5*time.Second {
+		if d := time.Since(id.NotAfter); d > soon {
 			t.Errorf("ended %v after the identity expired", d)
 		}
 	})
@@ -557,10 +557,16 @@ func TestHandoverWithReconnectLoops(t *testing.T) {
 
 	var ownerLive atomic.Bool
 	var loops sync.WaitGroup
-	end := time.Now().Add(3 * time.Second)
+	// Three seconds, and longer if a busy machine needs that for a few rounds.
+	started := time.Now()
+	var ownerRounds, oldRounds atomic.Int32
+	running := func() bool {
+		d := time.Since(started)
+		return d < 3*time.Second || d < 30*time.Second && (ownerRounds.Load() < 3 || oldRounds.Load() < 3)
+	}
 	loop := func(dial func() (*wiretest.Conn, error), name string, during func(*tunnelClient)) {
 		loops.Go(func() {
-			for time.Now().Before(end) {
+			for running() {
 				c, err := s.tryConnect(dial, who(name))
 				if err != nil {
 					continue
@@ -570,9 +576,8 @@ func TestHandoverWithReconnectLoops(t *testing.T) {
 			}
 		})
 	}
-	var ownerRounds, oldRounds int
 	loop(func() (*wiretest.Conn, error) { return s.tryDial(id) }, "owner", func(c *tunnelClient) {
-		ownerRounds++
+		ownerRounds.Add(1)
 		ownerLive.Store(true)
 		for range 10 { // while it is connected, nobody else answers
 			if code, body := s.get(domain, "/"); code != 200 || body != "owner" {
@@ -585,13 +590,13 @@ func TestHandoverWithReconnectLoops(t *testing.T) {
 		ownerLive.Store(false)
 	})
 	loop(func() (*wiretest.Conn, error) { return s.tryDialLegacy(ca.tlsConfig(cert)) }, "old", func(c *tunnelClient) {
-		oldRounds++
+		oldRounds.Add(1)
 		select {
 		case <-c.session.Failed():
 		case <-time.After(50 * time.Millisecond):
 		}
 	})
-	for time.Now().Before(end) {
+	for running() {
 		holders := 0
 		for _, e := range s.status().Sessions {
 			if slices.Contains(e.Domains, domain) {
@@ -605,8 +610,8 @@ func TestHandoverWithReconnectLoops(t *testing.T) {
 	}
 	loops.Wait()
 	h := s.handover(domain)
-	t.Logf("%d owner rounds, %d legacy rounds, %d takeovers", ownerRounds, oldRounds, h.Takeovers)
-	if ownerRounds < 3 || oldRounds < 3 || h.Takeovers < 2 {
+	t.Logf("%d owner rounds, %d legacy rounds, %d takeovers", ownerRounds.Load(), oldRounds.Load(), h.Takeovers)
+	if ownerRounds.Load() < 3 || oldRounds.Load() < 3 || h.Takeovers < 2 {
 		t.Error("the loops did not compete")
 	}
 	if n := s.logs.count("WARN domain taken over"); n != h.Takeovers {
