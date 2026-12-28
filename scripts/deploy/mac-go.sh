@@ -279,7 +279,7 @@ do_job() {
     else
         : >"$PENDING"
         if switch_app; then
-            rm -rf "${ASIDE:?}"
+            rm -rf "${ASIDE:?}" || say "Warning: could not remove $ASIDE"
             finish ok
         fi
         go_back
@@ -350,7 +350,7 @@ go_back() {
     fi
     if [ -d "$ASIDE" ]; then mv "$ASIDE" "$APP"; fi
     if [ -f "$WORK/identity.before" ]; then cp -p "$WORK/identity.before" "$STATE/identity.okproxy"; fi
-    rm -rf "${NEW:?}"
+    rm -rf "${NEW:?}" || say "Warning: could not remove $NEW"
     start_app "$APP" || say "Warning: the old app does not start."
     for _ in $(seq 1 24); do
         code=$(http_code "$URL")
