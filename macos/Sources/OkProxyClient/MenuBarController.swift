@@ -5,15 +5,17 @@ import OkProxyMenuCore
 @MainActor
 final class MenuBarController: NSObject, NSMenuDelegate {
     private let appName: String
+    private let isDev: Bool
     private let statusItem: NSStatusItem
     private let menu: NSMenu
 
+    private let headerMenuItem = NSMenuItem(title: "OkProxy Go", action: nil, keyEquivalent: "")
     private let statusMenuItem = NSMenuItem(title: "Starting…", action: nil, keyEquivalent: "")
     private let noticeMenuItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-    private let openMenuItem = NSMenuItem(title: "Open OkProxy", action: nil, keyEquivalent: "o")
+    private let openMenuItem = NSMenuItem(title: "Open OkProxy Go", action: nil, keyEquivalent: "o")
     private let toggleMenuItem = NSMenuItem(title: "Start", action: nil, keyEquivalent: "")
     private let autostartMenuItem = NSMenuItem(title: "Start Automatically", action: nil, keyEquivalent: "")
-    private let quitMenuItem = NSMenuItem(title: "Quit", action: nil, keyEquivalent: "q")
+    private let quitMenuItem = NSMenuItem(title: "Quit OkProxy Go", action: nil, keyEquivalent: "q")
 
     private let getSnapshot: () -> ShellSnapshot
     private let onOpen: () -> Void
@@ -25,6 +27,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
     init(
         appName: String,
+        isDev: Bool,
         getSnapshot: @escaping () -> ShellSnapshot,
         onOpen: @escaping () -> Void,
         onRetry: @escaping () -> Void,
@@ -32,6 +35,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         onToggleAutostart: @escaping (Bool) -> Void
     ) {
         self.appName = appName
+        self.isDev = isDev
         self.getSnapshot = getSnapshot
         self.onOpen = onOpen
         self.onRetry = onRetry
@@ -50,6 +54,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private func configureMenu() {
         menu.delegate = self
 
+        headerMenuItem.isEnabled = false
         statusMenuItem.isEnabled = false
         noticeMenuItem.isEnabled = false
         noticeMenuItem.isHidden = true
@@ -66,6 +71,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         quitMenuItem.target = self
         quitMenuItem.action = #selector(handleQuit)
 
+        menu.addItem(headerMenuItem)
         menu.addItem(statusMenuItem)
         menu.addItem(noticeMenuItem)
         menu.addItem(.separator())
@@ -83,6 +89,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         let presentation = MenuPresentation.from(snapshot, appName: appName)
         lastPresentation = presentation
 
+        headerMenuItem.title = presentation.headerTitle
         statusMenuItem.title = presentation.statusLine
         if let notice = presentation.noticeLine {
             noticeMenuItem.title = notice
@@ -100,6 +107,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
         autostartMenuItem.state = presentation.autostartChecked ? .on : .off
         autostartMenuItem.isEnabled = presentation.canToggleAutostart
+
+        quitMenuItem.title = presentation.quitTitle
 
         updateStatusButton(presentation: presentation)
     }
@@ -124,15 +133,33 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         }
     }
 
+    /// Uses shield-based SF Symbols (`bolt.shield` / `shield.slash`) so the Go
+    /// app is immediately distinguishable in the menu bar from the legacy Node
+    /// app's `network` globe icon when both run side by side.
+    private func activeSymbolName() -> String {
+        let candidates = isDev
+            ? ["bolt.shield.fill", "bolt.shield", "lock.shield"]
+            : ["bolt.shield", "lock.shield", "shield"]
+        for name in candidates where NSImage(systemSymbolName: name, accessibilityDescription: nil) != nil {
+            return name
+        }
+        return "shield"
+    }
+
+    private func stoppedSymbolName() -> String {
+        let candidates = ["shield.slash", "bolt.shield", "shield"]
+        for name in candidates where NSImage(systemSymbolName: name, accessibilityDescription: nil) != nil {
+            return name
+        }
+        return "shield"
+    }
+
     private func makeIcon(for state: MenuIconState, accessibility: String) -> NSImage? {
         let canvas = NSSize(width: 18, height: 18)
 
         switch state {
         case .stopped:
-            let symbolName = NSImage(systemSymbolName: "network.slash", accessibilityDescription: nil) != nil
-                ? "network.slash"
-                : "network"
-            guard let symbol = NSImage(systemSymbolName: symbolName, accessibilityDescription: accessibility) else {
+            guard let symbol = NSImage(systemSymbolName: stoppedSymbolName(), accessibilityDescription: accessibility) else {
                 return nil
             }
             let config = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .regular)
@@ -142,7 +169,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             return configured
 
         case .starting:
-            guard let base = NSImage(systemSymbolName: "network", accessibilityDescription: accessibility) else {
+            guard let base = NSImage(systemSymbolName: activeSymbolName(), accessibilityDescription: accessibility) else {
                 return nil
             }
             let config = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .regular)
@@ -157,7 +184,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             return image
 
         case .connected, .connecting, .failed:
-            guard let base = NSImage(systemSymbolName: "network", accessibilityDescription: accessibility) else {
+            guard let base = NSImage(systemSymbolName: activeSymbolName(), accessibilityDescription: accessibility) else {
                 return nil
             }
             let dotColor: NSColor
@@ -212,11 +239,12 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     private func fallbackText(for state: MenuIconState) -> String {
+        let prefix = isDev ? "OPGD" : "OPG"
         switch state {
-        case .connected: return "OP●"
-        case .connecting: return "OP…"
-        case .failed: return "OP!"
-        case .stopped, .starting: return "OP"
+        case .connected: return "\(prefix)●"
+        case .connecting: return "\(prefix)…"
+        case .failed: return "\(prefix)!"
+        case .stopped, .starting: return prefix
         }
     }
 

@@ -252,12 +252,123 @@ func testPlainWordsPresentationAcrossStates() async throws {
 
     let locked = MenuPresentation.from(
         ShellSnapshot(isBackendRunning: false, errorMessage: "app.lock held", lockedByAnotherInstance: true),
-        appName: "OkProxy Client Dev"
+        appName: "OkProxy Go"
     )
+    try expectEqual(locked.headerTitle, "OkProxy Go")
     try expectEqual(locked.statusLine, "Already running")
-    try expectEqual(locked.openTitle, "Retry OkProxy")
+    try expectEqual(locked.openTitle, "Retry OkProxy Go")
+    try expectEqual(locked.quitTitle, "Quit OkProxy Go")
     try expect(locked.canOpen)
     try expect(!locked.canToggle)
+
+    let prodConnected = MenuPresentation.from(
+        ShellSnapshot(isBackendRunning: true, url: url, status: TunnelStatus(state: "connected", name: "macbook")),
+        appName: "OkProxy Go"
+    )
+    try expectEqual(prodConnected.headerTitle, "OkProxy Go")
+    try expectEqual(prodConnected.openTitle, "Open OkProxy Go")
+    try expectEqual(prodConnected.quitTitle, "Quit OkProxy Go")
+}
+
+// MARK: - Fresh Side-by-Side Launch Plan Tests
+
+@MainActor
+func testFreshLaunchPlanProdAndDevIsolation() async throws {
+    let fakeHome = URL(fileURLWithPath: "/tmp/fake-home-user", isDirectory: true)
+    var defaultPrefsReadCount = 0
+    let sentinelRead: () -> LegacyImportSettings? = {
+        defaultPrefsReadCount += 1
+        return LegacyImportSettings(server: "old.example.com:9443", target: "old:3000")
+    }
+
+    // Load the real checked-in Info.plist and Info-Dev.plist to verify their exact keys.
+    let macosDir = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent() // OkProxyMenuTests
+        .deletingLastPathComponent() // Tests
+        .deletingLastPathComponent() // macos
+    let prodPlistData = try Data(contentsOf: macosDir.appendingPathComponent("Info.plist"))
+    let prodDict = try expectNotNil(
+        PropertyListSerialization.propertyList(from: prodPlistData, format: nil) as? [String: Any]
+    )
+    let devPlistData = try Data(contentsOf: macosDir.appendingPathComponent("Info-Dev.plist"))
+    let devDict = try expectNotNil(
+        PropertyListSerialization.propertyList(from: devPlistData, format: nil) as? [String: Any]
+    )
+
+    let prodPlan = LaunchPlan.build(
+        infoDictionary: prodDict,
+        homeDirectory: fakeHome,
+        arguments: ["-psn_0_12345", "--open-ui"],
+        readDefaultLegacyPreferences: sentinelRead
+    )
+    try expectEqual(prodPlan.metadata.appName, "OkProxy Go")
+    try expectEqual(prodPlan.metadata.isDev, false)
+    try expectEqual(prodPlan.metadata.stateDirectoryName, ".okproxy-go")
+    try expectEqual(prodPlan.metadata.defaultPort, 4781)
+    try expectEqual(prodPlan.metadata.importLegacy, false)
+    try expectEqual(prodPlan.openUI, true)
+    try expectNil(prodPlan.legacySettings)
+    try expectEqual(defaultPrefsReadCount, 0, "fresh prod must never read legacy UserDefaults")
+    try expectEqual(prodPlan.childArguments, [
+        "app", "--menu",
+        "--state-dir", "/tmp/fake-home-user/.okproxy-go",
+        "--port", "4781",
+    ])
+
+    let devPlan = LaunchPlan.build(
+        infoDictionary: devDict,
+        homeDirectory: fakeHome,
+        arguments: ["--print-url"],
+        readDefaultLegacyPreferences: sentinelRead
+    )
+    try expectEqual(devPlan.metadata.appName, "OkProxy Go Dev")
+    try expectEqual(devPlan.metadata.isDev, true)
+    try expectEqual(devPlan.metadata.stateDirectoryName, ".okproxy-go-dev")
+    try expectEqual(devPlan.metadata.defaultPort, 4782)
+    try expectEqual(devPlan.metadata.importLegacy, false)
+    try expectEqual(devPlan.printURL, true)
+    try expectNil(devPlan.legacySettings)
+    try expectEqual(defaultPrefsReadCount, 0, "fresh dev must never read legacy UserDefaults")
+    try expectEqual(devPlan.childArguments, [
+        "app", "--menu", "--dev",
+        "--state-dir", "/tmp/fake-home-user/.okproxy-go-dev",
+        "--port", "4782",
+    ])
+
+    // Explicit CLI --state-dir / --port overrides Info.plist defaults without duplicating flags.
+    let overridden = LaunchPlan.build(
+        infoDictionary: prodDict,
+        homeDirectory: fakeHome,
+        arguments: ["--state-dir", "/tmp/custom-state", "--port=18999", "--backend", "/tmp/ignored-in-prod"],
+        readDefaultLegacyPreferences: sentinelRead
+    )
+    try expectNil(overridden.backendOverrideURL, "--backend must be ignored in prod")
+    try expectEqual(overridden.childArguments, [
+        "app", "--menu",
+        "--state-dir", "/tmp/custom-state",
+        "--port=18999",
+    ])
+
+    // Omitting AppImportLegacy fails closed to false.
+    let omitted = LaunchPlan.build(
+        infoDictionary: ["AppEnvironment": "prod"],
+        homeDirectory: fakeHome,
+        arguments: [],
+        readDefaultLegacyPreferences: sentinelRead
+    )
+    try expectEqual(omitted.metadata.importLegacy, false)
+    try expectNil(omitted.legacySettings)
+    try expectEqual(defaultPrefsReadCount, 0)
+
+    // resolveHomeDirectory honors $HOME first (matching Go's os.UserHomeDir).
+    try expectEqual(
+        LaunchPlan.resolveHomeDirectory(environment: ["HOME": "/tmp/custom-home"], fallback: fakeHome).path,
+        "/tmp/custom-home"
+    )
+    try expectEqual(
+        LaunchPlan.resolveHomeDirectory(environment: ["HOME": ""], fallback: fakeHome).path,
+        fakeHome.path
+    )
 }
 
 // MARK: - Legacy Preferences Import Tests
@@ -299,17 +410,18 @@ func testLegacyPreferencesDecodeAndReadOnlyPlist() async throws {
     try plistData.write(to: plistURL)
     let beforeData = try Data(contentsOf: plistURL)
 
+    // By default, legacy server is NEVER imported so fresh Go identities own the server endpoint.
     let imported = LegacyPreferences.load(fromPlistURL: plistURL)
-    try expectEqual(imported?.server, "d0.example.com:9443")
+    try expectNil(imported?.server)
     try expectEqual(imported?.target, "devbox.local:3000")
     try expectEqual(imported?.domains, ["a.example.com", "b.example.com", "c.example.com"])
     try expectEqual(imported?.preserveHost, true)
     try expectEqual(imported?.multipath, true)
     try expectEqual(imported?.autostart, true)
 
-    let withoutServer = LegacyPreferences.load(fromPlistURL: plistURL, includeServer: false)
-    try expectNil(withoutServer?.server)
-    try expectEqual(withoutServer?.target, "devbox.local:3000")
+    let withServer = LegacyPreferences.load(fromPlistURL: plistURL, includeServer: true)
+    try expectEqual(withServer?.server, "d0.example.com:9443")
+    try expectEqual(withServer?.target, "devbox.local:3000")
 
     // Strictly read-only: plist bytes on disk must remain untouched.
     let afterData = try Data(contentsOf: plistURL)
@@ -329,7 +441,7 @@ func testLegacyPreferencesTolerantPerKeyDecoding() async throws {
     }
     """.utf8)
     let imported = LegacyPreferences.decode(from: partialJSON)
-    try expectEqual(imported?.server, "edge.example.com:9443")
+    try expectNil(imported?.server)
     try expectEqual(imported?.target, "127.0.0.1:8080")
     try expectNil(imported?.multipath)
     try expectEqual(imported?.preserveHost, false)
@@ -723,6 +835,7 @@ struct TestRunner {
             ("testDecodeStatusAndEvents", testDecodeStatusAndEvents),
             ("testEncodeCommandsAndSizeLimit", testEncodeCommandsAndSizeLimit),
             ("testPlainWordsPresentationAcrossStates", testPlainWordsPresentationAcrossStates),
+            ("testFreshLaunchPlanProdAndDevIsolation", testFreshLaunchPlanProdAndDevIsolation),
             ("testLegacyPreferencesMissingAndCorruptReturnNil", testLegacyPreferencesMissingAndCorruptReturnNil),
             ("testLegacyPreferencesDecodeAndReadOnlyPlist", testLegacyPreferencesDecodeAndReadOnlyPlist),
             ("testLegacyPreferencesTolerantPerKeyDecoding", testLegacyPreferencesTolerantPerKeyDecoding),

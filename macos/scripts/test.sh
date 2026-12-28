@@ -51,10 +51,12 @@ HOME="$TEST_HOME" OKPROXY_FAKE_BACKEND="$MACOS_DIR/scripts/fake_backend.py" \
 verify_bundle() {
   local env="$1"
   local app_name="$2"
-  local exec_name="$3"
-  local bundle_id="$4"
-  local icon_name="$5"
-  local state_dir_name="$6"
+  local display_name="$3"
+  local exec_name="$4"
+  local bundle_id="$5"
+  local icon_name="$6"
+  local state_dir_name="$7"
+  local app_port="$8"
 
   local bundle="$MACOS_DIR/dist/$app_name.app"
   local plist="$bundle/Contents/Info.plist"
@@ -71,10 +73,21 @@ verify_bundle() {
   /usr/bin/plutil -lint "$plist" >/dev/null
   test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$plist")" = "$exec_name"
   test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")" = "$bundle_id"
+  test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleName' "$plist")" = "$display_name"
+  test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$plist")" = "$display_name"
   test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$plist")" = "$icon_name"
   test "$(/usr/libexec/PlistBuddy -c 'Print :AppEnvironment' "$plist")" = "$env"
   test "$(/usr/libexec/PlistBuddy -c 'Print :AppStateDirectoryName' "$plist")" = "$state_dir_name"
+  test "$(/usr/libexec/PlistBuddy -c 'Print :AppPort' "$plist")" = "$app_port"
+  test "$(/usr/libexec/PlistBuddy -c 'Print :AppImportLegacy' "$plist")" = "false"
   test "$(/usr/libexec/PlistBuddy -c 'Print :LSUIElement' "$plist")" = "true"
+
+  # Ensure complete isolation from legacy OkProxy Client identifiers and state dirs.
+  test "$exec_name" != "OkProxyClient"
+  test "$bundle_id" != "hq.okbrain.okproxy.client"
+  test "$bundle_id" != "hq.okbrain.okproxy.client.dev"
+  test "$state_dir_name" != ".okproxy"
+  test "$state_dir_name" != ".okproxy-dev"
 
   # Verify CGO_ENABLED=0 and version stamp on embedded Go binary.
   grep -q 'CGO_ENABLED=0' <<<"$(go version -m "$go_bin")"
@@ -89,10 +102,10 @@ verify_bundle() {
 
 section "Headless dev bundle build and verification"
 "$MACOS_DIR/scripts/build.sh" --dev
-verify_bundle "dev" "OkProxy Client-Dev" "OkProxyClient-Dev" "hq.okbrain.okproxy.client.dev" "OkProxyClientDev" ".okproxy-dev"
+verify_bundle "dev" "OkProxy Go-Dev" "OkProxy Go Dev" "OkProxyGo-Dev" "hq.okbrain.okproxy.go.dev" "OkProxyGoDev" ".okproxy-go-dev" "4782"
 
 section "Headless prod bundle build and verification"
 "$MACOS_DIR/scripts/build.sh" --prod
-verify_bundle "prod" "OkProxy Client" "OkProxyClient" "hq.okbrain.okproxy.client" "OkProxyClient" ".okproxy"
+verify_bundle "prod" "OkProxy Go" "OkProxy Go" "OkProxyGo" "hq.okbrain.okproxy.go" "OkProxyGo" ".okproxy-go" "4781"
 
 printf '\nAll macos checks passed.\n'

@@ -9,10 +9,10 @@ public enum LegacyPreferences {
     /// Key used by `macos-client/Sources/OkProxyClient/Core/AppSettings.swift`.
     public static let defaultsKey = "OkProxyClient.settings.v1"
 
-    /// Whether to include the legacy `server` address in `import-legacy`.
-    /// Kept as a single switch in case a future policy decides to let imported
-    /// identity files supply the server instead.
-    public static let includeServerByDefault = true
+    /// Never import the legacy `server` address by default so a fresh Go
+    /// installation always uses the server embedded in its new `.okproxy`
+    /// identity file rather than targeting an old server.
+    public static let includeServerByDefault = false
 
     /// Tolerant representation of the old `AppSettings` JSON blob.
     private struct RawLegacySettings: Decodable {

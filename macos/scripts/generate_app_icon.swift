@@ -1,6 +1,7 @@
 #!/usr/bin/env swift
-// Generates the OkProxy macOS .icns icon using pure CoreGraphics + ImageIO so
-// it works identically in headless SSH shells without an Aqua GUI session.
+// Generates the OkProxy Go macOS .icns icon using pure CoreGraphics + ImageIO
+// so it works identically in headless SSH shells without an Aqua GUI session.
+// Uses a teal/shield motif distinct from the legacy blue globe app icon.
 import CoreGraphics
 import Foundation
 import ImageIO
@@ -60,7 +61,7 @@ func renderIcon(side: Int) throws -> CGImage {
     ctx.setShouldAntialias(true)
     ctx.clear(CGRect(x: 0, y: 0, width: fSide, height: fSide))
 
-    // Dark rounded tile with subtle vertical gradient.
+    // Deep emerald-slate rounded tile distinct from the legacy navy/blue icon.
     let inset = fSide * 0.035
     let tile = CGRect(x: inset, y: inset, width: fSide - inset * 2, height: fSide - inset * 2)
     let tilePath = roundedRectPath(tile, radius: fSide * 0.21)
@@ -69,8 +70,8 @@ func renderIcon(side: Int) throws -> CGImage {
     ctx.addPath(tilePath)
     ctx.clip()
 
-    let topColor = CGColor(colorSpace: colorSpace, components: [0.09, 0.13, 0.23, 1.0])!
-    let bottomColor = CGColor(colorSpace: colorSpace, components: [0.02, 0.04, 0.09, 1.0])!
+    let topColor = CGColor(colorSpace: colorSpace, components: isDev ? [0.16, 0.12, 0.08, 1.0] : [0.04, 0.19, 0.20, 1.0])!
+    let bottomColor = CGColor(colorSpace: colorSpace, components: isDev ? [0.06, 0.04, 0.02, 1.0] : [0.01, 0.07, 0.09, 1.0])!
     if let gradient = CGGradient(colorsSpace: colorSpace, colors: [topColor, bottomColor] as CFArray, locations: [0.0, 1.0]) {
         ctx.drawLinearGradient(
             gradient,
@@ -80,9 +81,9 @@ func renderIcon(side: Int) throws -> CGImage {
         )
     }
 
-    // Soft glow behind the globe/network glyph.
-    let accent: [CGFloat] = isDev ? [0.98, 0.55, 0.12, 0.30] : [0.20, 0.54, 0.98, 0.30]
-    let clearAccent: [CGFloat] = isDev ? [0.98, 0.55, 0.12, 0.0] : [0.20, 0.54, 0.98, 0.0]
+    // Soft teal (prod) or amber (dev) radial glow behind the shield glyph.
+    let accent: [CGFloat] = isDev ? [0.98, 0.55, 0.12, 0.34] : [0.08, 0.78, 0.68, 0.34]
+    let clearAccent: [CGFloat] = isDev ? [0.98, 0.55, 0.12, 0.0] : [0.08, 0.78, 0.68, 0.0]
     if let glow = CGGradient(
         colorsSpace: colorSpace,
         colors: [
@@ -92,46 +93,58 @@ func renderIcon(side: Int) throws -> CGImage {
         locations: [0.0, 1.0]
     ) {
         let center = CGPoint(x: fSide * 0.5, y: fSide * 0.5)
-        ctx.drawRadialGradient(glow, startCenter: center, startRadius: 0, endCenter: center, endRadius: fSide * 0.44, options: [])
+        ctx.drawRadialGradient(glow, startCenter: center, startRadius: 0, endCenter: center, endRadius: fSide * 0.46, options: [])
     }
     ctx.restoreGState()
 
     // Subtle tile border.
-    ctx.setStrokeColor(CGColor(colorSpace: colorSpace, components: [1.0, 1.0, 1.0, 0.12])!)
-    ctx.setLineWidth(max(1.0, fSide * 0.012))
+    ctx.setStrokeColor(CGColor(colorSpace: colorSpace, components: [1.0, 1.0, 1.0, 0.14])!)
+    ctx.setLineWidth(max(1.0, fSide * 0.014))
     ctx.addPath(tilePath)
     ctx.strokePath()
 
-    // Crisp geometric network/globe glyph in white.
-    let center = CGPoint(x: fSide * 0.5, y: fSide * 0.5)
-    let r = fSide * 0.285
-    let stroke = max(1.1, fSide * 0.042)
+    // Shield outline representing PQ-encrypted Go tunnel.
+    let shield = CGMutablePath()
+    shield.move(to: CGPoint(x: fSide * 0.50, y: fSide * 0.80))
+    shield.addLine(to: CGPoint(x: fSide * 0.74, y: fSide * 0.71))
+    shield.addLine(to: CGPoint(x: fSide * 0.74, y: fSide * 0.49))
+    shield.addCurve(
+        to: CGPoint(x: fSide * 0.50, y: fSide * 0.21),
+        control1: CGPoint(x: fSide * 0.74, y: fSide * 0.35),
+        control2: CGPoint(x: fSide * 0.63, y: fSide * 0.25)
+    )
+    shield.addCurve(
+        to: CGPoint(x: fSide * 0.26, y: fSide * 0.49),
+        control1: CGPoint(x: fSide * 0.37, y: fSide * 0.25),
+        control2: CGPoint(x: fSide * 0.26, y: fSide * 0.35)
+    )
+    shield.addLine(to: CGPoint(x: fSide * 0.26, y: fSide * 0.71))
+    shield.closeSubpath()
+
+    ctx.setFillColor(CGColor(colorSpace: colorSpace, components: isDev ? [0.98, 0.55, 0.12, 0.18] : [0.08, 0.78, 0.68, 0.18])!)
+    ctx.addPath(shield)
+    ctx.fillPath()
+
     ctx.setStrokeColor(CGColor(colorSpace: colorSpace, components: [1.0, 1.0, 1.0, 0.96])!)
-    ctx.setLineWidth(stroke)
+    ctx.setLineWidth(max(1.2, fSide * 0.044))
+    ctx.setLineJoin(.round)
     ctx.setLineCap(.round)
-
-    let globeRect = CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2)
-    ctx.strokeEllipse(in: globeRect)
-
-    // Meridian ellipse.
-    let meridianRect = CGRect(x: center.x - r * 0.48, y: center.y - r, width: r * 0.96, height: r * 2)
-    ctx.strokeEllipse(in: meridianRect)
-
-    // Equator and latitude arcs clipped inside the globe.
-    ctx.saveGState()
-    ctx.addEllipse(in: globeRect)
-    ctx.clip()
-
-    ctx.move(to: CGPoint(x: center.x - r, y: center.y))
-    ctx.addLine(to: CGPoint(x: center.x + r, y: center.y))
+    ctx.addPath(shield)
     ctx.strokePath()
 
-    for dy in [-r * 0.46, r * 0.46] {
-        ctx.move(to: CGPoint(x: center.x - r, y: center.y + dy))
-        ctx.addLine(to: CGPoint(x: center.x + r, y: center.y + dy))
-        ctx.strokePath()
-    }
-    ctx.restoreGState()
+    // Crisp lightning bolt inside the shield.
+    let bolt = CGMutablePath()
+    bolt.move(to: CGPoint(x: fSide * 0.54, y: fSide * 0.66))
+    bolt.addLine(to: CGPoint(x: fSide * 0.41, y: fSide * 0.50))
+    bolt.addLine(to: CGPoint(x: fSide * 0.50, y: fSide * 0.50))
+    bolt.addLine(to: CGPoint(x: fSide * 0.46, y: fSide * 0.34))
+    bolt.addLine(to: CGPoint(x: fSide * 0.59, y: fSide * 0.51))
+    bolt.addLine(to: CGPoint(x: fSide * 0.50, y: fSide * 0.51))
+    bolt.closeSubpath()
+
+    ctx.setFillColor(CGColor(colorSpace: colorSpace, components: isDev ? [1.0, 0.76, 0.30, 1.0] : [0.35, 0.96, 0.86, 1.0])!)
+    ctx.addPath(bolt)
+    ctx.fillPath()
 
     // Distinct orange corner badge on dev builds.
     if isDev {

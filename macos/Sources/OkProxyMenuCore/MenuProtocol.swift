@@ -303,6 +303,7 @@ public struct ShellSnapshot: Equatable, Sendable {
 
 /// Derived plain-words presentation for the menu bar icon and menu items.
 public struct MenuPresentation: Equatable, Sendable {
+    public let headerTitle: String
     public let iconState: MenuIconState
     public let statusLine: String
     public let noticeLine: String?
@@ -314,86 +315,101 @@ public struct MenuPresentation: Equatable, Sendable {
     public let isTunnelActive: Bool
     public let autostartChecked: Bool
     public let canToggleAutostart: Bool
+    public let quitTitle: String
 
     public static func from(_ snapshot: ShellSnapshot, appName: String) -> MenuPresentation {
+        let openActionTitle = "Open \(appName)"
+        let retryActionTitle = "Retry \(appName)"
+        let quitActionTitle = "Quit \(appName)"
+
         if snapshot.lockedByAnotherInstance {
-            let detail = cleanSingleLine(snapshot.errorMessage) ?? "Another OkProxy instance is already running."
+            let detail = cleanSingleLine(snapshot.errorMessage) ?? "Another \(appName) instance is already running."
             return MenuPresentation(
+                headerTitle: appName,
                 iconState: .failed,
                 statusLine: "Already running",
                 noticeLine: detail,
                 accessibilityLabel: "\(appName): Already running",
-                openTitle: "Retry OkProxy",
+                openTitle: retryActionTitle,
                 canOpen: true,
                 toggleTitle: "Start",
                 canToggle: false,
                 isTunnelActive: false,
                 autostartChecked: false,
-                canToggleAutostart: false
+                canToggleAutostart: false,
+                quitTitle: quitActionTitle
             )
         }
 
         if !snapshot.isBackendRunning {
             if snapshot.isRestarting {
                 return MenuPresentation(
+                    headerTitle: appName,
                     iconState: .connecting,
                     statusLine: "Restarting…",
                     noticeLine: cleanSingleLine(snapshot.errorMessage),
                     accessibilityLabel: "\(appName): Restarting",
-                    openTitle: "Open OkProxy",
+                    openTitle: openActionTitle,
                     canOpen: false,
                     toggleTitle: "Start",
                     canToggle: false,
                     isTunnelActive: false,
                     autostartChecked: snapshot.autostart,
-                    canToggleAutostart: false
+                    canToggleAutostart: false,
+                    quitTitle: quitActionTitle
                 )
             }
             if snapshot.errorMessage != nil || snapshot.restartLimitReached {
                 let detail = cleanSingleLine(snapshot.errorMessage)
                     ?? "Background service stopped."
                 return MenuPresentation(
+                    headerTitle: appName,
                     iconState: .failed,
                     statusLine: "Service stopped",
                     noticeLine: detail,
                     accessibilityLabel: "\(appName): Service stopped",
-                    openTitle: "Retry OkProxy",
+                    openTitle: retryActionTitle,
                     canOpen: true,
                     toggleTitle: "Start",
                     canToggle: false,
                     isTunnelActive: false,
                     autostartChecked: false,
-                    canToggleAutostart: false
+                    canToggleAutostart: false,
+                    quitTitle: quitActionTitle
                 )
             }
             return MenuPresentation(
+                headerTitle: appName,
                 iconState: .starting,
                 statusLine: "Starting…",
                 noticeLine: nil,
                 accessibilityLabel: "\(appName): Starting",
-                openTitle: "Open OkProxy",
+                openTitle: openActionTitle,
                 canOpen: false,
                 toggleTitle: "Start",
                 canToggle: false,
                 isTunnelActive: false,
                 autostartChecked: false,
-                canToggleAutostart: false
+                canToggleAutostart: false,
+                quitTitle: quitActionTitle
             )
         }
 
         guard let status = snapshot.status else {
             return MenuPresentation(
+                headerTitle: appName,
                 iconState: .starting,
                 statusLine: "Starting…",
                 noticeLine: cleanSingleLine(snapshot.errorMessage),
                 accessibilityLabel: "\(appName): Starting",
-                openTitle: "Open OkProxy",
+                openTitle: openActionTitle,
                 canOpen: snapshot.url != nil,
                 toggleTitle: "Start",
                 canToggle: false,
                 isTunnelActive: false,
                 autostartChecked: snapshot.autostart,
-                canToggleAutostart: false
+                canToggleAutostart: false,
+                quitTitle: quitActionTitle
             )
         }
 
@@ -449,17 +465,19 @@ public struct MenuPresentation: Equatable, Sendable {
         }
 
         return MenuPresentation(
+            headerTitle: appName,
             iconState: iconState,
             statusLine: statusLine,
             noticeLine: noticeLine,
             accessibilityLabel: "\(appName): \(statusLine)",
-            openTitle: "Open OkProxy",
+            openTitle: openActionTitle,
             canOpen: snapshot.url != nil,
             toggleTitle: isActive ? "Stop" : "Start",
             canToggle: canToggle,
             isTunnelActive: isActive,
             autostartChecked: snapshot.autostart,
-            canToggleAutostart: true
+            canToggleAutostart: true,
+            quitTitle: quitActionTitle
         )
     }
 
