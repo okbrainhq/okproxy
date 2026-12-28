@@ -160,13 +160,13 @@ func TestBadInitIsClosedSilently(t *testing.T) {
 		"HTTP":       []byte("GET / HTTP/1.1\r\nHost: x\r\n\r\n"),
 		"nothing":    nil,
 	} {
-		lane := s.dial(id)
 		start := time.Now()
+		lane := s.dial(id)
 		lane.Conn.Write(send)
 		if f, err := lane.Next(soon); err == nil {
 			t.Errorf("%s: got %+v", name, f)
 		}
-		if name == "nothing" && time.Since(start) < time.Second {
+		if name == "nothing" && time.Since(start) < 2*time.Second {
 			t.Errorf("closed without waiting for INIT")
 		}
 	}
@@ -185,8 +185,8 @@ func TestRefusals(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	expired := s.ClientUntil(time.Now().Add(4*time.Second), "c", "c.example.test")
-	s.start()
+	expired := s.ClientUntil(time.Now().Add(12*time.Second), "c", "c.example.test")
+	s.start(func(s *Server) { s.listener.initTimeout = time.Minute })
 	lane := s.dial(expired) // still valid during the handshake
 	try := func(lane *wiretest.Conn, init map[string]any) string {
 		t.Helper()

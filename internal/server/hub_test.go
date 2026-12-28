@@ -134,10 +134,11 @@ func TestRevokeReplaceExpire(t *testing.T) {
 		s.want(domain, "/", 200, "hi")
 	})
 	run("expire", func(t *testing.T, s *site) {
-		id := s.ClientUntil(time.Now().Add(4*time.Second), "a", domain)
+		id := s.ClientUntil(time.Now().Add(12*time.Second), "a", domain) // time enough to connect
 		s.start()
 		a := s.makeBusy(s.connect(id, keepOpen), domain)
 		a.alive()
+		time.Sleep(time.Until(id.NotAfter) - time.Second)
 		a.cut()
 		if early := time.Until(id.NotAfter); early > 0 {
 			t.Errorf("ended %v before the identity expired", early)

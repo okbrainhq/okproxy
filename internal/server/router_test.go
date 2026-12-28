@@ -637,8 +637,18 @@ func TestManyRequests(t *testing.T) {
 		id := s.Client("a", domain)
 		s.start()
 		s.connect(id, func(c *call) { c.body(); c.reply(200, c.open.Path) }, func(o *connectOptions) { o.lanes = 4 })
+		// Over HTTP/2 the others use the connection of the first one. Over HTTP/1.1
+		// each needs its own, and many handshakes at once take long with -race.
+		res, _, err := fetch(browser, "GET", s.url("/"), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := 90
+		if s.edgeCA != nil && res.ProtoMajor == 1 {
+			n = 30
+		}
 		var answers []<-chan result
-		for i := range 90 {
+		for i := range n {
 			answers = append(answers, async(browser, "GET", s.url(fmt.Sprintf("/%d", i)), nil))
 		}
 		for i, a := range answers {
