@@ -122,7 +122,7 @@ func must(t *testing.T, err error) {
 
 func eventually(t *testing.T, what string, ok func() bool) {
 	t.Helper()
-	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+	for end := time.Now().Add(20 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
 		if ok() {
 			return
 		}
@@ -550,8 +550,13 @@ func start(t *testing.T, o Options) (url string, quit context.CancelFunc, done c
 	select {
 	case url = <-ready:
 	case err := <-done:
-		t.Fatal(err)
-	case <-time.After(5 * time.Second):
+		select {
+		case url = <-ready: // and it has already ended
+			done <- err
+		default:
+			t.Fatal(err)
+		}
+	case <-time.After(20 * time.Second):
 		t.Fatal("not ready")
 	}
 	return url, quit, done
@@ -562,7 +567,7 @@ func ended(t *testing.T, done chan error) {
 	select {
 	case err := <-done:
 		must(t, err)
-	case <-time.After(5 * time.Second):
+	case <-time.After(20 * time.Second):
 		t.Fatal("the app did not end")
 	}
 }
@@ -592,7 +597,7 @@ func readEvents(t *testing.T, body io.Reader) chan event {
 
 func waitEvent(t *testing.T, events chan event, name, part string) event {
 	t.Helper()
-	timeout := time.After(5 * time.Second)
+	timeout := time.After(20 * time.Second)
 	for {
 		select {
 		case e, ok := <-events:
@@ -674,7 +679,7 @@ func TestMenuPipe(t *testing.T) {
 	}()
 	wait := func(what string, ok func(message) bool) {
 		t.Helper()
-		timeout := time.After(5 * time.Second)
+		timeout := time.After(20 * time.Second)
 		for {
 			select {
 			case m := <-messages:

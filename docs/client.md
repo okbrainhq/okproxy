@@ -52,7 +52,20 @@ with a web page.
 
 The target gets `X-Forwarded-For`, `-Host` and `-Proto`. Values that a browser
 sends under these names are dropped, and so are `Origin` and `Referer`, except
-for WebSockets.
+for WebSockets. Headers that only concern one connection end there, in both
+directions: `Connection` and every header it names, `Keep-Alive`, `TE` and so on.
+
+**A request is sent at most once.** The client never repeats a request, because
+it cannot know whether the target has already acted on it. If the target closes
+an idle connection just when a request goes out on it, the browser gets 502. If
+you see this often, set `--target-keepalive-timeout` below the idle timeout of
+the target.
+
+**The path arrives byte for byte**, with its query, escapes and double slashes.
+There is one exception: in a path that starts with `//`, characters that do not
+belong into a URL (``" # < > \ ^ ` { | }`` and bytes above 0x7F) are
+percent-encoded, but not in the query. Paths with an invalid escape such as
+`/100%` do not come this far; the server answers 400.
 
 **One client per identity.** A second client with the same identity on this
 computer, also a copy or a renewed file, stops with exit code 3 and says which
@@ -156,5 +169,5 @@ query strings and no keys.
 | `the server certificate is not valid at this time` | check the clock of this computer, then renew the certificates of the server |
 | `cannot connect: …` | network, address or firewall |
 
-The browser shows 502 if the target does not accept connections, and 504 if it
-does not answer in time.
+The browser shows 502 if the target does not accept connections or closes them
+without an answer, and 504 if it does not answer in time.

@@ -78,7 +78,7 @@ What a browser gets when there is no answer from the target:
 
 | Status | Meaning |
 |---|---|
-| 400 | the Host header is not a domain name |
+| 400 | the Host header is not a domain name, or the path is invalid, such as `/100%`; with a Node client also a GET, HEAD, OPTIONS, DELETE or TRACE with a body |
 | 404 `Unknown tunnel domain` | no client is registered for it |
 | 502 `Tunnel client not connected for D` | the client is offline |
 | 502 `Bad Gateway` | the client gave up, or its connection broke |
@@ -92,6 +92,9 @@ One session can carry 65,536 requests. After 57,344 the server ends it at the
 first moment without requests, and the client is back half a second later. A
 session that is never idle, for example because a WebSocket is always open, ends
 at the hard limit with everything in it, as it did with Node.
+
+Headers that only concern one connection are not passed on, in both directions:
+`Connection` and every header it names, `Keep-Alive`, `TE` and so on.
 
 ## Status
 
@@ -169,8 +172,14 @@ client and remove both options.
 
 Differences that a Node client may notice:
 
+- GET, HEAD, OPTIONS, DELETE and TRACE with a body get 400. The Node client passes
+  such a body on without its length, and the target takes it for another request.
+  Whoever can reach the website could send hidden requests that way, past the
+  rules of a proxy in front. Behind a Go client these bodies work.
 - A response that runs more than 4 MiB ahead of a slow browser is cut, because
   that protocol has no flow control. Other requests go on. The Node server ended
   the whole session in this case. New clients do not have the problem.
+- As before, an upload that runs more than 4 MiB ahead of the target ends the
+  session of a Node client with everything in it.
 - When the client process hangs or its network changes, a new session replaces the
   old one after 2 seconds without an answer, not after 25.
