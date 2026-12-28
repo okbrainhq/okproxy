@@ -473,34 +473,68 @@ func TestFailures(t *testing.T) {
 			t.Errorf("client error: %+v", r)
 		}
 		// After it: never a clean end, and never an error text in the body.
-		answer = async(browser, "GET", s.url("/"), nil)
+		req, _ := http.NewRequest("GET", s.url("/"), nil)
+		gotRes := make(chan *http.Response, 1)
+		go func() {
+			res, err := browser.Do(req)
+			if err != nil {
+				t.Errorf("truncated headers: %v", err)
+			}
+			gotRes <- res
+		}()
 		x := c.next()
 		x.headers(200, nil)
 		x.data("part")
-		time.Sleep(50 * time.Millisecond)
-		x.Abort("Target response closed")
-		if r := <-answer; r.err == nil || r.body != "part" {
-			t.Errorf("truncated: %+v", r)
+		if res := <-gotRes; res != nil {
+			buf := make([]byte, 4)
+			if _, err := io.ReadFull(res.Body, buf); err != nil || string(buf) != "part" {
+				t.Errorf("truncated prefix: %q %v", buf, err)
+			}
+			x.Abort("Target response closed")
+			rest, err := io.ReadAll(res.Body)
+			res.Body.Close()
+			if err == nil || len(rest) != 0 {
+				t.Errorf("truncated tail: %q %v", rest, err)
+			}
 		}
 		if c.session.Err() != nil {
 			t.Fatal("one failed request ended the session")
 		}
 		// A lost lane ends all requests quickly.
-		first, second := async(browser, "GET", s.url("/1"), nil), async(browser, "GET", s.url("/2"), nil)
+		first := async(browser, "GET", s.url("/1"), nil)
+		req2, _ := http.NewRequest("GET", s.url("/2"), nil)
+		gotRes2 := make(chan *http.Response, 1)
+		go func() {
+			res, err := browser.Do(req2)
+			if err != nil {
+				t.Errorf("lost during response headers: %v", err)
+			}
+			gotRes2 <- res
+		}()
 		for range 2 {
 			if x := c.next(); x.open.Path == "/2" {
 				x.headers(200, nil)
 				x.data("part")
 			}
 		}
-		time.Sleep(50 * time.Millisecond)
+		var res2 *http.Response
+		if res2 = <-gotRes2; res2 != nil {
+			buf := make([]byte, 4)
+			if _, err := io.ReadFull(res2.Body, buf); err != nil || string(buf) != "part" {
+				t.Errorf("lost during response prefix: %q %v", buf, err)
+			}
+		}
 		start := time.Now()
 		c.lanes[0].Close()
 		if r := <-first; r.err != nil || r.StatusCode != 502 || r.body != "Bad Gateway" {
 			t.Errorf("lost before the response: %+v", r)
 		}
-		if r := <-second; r.err == nil || r.body != "part" {
-			t.Errorf("lost during the response: %+v", r)
+		if res2 != nil {
+			rest, err := io.ReadAll(res2.Body)
+			res2.Body.Close()
+			if err == nil || len(rest) != 0 {
+				t.Errorf("lost during the response tail: %q %v", rest, err)
+			}
 		}
 		if d := time.Since(start); d > soon {
 			t.Errorf("took %v", d)

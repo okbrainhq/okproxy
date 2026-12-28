@@ -26,7 +26,7 @@ if [ "$SCOPE" = system ]; then
     ctl() { systemctl "$@"; }
 else
     BASE=$HOME/.local/share/okproxy-client-go/$CLIENT_NAME
-    DATA=$HOME/.okproxy/go
+    DATA=$HOME/.okproxy-go/clients
     UNIT_DIR=$HOME/.local/share/systemd/user # XDG_RUNTIME_DIR overrides it
     export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
     RUN=$XDG_RUNTIME_DIR
@@ -164,7 +164,7 @@ prepare_files() {
         run install -d -m 755 "$DATA"
         run install -d -m 700 -o "$OWNER" -g "$OWNER" "$DATA/locks"
     else
-        run install -d -m 700 "$DATA"
+        run install -d -m 700 "$HOME/.okproxy-go" "$DATA"
     fi
     [ -n "$RELEASE" ] || add_release
     [ -f new.okproxy ] || return 0

@@ -18,6 +18,7 @@ func scripts(t *testing.T) []string {
 	if len(files) != 6 {
 		t.Fatalf("found %d scripts", len(files))
 	}
+	files = append(files, repo(t)+"/scripts/deploy/mac-fresh.sh")
 	return append(files, repo(t)+"/scripts/build-go.sh")
 }
 

@@ -17,6 +17,7 @@ Settings: .deploy.client-go (see .deploy.client-go.example)
 TEXT
 }
 
+CALLER_PWD=$PWD
 cd "$(dirname "$0")/../.."
 . scripts/deploy/lib-go.sh
 
@@ -40,12 +41,13 @@ esac
 [ -z "$PREVIOUS" ] || [ "$ACTION" = update ] || die "--previous belongs to update"
 [ -z "$LOCAL" ] || [ -z "$HOST" ] || die "use a host or --local, not both"
 
-CONFIG=${OKPROXY_CONFIG:-.deploy.client-go}
+CONFIG=$(resolve_config "${OKPROXY_CONFIG:-.deploy.client-go}" "$CALLER_PWD")
 DEPLOY_HOST='' SSH_PORT='' DIST=dist CLIENT_NAME='' IDENTITY='' TARGET='' SCOPE=system
 OLD_UNIT='' CHECK_URL='' CHECK_STATUS='' MULTIPATH='' PRESERVE_HOST='' PARALLEL_SOCKETS=1
 [ -f "$CONFIG" ] || die "$CONFIG is missing: copy .deploy.client-go.example"
-# shellcheck source=/dev/null
-. "$CONFIG"
+load_config "$CONFIG"
+IDENTITY=$(expand_tilde "$IDENTITY")
+DIST=$(expand_tilde "$DIST")
 
 # These become unit and file names.
 for name in CLIENT_NAME OLD_UNIT; do

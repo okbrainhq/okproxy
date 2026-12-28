@@ -136,7 +136,12 @@ The output has a line `generation N`, and one line per client that starts with
 `session KEY`. The command also reads the status file of `okproxy client`: then
 0 means `connected`, and the output has a line `state S`.
 
-## Moving from Node
+## Moving from Node (Legacy In-Place Hosts Only)
+
+> **Brand-new server?** Skip this section and follow
+> [docs/fresh-install.md](fresh-install.md) and
+> [docs/client-rollout.md](client-rollout.md) — no `--legacy-dir` or
+> `--legacy-handover` is needed.
 
 `--legacy-dir DIR` accepts the existing Node clients (protocol v2) on the same port.
 DIR is a release of the old server, or a symlink to one:

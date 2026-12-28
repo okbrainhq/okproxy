@@ -66,17 +66,26 @@ Browsers use separate names. Move one row at a time, in either order:
    reloads the registry; no server restart or reinstall is needed. Start only
    the selected client:
 
-   - **aZero:** use a separate `.deploy.client-go` on Linux. Set
+   - **aZero (Linux):** use a separate `.deploy.client-go` on Linux. Set
      `CLIENT_NAME=azero`, `IDENTITY=~/azero.okproxy` (check the file exists),
      and `TARGET` to the actual local HTTP endpoint, e.g. `127.0.0.1:3000`.
      Leave `OLD_UNIT=` and `CHECK_URL=` empty. Otherwise installation can stop
      the old service or check an address still served by the old host. Run
+     `scripts/deploy/client-go.sh install --local --dry-run`, then
      `scripts/deploy/client-go.sh install --local`, then
-     `scripts/deploy/client-go.sh status --local`. Check the unit is active,
+     `scripts/deploy/client-go.sh status --local`. Both `SCOPE=system`
+     (`/opt/okproxy-client-go/azero`, `/var/lib/okproxy-client/azero.okproxy`)
+     and `SCOPE=user` (`~/.local/share/okproxy-client-go/azero`,
+     `~/.okproxy-go/clients/azero.okproxy`, no sudo) stay completely separate
+     from legacy `~/.okproxy` and `okproxy-client-*`. Check the unit is active,
      enabled and the client connected to the new server.
-   - **OkBrainCC:** follow [the fresh Mac instructions](mac-fresh.md) with
-     `okbraincc.okproxy` and the Mac's own target. Check the app's connection
-     and startup settings. Do not use aZero's identity or stop its service.
+   - **OkBrainCC / Mac:** if using the standalone side-by-side menu bar app,
+     follow [the fresh Mac instructions](mac-fresh.md) (`~/Applications/OkProxy Go.app`,
+     `~/.okproxy-go`) with `okbraincc.okproxy` and the Mac's own target. If
+     running the Go `okproxy` binary embedded inside OkBrainCC, import
+     `okbraincc.okproxy` in OkBrainCC (see [README.md](../README.md#okbraincc-integration)).
+     Do not run both against the same identity file at the same time, and do
+     not use aZero's identity or stop its service.
 
 5. **Check sessions before switching DNS.** On the new server, as a user
    able to read the status file, check the selected name and add an `--expect`

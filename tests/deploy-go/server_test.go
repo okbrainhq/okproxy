@@ -1285,3 +1285,35 @@ func TestServerEdgeRetryAfterImport(t *testing.T) {
 	s.contains(out, "Imported 0 certificate(s):", "Retained 1 certificate(s): app.example.com", "Usable 1 certificate(s): app.example.com")
 	s.expectStage("edge")
 }
+
+func TestServerQuotedTildeAndDryRunCleanup(t *testing.T) {
+	s := newFreshHost(t)
+	s.write(s.home+"/my keys/server.okproxy", identity1)
+	s.write(s.home+"/my keys/registry.json", "generation 2\n")
+	s.useFresh("SERVER_IDENTITY", "~/my keys/server.okproxy", "REGISTRY", "~/my keys/registry.json")
+	beforeRoot := s.snapshot(s.root)
+	out := s.ok(serverScript, "fresh", "--local", "--dry-run")
+	s.contains(out, "Dry run", "Registry generation 2 (fresh install)", "--edge", "--accept-tos")
+	if s.snapshot(s.root) != beforeRoot {
+		t.Error("fresh --local --dry-run modified root files")
+	}
+	if s.exists(s.home + "/.okproxy-upload") {
+		t.Error("fresh --local --dry-run left ~/.okproxy-upload behind")
+	}
+
+	// Real fresh install, then status and registry --local --dry-run also leave no ~/.okproxy-upload.
+	s.ok(serverScript, "fresh", "--local")
+	s.ok(serverScript, "status", "--local")
+	if s.exists(s.home + "/.okproxy-upload") {
+		t.Error("status --local left ~/.okproxy-upload behind")
+	}
+	s.write(s.home+"/my keys/registry.json", "generation 3\n")
+	regDry := s.ok(serverScript, "registry", "--local", "--dry-run")
+	s.contains(regDry, "Dry run", "Registry generation 3 (was 2)")
+	if s.exists(s.home + "/.okproxy-upload") {
+		t.Error("registry --local --dry-run left ~/.okproxy-upload behind")
+	}
+	if got := s.read(s.root + "/var/lib/okproxy/registry.json"); got != "generation 2\n" {
+		t.Errorf("registry --dry-run changed installed registry to %q", got)
+	}
+}

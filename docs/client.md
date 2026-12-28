@@ -73,11 +73,18 @@ program is running. On another computer, the server refuses it.
 
 ## Linux
 
-As a systemd user service, `~/.config/systemd/user/okproxy.service`:
+For managed deployments (including aZero), use `scripts/deploy/client-go.sh`
+(see [docs/fresh-install.md](fresh-install.md) and
+[docs/client-rollout.md](client-rollout.md)):
+
+- `SCOPE=system`: `/opt/okproxy-client-go/<name>/`, `/var/lib/okproxy-client/<name>.okproxy`, unit `okproxy-client-go-<name>.service`
+- `SCOPE=user` (no sudo): `~/.local/share/okproxy-client-go/<name>/`, `~/.okproxy-go/clients/<name>.okproxy`, user unit `okproxy-client-go-<name>.service`
+
+Or run manually as a systemd user service, `~/.config/systemd/user/okproxy-go.service`:
 
 ```
 [Service]
-ExecStart=%h/bin/okproxy client --identity %h/laptop.okproxy --target localhost:3000
+ExecStart=%h/bin/okproxy client --identity %h/.okproxy-go/clients/laptop.okproxy --target localhost:3000
 Restart=on-failure
 RestartPreventExitStatus=2 3
 
@@ -86,9 +93,9 @@ WantedBy=default.target
 ```
 
 ```
-systemctl --user enable --now okproxy
+systemctl --user enable --now okproxy-go
 loginctl enable-linger        # keep it running without a login
-journalctl --user -u okproxy
+journalctl --user -u okproxy-go
 ```
 
 In a hardened system service the home directory may be read-only. Then set
@@ -96,9 +103,12 @@ In a hardened system service the home directory may be read-only. Then set
 
 ## macOS
 
-Use the menu bar app, or run the command in a terminal. While the Mac sleeps the
-tunnel is down; after waking up it is back within a few seconds. To keep a Mac
-awake: `caffeinate -i okproxy client …`.
+For the standalone side-by-side menu bar app (`~/Applications/OkProxy Go.app`,
+state in `~/.okproxy-go`, no `sudo`), follow [docs/mac-fresh.md](mac-fresh.md).
+You can also embed `okproxy client` inside OkBrainCC (see below and
+[README.md](../README.md#okbraincc-integration)), or run `okproxy client` in a
+terminal. While the Mac sleeps the tunnel is down; after waking up it is back
+within a few seconds. To keep a Mac awake: `caffeinate -i okproxy client …`.
 
 ## Multipath
 
@@ -142,10 +152,11 @@ a connection changes, and at most every 2 seconds for the counters.
   atomically). It is not rewritten for the counters alone. After a crash it
   still shows the last status.
 
-A program that starts the client as a child should also pass
-`--exit-on-stdin-eof` and hold a pipe to its standard input. The client then
-stops when that program ends, however it ends. Do not use this option with
-`/dev/null` as input.
+A program that starts the client as a child (such as **OkBrainCC**, which runs
+`okproxy client --owner OkBrainCC --status-fd 3 --exit-on-stdin-eof`) should
+also pass `--exit-on-stdin-eof` and hold a pipe to its standard input. The
+client then stops when that program ends, however it ends. Do not use this
+option with `/dev/null` as input.
 
 | Exit code | Meaning |
 |---|---|

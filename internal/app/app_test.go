@@ -285,7 +285,7 @@ func TestTunnelLife(t *testing.T) {
 	if f.count() != 1 {
 		t.Fatal("restarted for nothing")
 	}
-	if c := f.last().cfg; c.Owner != "OkProxy Client" || c.TargetTimeout != 30*time.Second {
+	if c := f.last().cfg; c.Owner != "OkProxy Go" || c.TargetTimeout != 30*time.Second {
 		t.Fatalf("%+v", c)
 	}
 	must(t, a.updateSettings([]byte(`{"target":"localhost:4000"}`)))

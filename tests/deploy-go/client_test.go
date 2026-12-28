@@ -38,7 +38,7 @@ func (s *sandbox) useClient(pairs ...string) {
 
 func (s *sandbox) clientFiles(scope string) (base, identity, unit string) {
 	if scope == "user" {
-		return s.home + "/.local/share/okproxy-client-go/a0", s.home + "/.okproxy/go/a0.okproxy",
+		return s.home + "/.local/share/okproxy-client-go/a0", s.home + "/.okproxy-go/clients/a0.okproxy",
 			s.home + "/.local/share/systemd/user/okproxy-client-go-a0.service"
 	}
 	return s.root + "/opt/okproxy-client-go/a0", s.root + "/var/lib/okproxy-client/a0.okproxy",
@@ -244,15 +244,35 @@ func TestClientRefuses(t *testing.T) {
 }
 
 func TestClientDryRun(t *testing.T) {
-	s := newClient(t, "system")
-	before := s.snapshot(s.root)
-	for _, action := range []string{"install", "uninstall"} {
-		s.contains(s.ok(clientScript, action, "--dry-run"), "Dry run", "would run")
-	}
-	if s.snapshot(s.root) != before {
-		t.Error("files changed")
-	}
-	s.expectClient("system", "old")
+	t.Run("system", func(t *testing.T) {
+		s := newClient(t, "system")
+		before := s.snapshot(s.root)
+		for _, action := range []string{"install", "uninstall"} {
+			s.contains(s.ok(clientScript, action, "--dry-run"), "Dry run", "would run")
+		}
+		if s.snapshot(s.root) != before {
+			t.Error("files changed")
+		}
+		if s.exists(s.home + "/.okproxy-upload") {
+			t.Error("dry-run left ~/.okproxy-upload behind")
+		}
+		s.expectClient("system", "old")
+	})
+
+	t.Run("user scope quoted tilde", func(t *testing.T) {
+		// Quoted ~/ paths in config work with --local --dry-run and never touch ~/.okproxy.
+		s2 := newClient(t, "user")
+		s2.must(os.Remove(s2.dir + "/etc/okproxy-client-a0.service"))
+		s2.change(func(st *state) { st.Active, st.Enabled = map[string]bool{}, map[string]bool{} })
+		s2.write(s2.home+"/my keys/a0.okproxy", clientIdentity)
+		s2.useClient("SCOPE", "user", "OLD_UNIT", "", "CHECK_URL", "", "IDENTITY", "~/my keys/a0.okproxy")
+		out := s2.ok(clientScript, "install", "--local", "--dry-run")
+		s2.contains(out, "Dry run", s2.home+"/.okproxy-go/clients/a0.okproxy")
+		s2.lacks(out, s2.home+"/.okproxy/")
+		if s2.exists(s2.home+"/.okproxy-upload") || s2.exists(s2.home+"/.okproxy") {
+			t.Error("user-scope dry-run touched ~/.okproxy or left ~/.okproxy-upload")
+		}
+	})
 }
 
 func TestClientWebsiteChecks(t *testing.T) {

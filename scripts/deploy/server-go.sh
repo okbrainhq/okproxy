@@ -15,7 +15,7 @@ Primary (new server, native Go --edge on ports 80/443 + 9443):
                With --previous: back to the previous binary
   status       show the state, registry/identity health and last deployment
 
-Legacy migration actions (existing Node/Caddy hosts only):
+Legacy in-place migration actions (superseded for new servers; existing Node/Caddy hosts only):
   install      install or renew the side-by-side test instance
   cutover      replace the Node server; returns to it by itself if a check fails
   end-legacy   stop accepting old Node clients
@@ -26,6 +26,7 @@ Settings: .deploy.server-go (see .deploy.server-go.example)
 TEXT
 }
 
+CALLER_PWD=$PWD
 cd "$(dirname "$0")/../.."
 . scripts/deploy/lib-go.sh
 
@@ -49,13 +50,15 @@ esac
 [ -z "$PREVIOUS" ] || [ "$ACTION" = update ] || die "--previous belongs to update"
 [ -z "$LOCAL" ] || [ -z "$HOST" ] || die "use a host or --local, not both"
 
-CONFIG=${OKPROXY_CONFIG:-.deploy.server-go}
+CONFIG=$(resolve_config "${OKPROXY_CONFIG:-.deploy.server-go}" "$CALLER_PWD")
 DEPLOY_HOST='' SSH_PORT='' SERVER_IDENTITY='' REGISTRY=~/.okproxy-ca/registry.json DIST=dist
 LIVE_DOMAINS='' LIVE_CHECKS='' EXPECT_SESSIONS='' LEGACY_DIR='' FORWARD_CLIENT_IP=''
 ACCEPT_TOS='' ACME_CONTACT='' ACME_DIRECTORY='' CADDY_DATA='' CADDYFILE=''
 [ -f "$CONFIG" ] || die "$CONFIG is missing: copy .deploy.server-go.example"
-# shellcheck source=/dev/null
-. "$CONFIG"
+load_config "$CONFIG"
+SERVER_IDENTITY=$(expand_tilde "$SERVER_IDENTITY")
+REGISTRY=$(expand_tilde "$REGISTRY")
+DIST=$(expand_tilde "$DIST")
 
 if [ "$ACTION" = fresh ]; then
     [ -n "$LOCAL" ] || [ -n "$HOST" ] ||

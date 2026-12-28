@@ -1,25 +1,26 @@
 #!/bin/bash
-# Installs the new app on this Mac and replaces the old one safely. Runs on the
-# Mac itself, as the user of the app, with bash 3.2 and without sudo.
-# See docs/deploy.md.
+# SUPERSEDED: legacy in-place macOS migration script.
+# `canary` and `main` are disabled because macos/scripts/build.sh now builds
+# the isolated side-by-side OkProxy Go.app (~/.okproxy-go), which is
+# incompatible with in-place replacement of /Applications/OkProxy Client.app
+# and ~/.okproxy. Use scripts/deploy/mac-fresh.sh (see docs/mac-fresh.md).
+# `restore` and `status` remain available only for recovering a pre-existing
+# ~/.okproxy/rollback/app.zip backup.
 set -euo pipefail
 
 usage() {
     cat <<'TEXT'
+SUPERSEDED: use scripts/deploy/mac-fresh.sh (see docs/mac-fresh.md) to install
+OkProxy Go side by side in ~/Applications (~/.okproxy-go) without touching
+/Applications/OkProxy Client.app or ~/.okproxy.
+
 usage: scripts/deploy/mac-go.sh ACTION [options]
 
-  canary    install the dev app next to the live one, with its own identity
-              --identity FILE --url URL [--target HOST:PORT] [--dry-run]
-  main      replace the live app. A watchdog checks URL for 3 minutes and brings
-            the old app back by itself if URL does not work. Also for updates
-              --url URL [--identity FILE] [--target HOST:PORT] [--dry-run]
-              --canary-url URL     must work before: it is the second way in
-              --without-canary     if there is none
-  restore   bring the old app back from the backup, also days later [--dry-run]
-  status    show the state and the last switch
+  restore   bring the old app back from an existing ~/.okproxy/rollback/app.zip backup [--dry-run]
+  status    show the state of /Applications/OkProxy Client.app and any prior switch
 
-  --app PATH   use this app instead of the one in macos/dist
-  --dry-run    check prerequisites and print what would happen, without changing anything
+  canary    DISABLED (superseded; incompatible with OkProxy Go.app)
+  main      DISABLED (superseded; incompatible with OkProxy Go.app)
 TEXT
 }
 
@@ -564,11 +565,6 @@ done
 umask 022
 
 if [ "$ACTION" = canary ] || [ "$ACTION" = main ]; then
-    if [ -z "$SOURCE" ]; then
-        SOURCE="$(dirname "$SELF")/../../macos/dist/OkProxy Client.app"
-        [ "$ACTION" = main ] || SOURCE="${SOURCE%.app}-Dev.app"
-    fi
-    is_go_app "$SOURCE" || die "$SOURCE is missing: build it with macos/scripts/build.sh"
-    "$SOURCE/Contents/MacOS/okproxy" version >/dev/null || die "the new app does not run on this Mac"
+    die "scripts/deploy/mac-go.sh $ACTION is superseded and incompatible with OkProxy Go.app (~/.okproxy-go). Use scripts/deploy/mac-fresh.sh (see docs/mac-fresh.md) instead."
 fi
 "do_$ACTION"

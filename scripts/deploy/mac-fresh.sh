@@ -48,6 +48,14 @@ strip_trailing_slashes() {
     printf '%s' "$p"
 }
 
+expand_tilde() {
+    case "$1" in
+        '~') printf '%s' "$HOME" ;;
+        '~/'*) printf '%s' "$HOME/${1#"~/"}" ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+
 guard_not_legacy_state() {
     local candidate legacy_prod legacy_dev
     candidate=$(strip_trailing_slashes "$1")
@@ -530,6 +538,10 @@ fi
 
 [ -n "$STATE_DIR" ] || STATE_DIR=$DEFAULT_STATE
 [ -n "$SOURCE" ] || SOURCE="$REPO_ROOT/macos/dist/$APP_NAME.app"
+SOURCE=$(expand_tilde "$SOURCE")
+INSTALL_DIR=$(expand_tilde "$INSTALL_DIR")
+STATE_DIR=$(expand_tilde "$STATE_DIR")
+if [ -n "$IDENTITY" ]; then IDENTITY=$(expand_tilde "$IDENTITY"); fi
 INSTALL_DIR=$(strip_trailing_slashes "$INSTALL_DIR")
 STATE_DIR=$(strip_trailing_slashes "$STATE_DIR")
 APP="$INSTALL_DIR/$APP_NAME.app"

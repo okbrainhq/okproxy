@@ -70,7 +70,8 @@ Keep secret boundaries strict across machines:
 ## 4. Fresh Server Install (Native `--edge`)
 
 Prerequisites on the new Linux server: `systemd`, `curl`, and root or `sudo`
-access. No Go, Node, git, or Caddy is required on the server.
+access. No Go, Node, git, Caddy, or other third-party tooling is required on the
+server (the release binary is static Go stdlib only).
 
 `scripts/deploy/server-go.sh fresh` enforces safety guards:
 - Requires an **explicit CLI target** (`--local` or `user@new-host`) — never
@@ -223,7 +224,19 @@ scripts/deploy/client-go.sh install
 scripts/deploy/client-go.sh status
 ```
 
-Verify the session on the server (`server-go.sh status` shows `session dual:... app1: app1.new.example.com`), then verify `https://app1.new.example.com/` in a browser or with `curl`. On the first HTTPS request, native `--edge` obtains a Let's Encrypt certificate via port 80 and stores it in `/var/lib/okproxy/acme`.
+Verify the session on the server (`server-go.sh status` shows `session dual:... app1: app1.new.example.com`).
+Native `--edge` begins background ACME HTTP-01 certificate issuance on port 80
+as soon as a domain appears in `/var/lib/okproxy/registry.json` (and stores
+issued certificates under `/var/lib/okproxy/acme`), so make sure DNS for
+`app1.new.example.com` points to the new server before or right when publishing
+the registry. Then verify `https://app1.new.example.com/` in a browser or with
+`curl` (see [docs/client-rollout.md](client-rollout.md) for full one-client
+cutover and single-client rollback steps).
+
+Fresh Linux client paths (leaving any legacy `~/.okproxy` and `okproxy-client-*`
+units untouched):
+- `SCOPE=system`: `/opt/okproxy-client-go/<name>/`, `/var/lib/okproxy-client/<name>.okproxy`, unit `okproxy-client-go-<name>.service`
+- `SCOPE=user` (no sudo): `~/.local/share/okproxy-client-go/<name>/`, `~/.okproxy-go/clients/<name>.okproxy`, user unit `okproxy-client-go-<name>.service`
 
 Once `app1.new.example.com` is live:
 1. Delete the transfer copy `~/app1.okproxy`.
@@ -231,8 +244,9 @@ Once `app1.new.example.com` is live:
 3. Optionally set `CHECK_URL=https://app1.new.example.com/` (and `CHECK_STATUS=401,403` if your app intentionally returns 401/403) in `.deploy.client-go` for future client updates.
 4. Repeat Step 5 for the next client (`app2`, etc.), using a distinct `CLIENT_NAME` and separate config file.
 
-For macOS clients, copy `<name>.okproxy` to the Mac and import it in the Go
-OkProxy menu bar app (`docs/client.md`).
+For macOS clients, follow [docs/mac-fresh.md](mac-fresh.md) to install
+`OkProxy Go.app` side by side in `~/Applications` (`~/.okproxy-go`, no `sudo`),
+or embed `okproxy client` in OkBrainCC (see [README.md](../README.md#okbraincc-integration)).
 
 ## 6. How to Update
 

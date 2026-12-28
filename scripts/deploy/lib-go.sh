@@ -43,6 +43,45 @@ at_exit() {
 
 checksums() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
 
+# expand_tilde expands a leading ~ or ~/ even when quoted in a config file.
+expand_tilde() {
+    case "$1" in
+        '~') printf '%s' "$HOME" ;;
+        '~/'*) printf '%s' "$HOME/${1#"~/"}" ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+
+# resolve_config PATH CALLER_PWD expands ~ and falls back to CALLER_PWD for
+# relative paths when the script was invoked outside the repository root.
+resolve_config() {
+    local cfg
+    cfg=$(expand_tilde "$1")
+    case "$cfg" in
+        /*) ;;
+        *)
+            if [ ! -f "$cfg" ] && [ -n "${2:-}" ] && [ -f "$2/$cfg" ]; then
+                cfg=$2/$cfg
+            fi
+            ;;
+    esac
+    printf '%s' "$cfg"
+}
+
+# load_config PATH sources a config file without letting bash search $PATH.
+load_config() {
+    case "$1" in
+        */*)
+            # shellcheck source=/dev/null
+            . "$1"
+            ;;
+        *)
+            # shellcheck source=/dev/null
+            . "./$1"
+            ;;
+    esac
+}
+
 # ---------------------------------------------------------------- your machine
 
 # stage SOURCE NAME adds a file to the upload.
@@ -60,7 +99,7 @@ stage_binary() {
         *) die "there is no release for the processor type '$1'" ;;
     esac
     [ -f "$DIST/$name" ] && [ -f "$DIST/SHA256SUMS" ] || die "$DIST/$name is missing: run scripts/build-go.sh"
-    [ "$(cd "$DIST" && checksums "$name")" = "$(grep " $name\$" "$DIST/SHA256SUMS")" ] ||
+    [ "$(cd "$DIST" && checksums "$name")" = "$(grep " $name\$" "$DIST/SHA256SUMS" || true)" ] ||
         die "$DIST/$name does not match SHA256SUMS: run scripts/build-go.sh again"
     stage "$DIST/$name" okproxy
 }
@@ -631,15 +670,26 @@ target_main() {
             ;;
         recover) recover ;;
         recover-boot) recover_boot ;;
-        status) do_status ;;
+        status)
+            UPLOAD=$PWD
+            case "$UPLOAD" in */.okproxy-upload) at_exit 'rm -rf "${UPLOAD:?}"' ;; esac
+            do_status
+            ;;
         *)
             # Whatever happens, no private key stays in the home directory.
             UPLOAD=$PWD
-            [ "$UPLOAD" = "$BASE/deploy" ] ||
-                at_exit 'rm -f "${UPLOAD:?}/okproxy" "${UPLOAD:?}/new.okproxy"'
             if [ -z "${DRY_RUN:-}" ]; then
+                [ "$UPLOAD" = "$BASE/deploy" ] ||
+                    at_exit 'rm -f "${UPLOAD:?}/okproxy" "${UPLOAD:?}/new.okproxy"'
                 detach "$1"
             else
+                case "$UPLOAD" in
+                    */.okproxy-upload) at_exit 'rm -rf "${UPLOAD:?}"' ;;
+                    *)
+                        [ "$UPLOAD" = "$BASE/deploy" ] ||
+                            at_exit 'rm -f "${UPLOAD:?}/okproxy" "${UPLOAD:?}/new.okproxy"'
+                        ;;
+                esac
                 say "Dry run: the checks are real, but nothing is changed."
                 "do_${1//-/_}"
             fi

@@ -8,43 +8,86 @@ browser ──HTTPS──▶ okproxy server ◀──tunnel── okproxy client
                    (public address)            (Mac, Linux, behind NAT)
 ```
 
-- **One program without dependencies.** Server, client, web page and certificate
-  tool are one static binary of about 10 MB, made with the Go standard library only.
-- **Post-quantum tunnel.** ML-KEM-1024 with P-384 for the keys, ML-DSA-87 and P-384
-  for the identities of both sides. There is no fallback to anything weaker.
-- **Each domain belongs to one client.** Revoke a client and it is gone in 5 seconds.
-- **HTTP as it is.** Uploads and downloads of any size, WebSockets, server-sent
-  events. A slow browser does not slow down the others.
-- **Stays up.** The client comes back after sleep, network changes and restarts,
-  and can use Wi-Fi, Ethernet and USB at the same time.
-- **HTTPS built in**, with certificates by ACME, or behind a proxy such as Caddy.
+- **Zero third-party tooling.** Server, client, web UI, and CA tool are one
+  static Go binary (~10 MB) built strictly with the **Go standard library and OS
+  tools** (no external Go modules, no `go.sum`, no Node or Caddy on the server).
+  The macOS menu bar shell (`macos/`) uses **Swift + AppKit** only, and the
+  embedded client UI uses vendored **OkCore** static assets (`web/vendor/okcore/`)
+  with no frontend build step.
+- **Post-quantum tunnel.** ML-KEM-1024 + P-384 key exchange, ML-DSA-87 + P-384
+  mutual authentication on both sides, with no downgrade or fallback.
+- **Each domain belongs to one client.** Revoke a client and live sessions end
+  within 5 seconds.
+- **HTTP as it is.** Streaming uploads and downloads of any size, WebSockets,
+  and server-sent events with per-stream flow control.
+- **Stays up.** Reconnects automatically after sleep, network changes, and
+  restarts, and supports simultaneous multipath lanes (Wi-Fi, Ethernet, USB).
+- **Native HTTPS built in** (`--edge`), obtaining and renewing certificates via
+  ACME on ports 80/443 without Caddy or another reverse proxy.
 
-## Node and Go
+## Start Here: Fresh Server and One-by-One Client Rollout
 
-This repository holds two versions:
+Stand up an **entirely new Go server** and move clients **one at a time**,
+leaving any existing legacy Node/Caddy server and legacy clients untouched:
 
-| | Where | State |
-|---|---|---|
-| **Go** | `cmd/`, `internal/`, `web/`, `macos/`, `scripts/deploy/*-go.sh` | the new version, described here |
-| **Node** | `apps/`, `packages/`, `macos-client/`, `scripts/deploy/setup-*.sh` | in use until the move is finished: [docs/legacy-node.md](docs/legacy-node.md) |
+1. **New Linux server + Linux/aZero clients:** follow
+   [docs/fresh-install.md](docs/fresh-install.md) (`scripts/deploy/server-go.sh fresh`
+   with `--local` or SSH, native `--edge` on ports 80/443 + 9443, and
+   `scripts/deploy/client-go.sh`).
+2. **macOS side-by-side client (`OkProxy Go.app`):** follow
+   [docs/mac-fresh.md](docs/mac-fresh.md) (`macos/scripts/build.sh --prod` and
+   `scripts/deploy/mac-fresh.sh`, installing into `~/Applications` with isolated
+   state in `~/.okproxy-go` and no `sudo`).
+3. **Move one client at a time (e.g. aZero/Linux and OkBrainCC/Mac):** follow
+   [docs/client-rollout.md](docs/client-rollout.md) for registry publishing,
+   verification, DNS cutover, and single-client rollback.
+4. **Post-quantum security, CA boundaries, and incident response:** read
+   [docs/pq-security.md](docs/pq-security.md).
 
-**Do not delete the Node code from `main` before the move is finished.** The old
-Mac app runs the client from a checkout of `main` and updates it with `git pull`,
-so it would not start any more. The way back from a failed step also needs the
-Node version. [docs/deploy.md](docs/deploy.md) describes the move, step by step.
-After its last phase the Node code can go, in a change of its own.
+### Fresh Paths at a Glance
 
-## Quick start on one machine
+| Target | Fresh Go paths (legacy untouched) |
+|---|---|
+| Admin CA machine | `~/.okproxy-ca/` (`ca.sealed`, `registry.json`) — never put on the server |
+| New Linux server | `/opt/okproxy-go/`, `/var/lib/okproxy/{server.okproxy,registry.json,acme/}`, unit `okproxy-go.service` |
+| Linux / aZero client (`SCOPE=system`) | `/opt/okproxy-client-go/<name>/`, `/var/lib/okproxy-client/<name>.okproxy`, unit `okproxy-client-go-<name>.service` |
+| Linux / aZero client (`SCOPE=user`, no sudo) | `~/.local/share/okproxy-client-go/<name>/`, `~/.okproxy-go/clients/<name>.okproxy`, user unit `okproxy-client-go-<name>.service` |
+| macOS `OkProxy Go.app` (`--prod` / `--dev`) | `~/Applications/OkProxy Go[-Dev].app`, `~/.okproxy-go[-dev]/`, local UI `http://127.0.0.1:4781/` (`4782` dev) |
+| Standalone `okproxy app` | `~/.okproxy-go/` (`~/.okproxy-go-dev/` with `--dev`), local UI `http://127.0.0.1:4781/` (`4782` dev) |
+| Per-identity local lock (Go clients) | `~/.okproxy-locks/` (or `--lock-dir`) |
 
-You need Go 1.27.4 or newer, and any web application, here on port 3000.
+## OkBrainCC Integration
+
+OkBrainCC embeds the Go `okproxy` client directly rather than relying on Node
+or the legacy macOS app:
+
+- **Pinned build from local checkout:** OkBrainCC pins a commit of this
+  repository via `OKPROXY_COMMIT` and builds the static binary from a local
+  checkout (`OKPROXY_DIR`, default `../okproxy`) into `Contents/MacOS/okproxy`,
+  signing it with the app bundle.
+- **Supervised child process:** OkBrainCC launches and monitors:
+  ```bash
+  okproxy client --owner OkBrainCC --status-fd 3 --exit-on-stdin-eof \
+    --identity <path-to-client.okproxy> --target <host:port>
+  ```
+  `--status-fd 3` emits newline-delimited JSON status updates (connection state,
+  lanes, expiry, traffic, errors), and `--exit-on-stdin-eof` ensures the tunnel
+  stops cleanly whenever OkBrainCC exits. See [docs/client.md](docs/client.md#status-for-other-programs).
+- **Same CA & lock safety:** Issue OkBrainCC its own `.okproxy` identity from
+  your new server's CA (`okproxy ca issue-client`). Because `okproxy client` and
+  `OkProxy Go.app` share the per-identity lock (`~/.okproxy-locks/`), two
+  processes on the same Mac cannot accidentally use the same identity at once.
+
+## Quick Start on One Machine
+
+You need Go 1.27.4 or newer, and any local web app (here on port 3000):
 
 ```bash
 CGO_ENABLED=0 go build -o okproxy ./cmd/okproxy
 mkdir demo
 ```
 
-**1. Make the keys.** `ca init` asks for a new passphrase, and the next two
-commands ask for it again.
+**1. Create a fresh CA, server identity, client identity, and registry:**
 
 ```bash
 ./okproxy ca init         --dir demo/ca
@@ -54,8 +97,7 @@ commands ask for it again.
 ./okproxy ca export       --dir demo/ca --install demo/registry.json
 ```
 
-**2. Start the server**, which listens on port 9443 for clients and on
-127.0.0.1:8080 for browsers:
+**2. Start the server** (port 9443 for clients, 127.0.0.1:8080 for local HTTP):
 
 ```bash
 ./okproxy server --identity demo/server.okproxy --registry demo/registry.json
@@ -67,56 +109,68 @@ commands ask for it again.
 ./okproxy client --identity demo/laptop.okproxy --target localhost:3000
 ```
 
-**4. Try it** in a third one:
+**4. Test it** in a third terminal:
 
 ```bash
 curl -H 'Host: app.example.test' http://127.0.0.1:8080/
 ```
 
-`./okproxy app` is the same client with a web page, where you import
-`demo/laptop.okproxy` and enter the target.
+`./okproxy app` runs the same client with its embedded OkCore web UI at
+`http://127.0.0.1:4781/` (storing state in `~/.okproxy-go`, separate from any
+legacy `~/.okproxy`). Delete `demo/` when done — it holds private keys.
 
-The files `*.okproxy` and the directory `demo/ca` are private keys. Delete `demo`
-when you are done.
+## Node and Go in This Repository
+
+| | Where | State |
+|---|---|---|
+| **Go (active)** | `cmd/`, `internal/`, `web/`, `macos/`, `scripts/build-go.sh`, `scripts/deploy/{server,client,lib}-go.sh`, `scripts/deploy/mac-fresh.sh` | current version; use the fresh-server guides above |
+| **Legacy Node (untouched)** | `apps/`, `packages/`, `macos-client/`, `scripts/deploy/setup-*.sh` | kept untouched until the old deployment is retired: [docs/legacy-node.md](docs/legacy-node.md) |
+
+**Do not delete or modify the Node code before retiring the old deployment.**
+The legacy Mac app runs from a checkout of `main` and updates with `git pull`.
+Old in-place migration instructions (`docs/deploy.md` sections 4–5) and
+`scripts/deploy/mac-go.sh` (`canary`/`main`) are superseded for fresh setups.
 
 ## Documentation
 
-| | |
+| Guide | Purpose |
 |---|---|
-| [docs/deploy.md](docs/deploy.md) | install on real machines, move from Node, updates, renewal, revocation, when something goes wrong |
-| [docs/server.md](docs/server.md) | options, limits, modes and status of the server |
-| [docs/client.md](docs/client.md) | options, multipath, status and error messages of the client |
-| [docs/pq-security.md](docs/pq-security.md) | what the tunnel protects and what it does not; the CA; what to do when something is stolen |
-| [.design/13-go-rewrite.md](.design/13-go-rewrite.md) | why it is built this way, and how it compares with Node |
+| [docs/fresh-install.md](docs/fresh-install.md) | **Primary:** brand-new Linux Go `--edge` server (`--local` or SSH), registry publishing, Linux/aZero clients, updates, rollback |
+| [docs/mac-fresh.md](docs/mac-fresh.md) | **Primary (macOS):** side-by-side `OkProxy Go.app` in `~/Applications` (`~/.okproxy-go`, no `sudo`, legacy app untouched) |
+| [docs/client-rollout.md](docs/client-rollout.md) | **Primary:** moving clients (aZero/Linux, OkBrainCC/Mac) one at a time onto the new server, verification, single-client rollback |
+| [docs/pq-security.md](docs/pq-security.md) | Post-quantum tunnel security model, algorithms, primary-source references, CA operations, stolen-key response |
+| [docs/server.md](docs/server.md) | `okproxy server` flags, modes (`--edge` and `--behind-proxy`), limits, status file |
+| [docs/client.md](docs/client.md) | `okproxy client` flags, multipath, Linux/macOS usage, `--status-fd` contract for OkBrainCC, troubleshooting |
+| [docs/deploy.md](docs/deploy.md) | Full deployment reference (fresh summary + superseded legacy in-place Node/Caddy migration notes) |
+| [.design/13-go-rewrite.md](.design/13-go-rewrite.md) | Design decisions, benchmarks, and known limits |
 
-## Build and test
+## Build and Test
 
 ```bash
-scripts/build-go.sh           # dist/: Linux and macOS, amd64 and arm64
-macos/scripts/build.sh --dev  # the menu bar app; on a Mac, with the Swift compiler
+scripts/build-go.sh               # dist/: static Linux & macOS binaries (amd64/arm64) + SHA256SUMS
+macos/scripts/build.sh --prod     # macos/dist/OkProxy Go.app (on macOS, Swift + AppKit only)
+macos/scripts/build.sh --dev      # macos/dist/OkProxy Go-Dev.app
 
-go test ./...                 # everything, about a minute
-go test -race ./...           # needs a C compiler
-go test ./tests/go            # only the end-to-end tests: the real program, as separate processes
-node --test tests/web/*.mjs   # logic of the web page
-macos/scripts/test.sh         # on a Mac
-npm test                      # the Node version
+gofmt -l cmd internal tests web   # formatting check
+go vet ./...                      # static analysis
+go test -race -count=1 ./...      # full Go test suite (temp dirs + loopback only)
+node --test tests/web/*.mjs       # web UI view logic tests
+macos/scripts/test.sh             # Swift unit + bundle isolation tests (on macOS)
 ```
 
-Without `node` and `openssl` the tests with old Node clients are skipped. The tests
-need no root, stay on this machine, write only to temporary directories, and never
-touch an installed okproxy.
+All Go tests use temporary directories and isolated loopback ports, require no
+root or SSH, and never touch an installed okproxy.
 
-| Directory | |
+| Directory | Contents |
 |---|---|
-| `cmd/okproxy` | the commands |
-| `internal/pki`, `internal/dualauth` | CA, identity files and registry; mutual authentication |
-| `internal/wire` | the tunnel protocol: streams, lanes, flow control |
-| `internal/server`, `internal/edge`, `internal/acme` | server; HTTPS and certificates |
-| `internal/client`, `internal/app`, `web` | client; its web page |
-| `macos` | menu bar app around `okproxy app` |
-| `scripts/deploy` | installation with checks and automatic return |
-| `tests/go`, `tests/deploy-go` | end-to-end tests; deployment tests without root |
+| `cmd/okproxy` | CLI entrypoints (`server`, `client`, `app`, `ca`, `status`, `version`) |
+| `internal/pki`, `internal/dualauth` | Sealed CA, `.okproxy` identity files, monotonic registry, PQ+P-384 mutual auth |
+| `internal/wire` | Frame protocol v2: multiplexed streams, multipath lanes, per-stream flow control |
+| `internal/server`, `internal/edge`, `internal/acme` | Tunnel server, router, native ACME HTTP-01 + TLS edge |
+| `internal/client`, `internal/app`, `web` | Tunnel client, loopback web backend, embedded OkCore web UI |
+| `macos` | Swift + AppKit menu bar shell (`OkProxy Go.app`) around `okproxy app --menu` |
+| `scripts/deploy` | Fresh server/client/macOS installers with dry-run, gates, and durable rollback |
+| `tests/go`, `tests/deploy-go`, `tests/web` | End-to-end, mocked deployment, and web UI tests |
 
 ## License
 

@@ -484,7 +484,7 @@ func TestAppTunnel(t *testing.T) {
 	}
 
 	c := startChild(t, home, "--identity", file, "--target", first)
-	if code, last := c.end(); code != 3 || !strings.HasPrefix(last.Error, "this identity is already in use by OkProxy Client (pid ") {
+	if code, last := c.end(); code != 3 || !strings.HasPrefix(last.Error, "this identity is already in use by OkProxy Go (pid ") {
 		t.Fatalf("exit code %d, %+v", code, last)
 	}
 

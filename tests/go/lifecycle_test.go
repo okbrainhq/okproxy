@@ -349,5 +349,5 @@ func TestExitCodes(t *testing.T) {
 	w.app("laptop", `{"target":"`+w.targetAddr+`"}`)
 	port := freeAddr(t)[len("127.0.0.1:"):]
 	expect(3, "already", "app", "--port", port, "--state-dir", filepath.Join(w.dir, "app-laptop"))
-	expect(3, "this identity is already in use by OkProxy Client", client()...)
+	expect(3, "this identity is already in use by OkProxy Go", client()...)
 }

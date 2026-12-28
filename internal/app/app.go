@@ -50,9 +50,9 @@ type Options struct {
 
 func (o Options) name() string {
 	if o.Dev {
-		return "OkProxy Client-Dev"
+		return "OkProxy Go-Dev"
 	}
-	return "OkProxy Client"
+	return "OkProxy Go"
 }
 
 // App is one running instance. Its lock order is op, then mu.

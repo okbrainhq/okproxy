@@ -148,9 +148,17 @@ Summary for a brand-new server (no Node or Caddy):
    `CHECK_STATUS` if needed) in `.deploy.client-go`, and delete the local
    transfer copies `~/server.okproxy` and `~/nas.okproxy`.
 
-## 4. Moving a live system from Node to Go
+## 4. Moving a live system from Node to Go (Superseded for New Servers)
 
-Do the phases in this order. You can stop after any phase and continue days later.
+> **Superseded for fresh servers and macOS:** For a brand-new Go server with
+> one-by-one client adoption (leaving the old setup untouched), follow
+> **[fresh-install.md](fresh-install.md)**, **[mac-fresh.md](mac-fresh.md)**,
+> and **[client-rollout.md](client-rollout.md)** instead.
+> Note: `scripts/deploy/mac-go.sh canary` and `main` are **disabled** because
+> `macos/scripts/build.sh` now builds the isolated side-by-side
+> `OkProxy Go.app` (`~/.okproxy-go`); use `scripts/deploy/mac-fresh.sh` on macOS.
+
+Do the phases in this order only if migrating an existing Linux Node server in place. You can stop after any phase and continue days later.
 
 Until phase 5 is done:
 
@@ -217,69 +225,32 @@ scripts/deploy/server-go.sh cutover
 
 Let it run for a few days.
 
-### Phase 3: a canary on the Mac
+### Phase 3: a canary on the Mac (Superseded — use `mac-fresh.sh`)
 
-The new app runs next to the old one, on a second domain. It is also your second
-way in during phase 4. Create a DNS record `canary.example.com` first.
+> **Disabled in `mac-go.sh`:** `scripts/deploy/mac-go.sh canary` is disabled
+> because `macos/scripts/build.sh` builds the isolated `OkProxy Go-Dev.app`
+> (`~/.okproxy-go-dev`). Follow **[mac-fresh.md](mac-fresh.md)** (`scripts/deploy/mac-fresh.sh install --dev`) instead.
 
-```bash
-okproxy ca issue-client --name canary --domain canary.example.com \
-  --server tunnel.example.com:9443 --out ~/canary.okproxy
-scripts/deploy/server-go.sh registry
-```
+### Phase 4: the main domain on the Mac (Superseded — use `mac-fresh.sh`)
 
-Copy `canary.okproxy` to the Mac. In the repository on the Mac:
+> **Disabled in `mac-go.sh`:** `scripts/deploy/mac-go.sh main` is disabled
+> because `macos/scripts/build.sh` builds `OkProxy Go.app` (`~/.okproxy-go`)
+> side by side rather than replacing `/Applications/OkProxy Client.app`.
+> Follow **[mac-fresh.md](mac-fresh.md)** and **[client-rollout.md](client-rollout.md)**
+> (`scripts/deploy/mac-fresh.sh install`) instead. `scripts/deploy/mac-go.sh restore`
+> remains available only if you already have a pre-existing `~/.okproxy/rollback/app.zip` backup.
 
-```bash
-macos/scripts/build.sh --dev
-scripts/deploy/mac-go.sh canary --identity ~/canary.okproxy --url https://canary.example.com/
-```
-
-- **Check:** the script says "The canary works". Use the canary domain from another
-  network for a day.
-- **Back:** quit "OkProxy Client-Dev". The live app was not touched.
-
-### Phase 4: the main domain on the Mac
+**Every Linux client** moves using `scripts/deploy/client-go.sh`: issue its
+identity, publish the registry, and configure `.deploy.client-go` (leave
+`OLD_UNIT` empty for an independent Go service, or set `OLD_UNIT` only when
+intentionally replacing an existing systemd unit):
 
 ```bash
-okproxy ca issue-client --name mac --domain app.example.com \
-  --server tunnel.example.com:9443 --out ~/mac.okproxy
-scripts/deploy/server-go.sh registry
-```
-
-The old app keeps working, because the domain is in `LIVE_DOMAINS`. Copy
-`mac.okproxy` to the Mac. In the repository on the Mac:
-
-```bash
-macos/scripts/build.sh --prod
-scripts/deploy/mac-go.sh main --identity ~/mac.okproxy \
-  --url https://app.example.com/ --canary-url https://canary.example.com/
-```
-
-This saves the old app, swaps the apps and starts a watchdog that belongs to
-launchd. The watchdog compares the public address with the answer from before for
-3 minutes. If it does not come back, the watchdog restores the old app. Your
-connection may drop meanwhile. Look at the result with `mac-go.sh status`.
-
-- **Check:** the last line is `RESULT: ok`. `RESULT: restored` means that the old
-  app runs again; the reason is above it and in `~/.okproxy/logs/okproxy.log`.
-- **Then:** set `EXPECT_SESSIONS` to the new name (`mac` instead of `legacy:2`).
-- **From now on, do not go back to the Node server.** A Go client cannot connect to
-  it. Bring the clients back first (`restore`, `uninstall`), then the server.
-- **Reboot the Mac once** while the canary still runs. Both domains must come back.
-- **Back:** `scripts/deploy/mac-go.sh restore`, also days later. Without the
-  repository: `bash ~/.okproxy/rollback/mac-go.sh restore`.
-
-**Every Linux client** moves the same way. Issue its identity, upload the
-registry, and set `OLD_UNIT` to the unit of the old client and `CHECK_URL` to its
-address in `.deploy.client-go`:
-
-```bash
-scripts/deploy/client-go.sh install              # or: install --local
+scripts/deploy/client-go.sh install --local        # or: install (over SSH)
 ```
 
 - **Back:** automatic if the tunnel does not connect. Later: `client-go.sh uninstall`
-  starts `OLD_UNIT` again. Change `EXPECT_SESSIONS` each time.
+  removes the Go client (and starts `OLD_UNIT` again if one was set). Change `EXPECT_SESSIONS` each time.
 
 ### Phase 5: end the old mode
 
@@ -304,7 +275,7 @@ After some days, remove the rest. **From here there is no way back to Node.**
 5. Last: delete the old CA key everywhere, `.ca/ca-key.pem` on your computer and
    `/var/lib/okproxy/{ca,releases/*/ca}/ca-key.pem` on the server.
 
-## 5. Moving away from Caddy
+## 5. Moving away from Caddy (Legacy In-Place Hosts Only)
 
 Optional. Needs stage `proxy`. okproxy then serves ports 80 and 443 and gets the
 certificates itself. Set `ACCEPT_TOS=yes` and, if you want mails, `ACME_CONTACT`.
@@ -343,16 +314,18 @@ scripts/deploy/client-go.sh update                 # or: update --local
   unrelated legacy faults and **never** downgrades `registry.json` to an older
   generation on timeout or error (fix by publishing a newer generation).
 
-On the Mac:
+On the Mac (side-by-side `OkProxy Go.app`, see [mac-fresh.md](mac-fresh.md)):
 
 ```bash
 macos/scripts/build.sh --prod
-scripts/deploy/mac-go.sh main --url https://app.example.com/ --without-canary
+scripts/deploy/mac-fresh.sh install --restart --dry-run
+scripts/deploy/mac-fresh.sh install --restart
 ```
 
-- **Back:** automatic if the check fails. Later: `update --previous` for the server
-  and Linux clients. On the Mac, install the older build the same way; `restore`
-  brings back the old Node app, not the version before.
+- **Back:** automatic if the check fails on Linux (`update --previous` reverts
+  the server or Linux client binary). On the Mac, rebuild/reinstall the previous
+  commit with `scripts/deploy/mac-fresh.sh install --restart` (your existing
+  `~/.okproxy-go/identity.okproxy` and `settings.json` are preserved).
 
 ## 7. Renewal
 
