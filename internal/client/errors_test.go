@@ -26,6 +26,7 @@ import (
 // about. This test makes each one happen for real and compares the text;
 // tests/web/view.test.mjs checks what the page makes of it.
 func TestErrorsForThePage(t *testing.T) {
+	t.Parallel()
 	var want map[string]struct {
 		Error string `json:"error"`
 	}

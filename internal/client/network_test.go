@@ -131,6 +131,7 @@ func TestNetworkChangeDuringDial(t *testing.T) {
 }
 
 func TestMultipath(t *testing.T) {
+	t.Parallel()
 	wifi, cable := testIface("en0", "192.0.2.1"), testIface("en7", "192.0.2.7")
 	up := func(names ...string) func(Status) bool {
 		return func(s Status) bool {

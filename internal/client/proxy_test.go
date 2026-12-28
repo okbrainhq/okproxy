@@ -501,6 +501,7 @@ func TestCancelledByServer(t *testing.T) {
 }
 
 func TestLargeBodies(t *testing.T) {
+	t.Parallel()
 	for name, edit := range map[string]func(*Config){"one lane": nil, "four lanes": func(c *Config) { c.ParallelSockets = 4 }} {
 		for _, mode := range []string{"multipath", "single-flow"} {
 			t.Run(name+" "+mode, func(t *testing.T) {

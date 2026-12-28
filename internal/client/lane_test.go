@@ -61,6 +61,7 @@ func TestInit(t *testing.T) {
 
 // The client uses a lane only if the answer belongs to its INIT.
 func TestInitAnswers(t *testing.T) {
+	t.Parallel()
 	edit := func(f func(*wire.ServerInit)) func(*wire.ServerInit) []byte {
 		return func(a *wire.ServerInit) []byte { f(a); return must(json.Marshal(a)) }
 	}
@@ -167,6 +168,7 @@ func TestReconnectDelays(t *testing.T) {
 
 // A failure that needs a human is not repeated every 3 seconds for ever.
 func TestRefusalDelays(t *testing.T) {
+	t.Parallel()
 	bubble(t, nil, func(t *testing.T, r *rig) {
 		r.Set(clienttest.Reject("revoked"))
 		r.start()

@@ -255,6 +255,7 @@ func TestWebSocketLargest(t *testing.T) {
 }
 
 func TestWebSocketEnds(t *testing.T) {
+	t.Parallel()
 	closed := make(chan error, 1)
 	after := func(send []byte) func(net.Conn, *bufio.Reader) {
 		return func(c net.Conn, r *bufio.Reader) {
