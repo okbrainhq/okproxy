@@ -24,16 +24,16 @@ for arg in "$@"; do
 done
 
 if [[ "$ENV" == "prod" ]]; then
-  APP_NAME="OkProxy Client"
-  EXECUTABLE_NAME="OkProxyClient"
-  BUNDLE_ID="hq.okbrain.okproxy.client"
-  ICON_NAME="OkProxyClient"
+  APP_NAME="OkProxy Go"
+  EXECUTABLE_NAME="OkProxyGo"
+  BUNDLE_ID="hq.okbrain.okproxy.go"
+  ICON_NAME="OkProxyGo"
   PLIST="$MACOS_DIR/Info.plist"
 else
-  APP_NAME="OkProxy Client-Dev"
-  EXECUTABLE_NAME="OkProxyClient-Dev"
-  BUNDLE_ID="hq.okbrain.okproxy.client.dev"
-  ICON_NAME="OkProxyClientDev"
+  APP_NAME="OkProxy Go-Dev"
+  EXECUTABLE_NAME="OkProxyGo-Dev"
+  BUNDLE_ID="hq.okbrain.okproxy.go.dev"
+  ICON_NAME="OkProxyGoDev"
   PLIST="$MACOS_DIR/Info-Dev.plist"
 fi
 

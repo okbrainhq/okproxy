@@ -33,11 +33,11 @@ if [[ "$ENV" == "prod" ]]; then
     echo "--fake-backend is only allowed with --dev" >&2
     exit 2
   fi
-  APP_NAME="OkProxy Client"
-  EXECUTABLE_NAME="OkProxyClient"
+  APP_NAME="OkProxy Go"
+  EXECUTABLE_NAME="OkProxyGo"
 else
-  APP_NAME="OkProxy Client-Dev"
-  EXECUTABLE_NAME="OkProxyClient-Dev"
+  APP_NAME="OkProxy Go-Dev"
+  EXECUTABLE_NAME="OkProxyGo-Dev"
 fi
 
 APP_BUNDLE="$MACOS_DIR/dist/$APP_NAME.app"

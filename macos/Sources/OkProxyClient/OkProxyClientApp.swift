@@ -17,43 +17,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         signal(SIGPIPE, SIG_IGN)
         installSignalHandlers()
 
-        let appName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
-            ?? Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String
-            ?? "OkProxy Client"
-        let env = (Bundle.main.object(forInfoDictionaryKey: "AppEnvironment") as? String) ?? "dev"
-        let isDev = (env == "dev")
+        let plan = LaunchPlan.build(
+            infoDictionary: Bundle.main.infoDictionary ?? [:],
+            homeDirectory: LaunchPlan.resolveHomeDirectory(),
+            arguments: Array(CommandLine.arguments.dropFirst())
+        )
+        openOnNextURL = plan.openUI
+        printURL = plan.printURL
 
-        let parsed = LaunchOptions.parse(arguments: Array(CommandLine.arguments.dropFirst()), isDev: isDev)
-        openOnNextURL = parsed.openUI
-        printURL = parsed.printURL
-
-        let backendURL = parsed.backendOverrideURL ?? OkProxyClientEntry.bundledBackendURL
-        var childArgs = ["app", "--menu"]
-        if isDev && !parsed.backendArgs.contains("--dev") {
-            childArgs.append("--dev")
-        }
-        childArgs.append(contentsOf: parsed.backendArgs)
-
-        let legacySettings: LegacyImportSettings?
-        if parsed.disableLegacyImport {
-            legacySettings = nil
-        } else if let plistURL = parsed.legacyPlistOverrideURL {
-            legacySettings = LegacyPreferences.load(fromPlistURL: plistURL)
-        } else {
-            legacySettings = LegacyPreferences.load(from: .standard)
-        }
-
+        let backendURL = plan.backendOverrideURL ?? OkProxyClientEntry.bundledBackendURL
         let supervisor = ChildSupervisor(
             config: ChildConfiguration(
                 executableURL: backendURL,
-                arguments: childArgs,
-                legacySettings: legacySettings
+                arguments: plan.childArguments,
+                legacySettings: plan.legacySettings
             )
         )
         self.supervisor = supervisor
 
         let menuBar = MenuBarController(
-            appName: appName,
+            appName: plan.metadata.appName,
+            isDev: plan.metadata.isDev,
             getSnapshot: { [weak supervisor] in supervisor?.snapshot ?? ShellSnapshot() },
             onOpen: { [weak self] in self?.openDashboard() },
             onRetry: { [weak self] in
@@ -144,56 +128,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if !NSWorkspace.shared.open(url) {
             NSSound.beep()
         }
-    }
-}
-
-private struct LaunchOptions {
-    var openUI = false
-    var printURL = false
-    var disableLegacyImport = false
-    var backendOverrideURL: URL?
-    var legacyPlistOverrideURL: URL?
-    var backendArgs: [String] = []
-
-    static func parse(arguments: [String], isDev: Bool) -> LaunchOptions {
-        var options = LaunchOptions()
-        var index = 0
-        while index < arguments.count {
-            let arg = arguments[index]
-            // LaunchServices passes a process serial number argument on Finder/open launches.
-            if arg.hasPrefix("-psn_") {
-                index += 1
-                continue
-            }
-            switch arg {
-            case "--open-ui":
-                options.openUI = true
-            case "--print-url":
-                options.printURL = true
-            case "--no-legacy-import":
-                if isDev {
-                    options.disableLegacyImport = true
-                }
-            case "--backend":
-                if index + 1 < arguments.count {
-                    if isDev {
-                        options.backendOverrideURL = URL(fileURLWithPath: arguments[index + 1])
-                    }
-                    index += 1
-                }
-            case "--legacy-prefs-plist":
-                if index + 1 < arguments.count {
-                    if isDev {
-                        options.legacyPlistOverrideURL = URL(fileURLWithPath: arguments[index + 1])
-                    }
-                    index += 1
-                }
-            default:
-                options.backendArgs.append(arg)
-            }
-            index += 1
-        }
-        return options
     }
 }
 

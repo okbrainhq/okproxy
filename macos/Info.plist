@@ -3,15 +3,15 @@
 <plist version="1.0">
 <dict>
   <key>CFBundleExecutable</key>
-  <string>OkProxyClient</string>
+  <string>OkProxyGo</string>
   <key>CFBundleIdentifier</key>
-  <string>hq.okbrain.okproxy.client</string>
+  <string>hq.okbrain.okproxy.go</string>
   <key>CFBundleName</key>
-  <string>OkProxy Client</string>
+  <string>OkProxy Go</string>
   <key>CFBundleDisplayName</key>
-  <string>OkProxy Client</string>
+  <string>OkProxy Go</string>
   <key>CFBundleIconFile</key>
-  <string>OkProxyClient</string>
+  <string>OkProxyGo</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
@@ -29,6 +29,10 @@
   <key>AppEnvironment</key>
   <string>prod</string>
   <key>AppStateDirectoryName</key>
-  <string>.okproxy</string>
+  <string>.okproxy-go</string>
+  <key>AppPort</key>
+  <integer>4781</integer>
+  <key>AppImportLegacy</key>
+  <false/>
 </dict>
 </plist>

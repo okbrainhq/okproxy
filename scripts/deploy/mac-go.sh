@@ -9,16 +9,17 @@ usage() {
 usage: scripts/deploy/mac-go.sh ACTION [options]
 
   canary    install the dev app next to the live one, with its own identity
-              --identity FILE --url URL [--target HOST:PORT]
+              --identity FILE --url URL [--target HOST:PORT] [--dry-run]
   main      replace the live app. A watchdog checks URL for 3 minutes and brings
             the old app back by itself if URL does not work. Also for updates
-              --url URL [--identity FILE] [--target HOST:PORT]
+              --url URL [--identity FILE] [--target HOST:PORT] [--dry-run]
               --canary-url URL     must work before: it is the second way in
               --without-canary     if there is none
-  restore   bring the old app back from the backup, also days later
+  restore   bring the old app back from the backup, also days later [--dry-run]
   status    show the state and the last switch
 
   --app PATH   use this app instead of the one in macos/dist
+  --dry-run    check prerequisites and print what would happen, without changing anything
 TEXT
 }
 
@@ -43,10 +44,27 @@ PLIST=$HOME/Library/LaunchAgents/$JOB.plist
 
 # --------------------------------------------------------------------- helpers
 
-http_code() { curl -s -o /dev/null -w '%{http_code}' --max-time 8 "$1" || true; }
+# probe_url URL checks that curl finishes the transfer (exit 0) and records
+# the HTTP status code in PROBE_CODE and curl's exit code in PROBE_RC.
+probe_url() {
+    local out rc=0
+    out=$(curl -s -o /dev/null -w '%{http_code}' --max-time 8 "$1") || rc=$?
+    PROBE_CODE=${out:-000}
+    PROBE_RC=$rc
+    [ "$rc" = 0 ]
+}
 
-# works CODE: 404 is not enough, the tunnel server says that without a client.
-works() { case "$1" in 404) return 1 ;; [234]??) return 0 ;; esac; return 1; }
+probe_desc() {
+    if [ "${PROBE_RC:-0}" = 0 ]; then
+        printf '%s' "$PROBE_CODE"
+    else
+        printf '%s (curl exit %s)' "$PROBE_CODE" "$PROBE_RC"
+    fi
+}
+
+# works CODE: reject 404 (the tunnel server returns it for unknown domains),
+# 400, and 5xx/000; allow 2xx, 3xx, and intentional auth answers 401/403.
+works() { case "$1" in [23]?? | 401 | 403) return 0 ;; esac; return 1; }
 
 is_go_app() { [ -x "$1/Contents/MacOS/okproxy" ]; }
 
@@ -81,13 +99,15 @@ start_app() {
     return 1
 }
 
-# check_identity FILE BINARY HOST
+# check_identity FILE BINARY HOST validates FILE and sets IDENTITY_DOMAINS
+# (newline-separated normalized domains covered by FILE).
 check_identity() {
     local text
     text=$("$2" ca inspect "$1") || die "the identity file is damaged: $1"
     grep -Eq '^ *role +client$' <<<"$text" || die "this is not a client identity: $1"
     ! grep -q EXPIRED <<<"$text" || die "the identity has expired: $1"
-    grep -qxF "$3" <<<"$(grep -E '^ *domains ' <<<"$text" | tr ', ' '\n\n')" ||
+    IDENTITY_DOMAINS=$(grep -E '^ *domains ' <<<"$text" | sed 's/^ *domains *//' | tr ', ' '\n\n' | grep -v '^$' || true)
+    grep -qxF "$3" <<<"$IDENTITY_DOMAINS" ||
         die "the identity does not include $3: $1"
 }
 
@@ -95,44 +115,140 @@ url_host() {
     local host=${1#https://}
     [ "$host" != "$1" ] || die "the URL must start with https://: $1"
     host=${host%%/*}
-    printf '%s' "${host%%:*}"
+    host=${host%%:*}
+    host=$(printf '%s' "$host" | LC_ALL=C tr 'A-Z' 'a-z')
+    printf '%s' "${host%.}"
 }
 
-# write_settings DIR TARGET MULTIPATH PRESERVE_HOST
-write_settings() {
-    case "$2" in
+check_target() {
+    case "$1" in
         '') die "give the local target with --target HOST:PORT" ;;
-        *[!A-Za-z0-9.:_\[\]-]*) die "bad target: $2" ;;
+        *[!A-Za-z0-9.:_\[\]-]*) die "bad target: $1" ;;
     esac
-    (umask 077 && cat >"$1/settings.json.tmp") <<JSON
-{"target": "$2", "multipath": $3, "preserveHost": $4, "autostart": true}
+}
+
+# normalize_domain RAW prints the lowercased ASCII DNS name without trailing dot.
+normalize_domain() {
+    local d=$1
+    d=$(printf '%s' "$d" | LC_ALL=C tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+    [ -n "$d" ] || return 1
+    d=$(printf '%s' "$d" | LC_ALL=C tr 'A-Z' 'a-z')
+    d=${d%.}
+    [ "${#d}" -le 253 ] || return 1
+    printf '%s\n' "$d" | LC_ALL=C grep -Eq '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$' || return 1
+    printf '%s' "$d"
+}
+
+# parse_old_domains TEXT parses the old app's multiline domainsText into
+# OLD_DOMAINS (newline-separated, normalized, deduplicated).
+parse_old_domains() {
+    local raw=$1 line trimmed d count=0 out=''
+    while IFS= read -r line || [ -n "$line" ]; do
+        trimmed=$(printf '%s' "$line" | LC_ALL=C tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+        [ -n "$trimmed" ] || continue
+        d=$(normalize_domain "$trimmed") || die "bad domain in old app settings: $trimmed"
+        if [ -n "$out" ] && grep -qxF "$d" <<<"$out"; then
+            continue
+        fi
+        count=$((count + 1))
+        [ "$count" -le 32 ] || die "too many domains in old app settings (max 32)"
+        if [ -n "$out" ]; then out="$out"$'\n'"$d"; else out=$d; fi
+    done <<<"$raw"
+    OLD_DOMAINS=$out
+}
+
+# validate_old_domains HOST IDENTITY checks that an explicit old domain subset
+# is covered by IDENTITY and includes HOST, and warns about unselected domains.
+validate_old_domains() {
+    local host=$1 id_file=$2 d extra=''
+    [ -n "$OLD_DOMAINS" ] || return 0
+    while IFS= read -r d; do
+        [ -n "$d" ] || continue
+        grep -qxF "$d" <<<"$IDENTITY_DOMAINS" ||
+            die "the old app selects domain $d, which is not in $id_file"
+    done <<<"$OLD_DOMAINS"
+    grep -qxF "$host" <<<"$OLD_DOMAINS" ||
+        die "the old app selects specific domains and does not include $host"
+    while IFS= read -r d; do
+        [ -n "$d" ] || continue
+        if ! grep -qxF "$d" <<<"$OLD_DOMAINS"; then
+            if [ -n "$extra" ]; then extra="$extra, $d"; else extra=$d; fi
+        fi
+    done <<<"$IDENTITY_DOMAINS"
+    if [ -n "$extra" ]; then
+        say "Note: keeping the old app's selected domain subset. $id_file also covers $extra; connecting this identity ends legacy handover for all of its domains (unselected domains return 502)."
+    fi
+}
+
+# write_settings DIR TARGET MULTIPATH PRESERVE_HOST [NEWLINE_DOMAINS]
+write_settings() {
+    local dir=$1 target=$2 multipath=$3 preserve=$4 domains=${5:-} d list=''
+    check_target "$target"
+    if [ -n "$domains" ]; then
+        while IFS= read -r d; do
+            [ -n "$d" ] || continue
+            if [ -n "$list" ]; then list="$list, \"$d\""; else list="\"$d\""; fi
+        done <<<"$domains"
+        (umask 077 && cat >"$dir/settings.json.tmp") <<JSON
+{"target": "$target", "domains": [$list], "multipath": $multipath, "preserveHost": $preserve, "autostart": true}
 JSON
-    mv -f "$1/settings.json.tmp" "$1/settings.json"
+    else
+        (umask 077 && cat >"$dir/settings.json.tmp") <<JSON
+{"target": "$target", "multipath": $multipath, "preserveHost": $preserve, "autostart": true}
+JSON
+    fi
+    mv -f "$dir/settings.json.tmp" "$dir/settings.json"
 }
 
-load_old_settings() {
-    mkdir -p "$WORK"
-    defaults export hq.okbrain.okproxy.client "$WORK/preferences.plist" 2>/dev/null &&
-        plutil -extract 'OkProxyClient\.settings\.v1' raw -o - "$WORK/preferences.plist" 2>/dev/null |
-        base64 --decode >"$WORK/old-settings.json"
-}
+json_setting() { plutil -extract "$1" raw -o - "$2" 2>/dev/null || true; }
+json_switch() { if [ "$(json_setting "$1" "$2")" = true ]; then echo true; else echo false; fi; }
 
-old_setting() { plutil -extract "$1" raw -o - "$WORK/old-settings.json" 2>/dev/null || true; }
-old_switch() { if [ "$(old_setting "$1")" = true ]; then echo true; else echo false; fi; }
+# read_old_settings loads legacy preferences into OLD_* variables using a temp
+# directory so canary and --dry-run do not write to ~/.okproxy/rollback.
+read_old_settings() {
+    local tmp rc=0
+    tmp=$(mktemp -d)
+    if defaults export hq.okbrain.okproxy.client "$tmp/preferences.plist" 2>/dev/null &&
+        plutil -extract 'OkProxyClient\.settings\.v1' raw -o - "$tmp/preferences.plist" 2>/dev/null |
+        base64 --decode >"$tmp/old-settings.json"
+    then
+        OLD_TARGET=$(json_setting target "$tmp/old-settings.json")
+        OLD_MULTIPATH=$(json_switch multipath "$tmp/old-settings.json")
+        OLD_PRESERVE_HOST=$(json_switch preserveHost "$tmp/old-settings.json")
+        OLD_AUTOSTART=$(json_switch startClientAutomatically "$tmp/old-settings.json")
+        OLD_DOMAINS_TEXT=$(json_setting domainsText "$tmp/old-settings.json")
+    else
+        rc=1
+    fi
+    rm -rf "${tmp:?}"
+    return "$rc"
+}
 
 # --------------------------------------------------------------------- actions
 
 do_canary() {
-    local app="$APPS/OkProxy Client-Dev.app" state=$HOME/.okproxy-dev code='' host
+    local app="$APPS/OkProxy Client-Dev.app" state=$HOME/.okproxy-dev host
     [ -n "$IDENTITY" ] && [ -n "$URL" ] || die "canary needs --identity and --url"
     host=$(url_host "$URL")
     check_identity "$IDENTITY" "$SOURCE/Contents/MacOS/okproxy" "$host"
+    [ -w "$APPS" ] || die "you cannot write to $APPS"
     [ -z "$(app_processes "$app")" ] || die "the dev app is running: quit it first"
+    if [ -z "$TARGET" ] && read_old_settings; then TARGET=$OLD_TARGET; fi
+    check_target "$TARGET"
+    if [ -n "$DRY_RUN" ]; then
+        say "Dry run: nothing will be changed."
+        if [ -d "$app" ] && ! is_go_app "$app" && [ ! -f "$state/old-dev-app.zip" ]; then
+            say "Backup:   would archive $app -> $state/old-dev-app.zip"
+        fi
+        say "Settings: would write $state/settings.json (target=$TARGET, multipath=false, preserveHost=false, autostart=true)"
+        say "Identity: would install $IDENTITY -> $state/identity.okproxy"
+        say "App:      would install $SOURCE -> $app, open it, and wait for $URL"
+        return 0
+    fi
     mkdir -p "$state"
     if [ -d "$app" ] && ! is_go_app "$app"; then
         [ -f "$state/old-dev-app.zip" ] || ditto -c -k --keepParent "$app" "$state/old-dev-app.zip"
     fi
-    if [ -z "$TARGET" ] && load_old_settings; then TARGET=$(old_setting target); fi
     write_settings "$state" "$TARGET" false false
     install -m 600 "$IDENTITY" "$state/identity.okproxy"
     rm -rf "${app:?}"
@@ -140,18 +256,17 @@ do_canary() {
     start_app "$app" || die "the dev app does not start"
     say "Waiting for $URL (up to 3 minutes; the first certificate takes a moment)"
     for _ in $(seq 1 36); do
-        code=$(http_code "$URL")
-        if works "$code"; then
-            say "The canary works: $URL answers $code. The live app was not touched."
+        if probe_url "$URL" && works "$PROBE_CODE"; then
+            say "The canary works: $URL answers $PROBE_CODE. The live app was not touched."
             return
         fi
         sleep 5
     done
-    die "$URL answers $code. The live app was not touched. Look at $state/logs/okproxy.log"
+    die "$URL answers $(probe_desc). The live app was not touched. Look at $state/logs/okproxy.log"
 }
 
 do_main() {
-    local host baseline check
+    local host baseline check go_autostart domains_summary
     [ -n "$URL" ] || die "main needs --url, the public address of this Mac"
     host=$(url_host "$URL")
     [ -d "$APP" ] || die "$APP is not installed"
@@ -161,22 +276,67 @@ do_main() {
 
     # Every way back must exist before the first change.
     if [ -n "$CANARY_URL" ]; then
-        works "$(http_code "$CANARY_URL")" || die "the canary $CANARY_URL does not work: it is your second way in"
+        probe_url "$CANARY_URL" && works "$PROBE_CODE" ||
+            die "the canary $CANARY_URL does not work ($(probe_desc)): it is your second way in"
     elif [ -z "$WITHOUT_CANARY" ]; then
         die "give --canary-url, or --without-canary if there is no second way in"
     fi
-    baseline=$(http_code "$URL")
-    works "$baseline" || die "$URL answers $baseline now. Choose a path of it that works, so that the watchdog can compare"
+    probe_url "$URL" && works "$PROBE_CODE" ||
+        die "$URL answers $(probe_desc) now. Choose a path of it that works, so that the watchdog can compare"
+    baseline=$PROBE_CODE
 
-    mkdir -p "$WORK"
+    OLD_DOMAINS=''
     if is_go_app "$APP"; then
         [ -n "$IDENTITY" ] || [ -f "$STATE/identity.okproxy" ] || die "main needs --identity"
         [ -z "$TARGET" ] || die "this is an update: change the target in the app"
+        [ -f "$STATE/settings.json" ] ||
+            die "cannot read $STATE/settings.json: switch on 'Start Automatically' in the app first"
+        go_autostart=$(json_setting autostart "$STATE/settings.json")
+        [ "$go_autostart" = true ] ||
+            die "switch on 'Start Automatically' in the app: without it the new or restored app will not reconnect"
+        if [ -n "$IDENTITY" ]; then
+            check_identity "$IDENTITY" "$SOURCE/Contents/MacOS/okproxy" "$host"
+        fi
+        if [ -n "$DRY_RUN" ]; then
+            say "Dry run: nothing will be changed."
+            say "Mode:     update existing Go app ($APP)"
+            say "Baseline: $URL answers $baseline"
+            say "Settings: keep $STATE/settings.json (autostart is on)"
+            if [ -n "$IDENTITY" ]; then
+                say "Identity: would install $IDENTITY -> $STATE/identity.okproxy"
+            else
+                say "Identity: keep $STATE/identity.okproxy"
+            fi
+            say "Watchdog: would stage $SOURCE at $NEW, swap $APP via launchd $JOB (gui/$(id -u)), and watch $URL for 3 minutes"
+            return 0
+        fi
+        mkdir -p "$WORK"
     else
         [ -n "$IDENTITY" ] || die "main needs --identity"
-        load_old_settings || die "cannot read the settings of the old app"
-        [ "$(old_switch startClientAutomatically)" = true ] ||
+        check_identity "$IDENTITY" "$SOURCE/Contents/MacOS/okproxy" "$host"
+        read_old_settings || die "cannot read the settings of the old app"
+        [ "$OLD_AUTOSTART" = true ] ||
             die "switch on 'Start Client Automatically' in the old app: without it the way back does not work"
+        [ -n "$TARGET" ] || TARGET=$OLD_TARGET
+        check_target "$TARGET"
+        parse_old_domains "$OLD_DOMAINS_TEXT"
+        validate_old_domains "$host" "$IDENTITY"
+        if [ -n "$DRY_RUN" ]; then
+            if [ -n "$OLD_DOMAINS" ]; then
+                domains_summary=$(printf '%s' "$OLD_DOMAINS" | tr '\n' ',' | sed 's/,/, /g')
+            else
+                domains_summary="all identity domains"
+            fi
+            say "Dry run: nothing will be changed."
+            say "Mode:     migrate old app ($APP) -> Go app"
+            say "Baseline: $URL answers $baseline"
+            say "Backup:   would archive $APP -> $BACKUP and verify it"
+            say "Settings: would write $STATE/settings.json (target=$TARGET, domains=$domains_summary, multipath=$OLD_MULTIPATH, preserveHost=$OLD_PRESERVE_HOST, autostart=true)"
+            say "Identity: would install $IDENTITY -> $STATE/identity.okproxy"
+            say "Watchdog: would stage $SOURCE at $NEW, swap $APP via launchd $JOB (gui/$(id -u)), and watch $URL for 3 minutes"
+            return 0
+        fi
+        mkdir -p "$WORK"
         # This backup stays until you delete it. Prove that it can be unpacked.
         rm -rf "${BACKUP:?}.tmp" "${WORK:?}/check"
         ditto -c -k --keepParent "$APP" "$BACKUP.tmp"
@@ -186,11 +346,9 @@ do_main() {
         rm -rf "${WORK:?}/check"
         [ "$check" = 0 ] || die "the backup of the old app is not complete"
         mv -f "$BACKUP.tmp" "$BACKUP"
-        [ -n "$TARGET" ] || TARGET=$(old_setting target)
-        write_settings "$WORK" "$TARGET" "$(old_switch multipath)" "$(old_switch preserveHost)"
+        write_settings "$WORK" "$TARGET" "$OLD_MULTIPATH" "$OLD_PRESERVE_HOST" "$OLD_DOMAINS"
     fi
     if [ -n "$IDENTITY" ]; then
-        check_identity "$IDENTITY" "$SOURCE/Contents/MacOS/okproxy" "$host"
         install -m 600 "$IDENTITY" "$WORK/new.okproxy"
     fi
     rm -rf "${NEW:?}"
@@ -200,7 +358,15 @@ do_main() {
 
 do_restore() {
     [ -f "$BACKUP" ] || die "there is no backup of the old app in $WORK"
+    [ -w "$APPS" ] || die "you cannot write to $APPS"
     if [ -z "$URL" ]; then URL=$(saved URL) || die "restore needs --url"; fi
+    url_host "$URL" >/dev/null
+    if [ -n "$DRY_RUN" ]; then
+        say "Dry run: nothing will be changed."
+        say "Backup:   $BACKUP"
+        say "Watchdog: would stop $APP, unpack $BACKUP -> $APP via launchd $JOB (gui/$(id -u)), launch it, and verify $URL"
+        return 0
+    fi
     launch_job restore ''
 }
 
@@ -259,7 +425,10 @@ follow_log() {
 do_status() {
     if is_go_app "$APP"; then say "Installed: the new app"; else say "Installed: the old app"; fi
     if [ -n "$(app_processes "$APP")" ]; then say "Running:   yes"; else say "Running:   no"; fi
-    if URL=$(saved URL); then say "Address:   $URL answers $(http_code "$URL")"; fi
+    if URL=$(saved URL); then
+        probe_url "$URL" || true
+        say "Address:   $URL answers $(probe_desc)"
+    fi
     [ ! -f "$PENDING" ] || say "A switch is running or was interrupted."
     if [ -f "$LOG" ]; then say "Last switch:" && tail -n 15 "$LOG" | sed 's/^/  /'; fi
 }
@@ -279,7 +448,7 @@ do_job() {
     else
         : >"$PENDING"
         if switch_app; then
-            rm -rf "${ASIDE:?}"
+            rm -rf "${ASIDE:?}" || say "Warning: could not remove $ASIDE"
             finish ok
         fi
         go_back
@@ -310,17 +479,16 @@ switch_app() {
 # watch_address looks for 3 minutes. The first connection may take a while;
 # after that, three failures in a row are enough.
 watch_address() {
-    local code bad=0 limit=12
+    local bad=0 limit=12
     say "Watching $URL, which answered $BASELINE before"
     for _ in $(seq 1 36); do
         sleep 5
-        code=$(http_code "$URL")
-        if [ "$code" = "$BASELINE" ]; then
-            [ "$limit" = 3 ] || say "It answers $code again."
+        if probe_url "$URL" && [ "$PROBE_CODE" = "$BASELINE" ]; then
+            [ "$limit" = 3 ] || say "It answers $PROBE_CODE again."
             bad=0 limit=3
         else
             bad=$((bad + 1))
-            say "It answers $code."
+            say "It answers $(probe_desc)."
             [ "$bad" -lt "$limit" ] || return 1
         fi
     done
@@ -329,7 +497,6 @@ watch_address() {
 
 # go_back also runs a second time if it was interrupted.
 go_back() {
-    local code=''
     say "Going back to the old app"
     if [ -d "$APP" ] && { [ -d "$ASIDE" ] || [ "$MODE" = restore ]; }; then
         # The server refuses the old client while the new one is connected.
@@ -350,17 +517,16 @@ go_back() {
     fi
     if [ -d "$ASIDE" ]; then mv "$ASIDE" "$APP"; fi
     if [ -f "$WORK/identity.before" ]; then cp -p "$WORK/identity.before" "$STATE/identity.okproxy"; fi
-    rm -rf "${NEW:?}"
+    rm -rf "${NEW:?}" || say "Warning: could not remove $NEW"
     start_app "$APP" || say "Warning: the old app does not start."
     for _ in $(seq 1 24); do
-        code=$(http_code "$URL")
-        if works "$code"; then
-            say "The old app is back: $URL answers $code."
+        if probe_url "$URL" && works "$PROBE_CODE"; then
+            say "The old app is back: $URL answers $PROBE_CODE."
             if [ "$MODE" = restore ]; then finish ok; else finish restored; fi
         fi
         sleep 5
     done
-    say "MANUAL ACTION NEEDED: the old app is in place, but $URL answers $code."
+    say "MANUAL ACTION NEEDED: the old app is in place, but $URL answers $(probe_desc)."
     finish failed
 }
 
@@ -372,10 +538,13 @@ case "$ACTION" in
     -h | --help) usage && exit ;;
     *) usage >&2 && exit 2 ;;
 esac
-IDENTITY='' URL='' TARGET='' CANARY_URL='' WITHOUT_CANARY='' SOURCE=''
+IDENTITY='' URL='' TARGET='' CANARY_URL='' WITHOUT_CANARY='' SOURCE='' DRY_RUN=''
+PROBE_CODE='' PROBE_RC=0 IDENTITY_DOMAINS=''
+OLD_TARGET='' OLD_MULTIPATH=false OLD_PRESERVE_HOST=false OLD_AUTOSTART=false OLD_DOMAINS_TEXT='' OLD_DOMAINS=''
 while [ $# -gt 0 ]; do
     case "$1" in
         --without-canary) WITHOUT_CANARY=1 && shift && continue ;;
+        --dry-run) DRY_RUN=1 && shift && continue ;;
         --identity | --url | --target | --canary-url | --app) ;;
         *) die "unknown option: $1" ;;
     esac
@@ -389,6 +558,7 @@ while [ $# -gt 0 ]; do
     esac
     shift 2
 done
+[ -z "$DRY_RUN" ] || [ "$ACTION" != job ] || die "--dry-run cannot be used with job"
 [ "$(uname -s)" = Darwin ] || die "this script runs on the Mac itself"
 [ "$(id -u)" != 0 ] || die "run this as the user of the app, not as root"
 umask 022
