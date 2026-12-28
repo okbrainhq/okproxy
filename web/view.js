@@ -1,0 +1,120 @@
+// What the page says, as plain functions without a document, so that
+// tests/web/view.test.mjs can check the wording rules.
+
+const DAY = 24 * 3600 * 1000;
+export const EXPIRY_WARNING_DAYS = 30;
+
+export function duration(ms) {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  if (s < 60) return `${s} s`;
+  if (s < 3600) return `${Math.floor(s / 60)} min`;
+  if (s < 86400) return `${Math.floor(s / 3600)} h ${Math.floor((s % 3600) / 60)} min`;
+  const days = Math.floor(s / 86400);
+  return `${days} ${days === 1 ? "day" : "days"} ${Math.floor((s % 86400) / 3600)} h`;
+}
+
+export function bytes(n) {
+  if (n < 1000) return `${n} B`;
+  let unit = -1;
+  do { n /= 1000; unit += 1; } while (n >= 999.5 && unit < 4);
+  return `${n < 10 ? n.toFixed(1) : Math.round(n)} ${["kB", "MB", "GB", "TB", "PB"][unit]}`;
+}
+
+export function list(items, max = 3) {
+  if (items.length <= max) return items.join(", ");
+  return `${items.slice(0, max).join(", ")} and ${items.length - max} more`;
+}
+
+/** How long an identity is still valid, and how loudly to say so. */
+export function expiry(date, now) {
+  const left = new Date(date).getTime() - now;
+  if (left <= 0) return { tone: "error", text: "expired" };
+  const days = Math.floor(left / DAY);
+  const text = days === 0 ? "expires today" : `${days} ${days === 1 ? "day" : "days"} left`;
+  return { tone: days < EXPIRY_WARNING_DAYS ? "attention" : "", text };
+}
+
+// Causes in the words of the tunnel client and of Go's network errors. The
+// first match wins. An unknown error is shown as it is.
+const CAUSES = [
+  [/revoked/i, "The server no longer accepts this identity: it was revoked.", "Ask for a new identity file and import it below."],
+  [/domain-active/i, "Another client is serving this domain right now.", "Stop the tunnel there, then start it here."],
+  [/\bunknown\b(?! (authority|port))/i, "The server does not know this identity.", "The server may not have the newest client list yet. Install it there with “okproxy ca export”, or import the right identity file."],
+  [/identity has expired|certificate has expired/i, "The identity has expired.", "Ask for a new identity file and import it below."],
+  [/in use/i, "Another program on this computer already uses this identity.", "Stop the tunnel in that program, then start it here."],
+  [/\blimit\b/i, "The server has too many connections from this client.", "Wait a minute, or choose fewer parallel connections."],
+  [/no such host|server misbehaving/i, "The name of the server was not found.", "Check the internet connection and the server address."],
+  [/network is unreachable|no route to host|network is down/i, "This computer has no way to the server.", "Check the internet connection."],
+  [/connection refused/i, "The server is there, but okproxy does not answer.", "Check that okproxy runs on the server, and the port."],
+  [/timeout|timed out|deadline exceeded/i, "The server does not answer.", "Check the internet connection, the server address and its firewall."],
+  [/certificate|authority|handshake|tls:|proof/i, "The two sides could not prove their identities to each other.", "Import an identity file from the same server. If it worked before, someone may be intercepting the connection."],
+];
+
+export function explain(error) {
+  for (const [pattern, why, next] of CAUSES) {
+    if (pattern.test(error)) return { why, next, raw: error };
+  }
+  return { why: error, next: "The log below may tell more.", raw: "" };
+}
+
+/** The answer at the top of the page. */
+export function hero(state, now) {
+  const { status, settings, identity } = state;
+  const since = duration(now - new Date(status.since).getTime());
+  const up = status.lanes?.filter((l) => l.state === "connected").length ?? 0;
+  const all = status.lanes?.length ?? 0;
+  switch (status.state) {
+    case "connected":
+      return {
+        tone: up < all ? "attention" : "good", badge: "Connected", title: "The tunnel is up", raw: "",
+        why: up < all ? `Connected for ${since}, with ${up} of ${all} connections.` : `Connected for ${since}.`, next: "",
+      };
+    case "connecting":
+      return { tone: "attention", badge: "Connecting", title: "Connecting to the server…", ...reason(status, `Trying ${status.server} for ${since}.`) };
+    case "reconnecting":
+      return { tone: "attention", badge: "Reconnecting", title: "The tunnel is down for the moment", ...reason(status, `The connection broke ${since} ago.`), auto: true };
+    case "failed": {
+      const e = explain(status.error || "Unknown reason");
+      return { tone: "error", badge: "Failed", title: "The tunnel is down", why: e.why, next: e.next, raw: e.raw };
+    }
+  }
+  let next = "Press Start to make your domain reachable.";
+  if (!identity) next = "Import an identity file, then press Start.";
+  else if (!settings.target) next = "Set the local target, then press Start.";
+  return { tone: "", badge: "Stopped", title: "The tunnel is stopped", why: "", next, raw: "" };
+}
+
+function reason(status, when) {
+  if (!status.error) return { why: when, next: "", raw: "" };
+  const e = explain(status.error);
+  return { why: `${when} ${e.why}`, next: `OkProxy keeps trying. ${e.next}`, raw: e.raw };
+}
+
+/** The setup guide shows until everything needed for a start is there. */
+export function setupStep(state) {
+  if (!state.identity) return "identity";
+  if (!state.settings.target) return "target";
+  return "start";
+}
+
+/** Splits a line of Go's slog text format; other text stays as it is. */
+export function logLine(text) {
+  const m = /^time=(\S+) level=(\w+) msg=("(?:[^"\\]|\\.)*"|\S*)(.*)$/.exec(text);
+  if (!m) return { time: "", level: "", text: text.replace(/^level=ERROR msg=/, "") };
+  let message = m[3];
+  if (message.startsWith('"')) {
+    try { message = JSON.parse(message); } catch { /* Go escapes that JSON lacks: show them */ }
+  }
+  const at = new Date(m[1]);
+  const pad = (n) => String(n).padStart(2, "0");
+  const time = Number.isNaN(at.getTime()) ? m[1] : `${pad(at.getHours())}:${pad(at.getMinutes())}:${pad(at.getSeconds())}`;
+  return { time, level: m[2], text: message + m[4] };
+}
+
+/** Times are stored in milliseconds with -1 for "no limit"; people type seconds with 0. */
+export const toSeconds = (ms) => (ms < 0 ? "0" : String(ms / 1000));
+export function toMs(seconds) {
+  const n = Number(seconds);
+  if (String(seconds).trim() === "" || !Number.isFinite(n) || n < 0) return null;
+  return n === 0 ? -1 : Math.max(1, Math.round(n * 1000));
+}
