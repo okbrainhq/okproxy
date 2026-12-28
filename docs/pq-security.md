@@ -1,0 +1,139 @@
+# Post-quantum security of the tunnel
+
+This describes the Go version of okproxy: the connection between
+`okproxy client` and `okproxy server`, and the files behind it. The Node
+version and `--legacy-dir` clients do not have these properties.
+
+## What is protected
+
+| Threat | Protection |
+|---|---|
+| Tunnel traffic recorded today, decrypted with a quantum computer later | The key exchange combines ML-KEM-1024 and P-384. Both must be broken |
+| Someone in the middle who can break P-384 | ML-DSA-87 certificates on both sides |
+| Someone in the middle who can break ML-DSA or finds a bug in it | A second proof with P-384 keys on both sides, tied to the same session |
+| Downgrade to older algorithms | There is one protocol version, one key exchange and no fallback |
+| A client that claims another client's domain | The registry gives each domain one owner. The server uses the registry, not the client's claim |
+| Client certificates forged with a stolen CA key | The server accepts only keys listed in the registry |
+| Servers forged with a stolen CA key | A client accepts only the server keys that are pinned in its identity file |
+| A stolen server file | Replace the server keys and give every client a new file. A client with the new file rejects the old server |
+| A stolen client file | Revoke it. Live sessions end within 5 seconds after the new registry is installed |
+
+## What is not protected
+
+- **Public HTTPS.** Browsers use normal public certificates (ECDSA or RSA),
+  because public CAs do not issue post-quantum ones yet. The key exchange can
+  be hybrid, so recorded traffic is safe with a current browser. An active
+  attacker who can break the certificate's algorithm could still impersonate
+  the website.
+- **The server and the client themselves.** The server decrypts public traffic
+  and passes it into the tunnel. Whoever controls the server sees everything.
+  The client talks plain HTTP to its target.
+- **Stolen identity files.** `*.okproxy` holds both private keys, unencrypted,
+  because the service has to start on its own. Having two algorithms does not
+  help here. Only file permissions and revocation do.
+- **Clients that still have an old file.** Clients have no registry, so
+  revoking a server identity does not reach them. What protects a client is
+  its own file: until it gets a new one, it accepts the server keys that were
+  valid when the file was issued. A thief with the old server file can use it
+  against such a client until that certificate expires, at most 365 days, or
+  longer with a stolen CA key as well. See "If something is stolen".
+- **Metadata.** An observer sees addresses, times and sizes. A server learns
+  the client's certificate, with its domains, during the handshake.
+
+## Algorithms
+
+| Purpose | Choice |
+|---|---|
+| Protocol | TLS 1.3 only, no session resumption, ALPN `okproxy-dual/1` |
+| Key exchange | `SecP384r1MLKEM1024` only |
+| First authentication | ML-DSA-87 certificates from an ML-DSA-87 CA, mutual, inside TLS |
+| Second authentication | ECDSA P-384 with SHA-384, from a separate P-384 CA, mutual |
+| CA file | PBKDF2-HMAC-SHA-512 with 1,000,000 rounds, then AES-256-GCM |
+
+Everything comes from the Go standard library. The only protocol of our own is
+the second authentication: each side signs a value that is unique to the TLS
+session, its role, and both ML-DSA certificates. The code is in
+`internal/dualauth`. It has not had an independent audit.
+
+A client file also holds the SHA-384 hashes of the server's two public keys,
+or of two such pairs during a planned key change. The client compares the
+ML-DSA key before it sends its own certificate, and both keys together before
+it uses the connection. This comes on top of the certificate checks.
+
+Go picks the TLS cipher and may choose AES-128-GCM. That is sound, but it
+means that this is not strict CNSA 2.0, which asks for AES-256.
+
+## Keys and files
+
+| File | Where | Secret |
+|---|---|---|
+| `ca.sealed` | CA directory (`~/.okproxy-ca`) on an admin computer, plus one offline copy | Yes, encrypted with the passphrase |
+| `registry.json` | CA directory; an exported copy on the server | No, but whoever can change the server's copy decides who gets in |
+| `server.okproxy` | Tunnel server | **Yes** |
+| `NAME.okproxy` | The client's computer | **Yes** |
+
+- Keep the CA off the public server. Use a long random passphrase. Without the
+  file and its passphrase nothing new can be issued.
+- Identity files must have mode 0600 and belong to the user that runs okproxy.
+  The program refuses them otherwise.
+- Move an identity file over a trusted channel such as `scp`, then delete the
+  original. It also tells the client which CA and which server keys to trust,
+  so compare them with `okproxy ca inspect FILE`.
+- The CA lasts 5 years, identities 365 days. Renewal is manual. `ca list`
+  marks identities with less than 30 days left.
+
+```
+okproxy ca init
+okproxy ca issue-server --host tunnel.example.com
+okproxy ca issue-client --name mac --domain app.example.com --server tunnel.example.com:9443
+okproxy ca export --install registry.json      # copy to the server, replace by rename
+okproxy ca revoke mac                          # then export and install again
+```
+
+A change counts only after the exported registry is on the server. A running
+server refuses a registry that is damaged or older than its own and keeps the
+last good one. After a restart it cannot know that a file is old, so never
+restore an old registry.
+
+**Renewing the server.** Clients pin its keys, not its certificates, so keep the
+keys. Copy the current `server.okproxy` from the server to the CA computer, then:
+
+```
+okproxy ca issue-server --host tunnel.example.com --renew --current server.okproxy
+```
+
+Install `server-renewed.okproxy` as the server's file, restart the server and
+delete the other copies. Clients need nothing. In `ca list` the previous
+certificate is marked as revoked. That does not affect the keys.
+
+**Changing the server keys as planned.**
+
+1. `okproxy ca issue-server --host tunnel.example.com --replace --keep-old --out next.okproxy`.
+   It lists the clients that need a new file.
+2. Issue and install a new file for each of them. These files accept the current
+   and the next server keys. `ca list` shows which clients still need one.
+3. Install `next.okproxy` on the server and restart it. Delete the old file.
+4. `okproxy ca revoke OLD-SERIAL`. Files issued from now on accept only the new
+   keys. `ca list` marks the clients that still accept the old ones. If nobody
+   else had the old file, that can wait until they are renewed anyway.
+
+Do not use `--keep-old` if the old keys may be stolen.
+
+**Renewing a client.** Issue with `--replace`, which revokes the old identity in
+the same registry. Bring the new file to the client first. Then install the
+registry, which disconnects the old identity, and switch the client over. If
+the client is reachable only through this tunnel, prepare that last step to run
+on its own.
+
+## If something is stolen
+
+- **Client file:** `ca revoke`, export, install. Then issue a new one.
+- **Server file:** `ca issue-server --host HOST --replace`. This revokes the old
+  keys, makes new ones and lists the clients that need a new file. Install the
+  new server file, then issue every listed client again. The tunnel is down for
+  a client until it has its new file, and only then is it safe from the thief.
+- **CA file and passphrase:** the thief cannot connect as a client, because the
+  registry does not list the forged keys, and cannot impersonate the server,
+  because clients do not pin them. Still create a new CA and issue everything
+  again: one of the two protections is gone on each side. If the server file
+  was stolen too, treat it as urgent.
