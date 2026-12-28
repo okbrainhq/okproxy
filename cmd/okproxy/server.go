@@ -79,7 +79,7 @@ func parseServer(args []string) (c *server.Config, importFrom string, err error)
 	f.IntVar(&c.MaxStreams, "max-streams", c.MaxStreams, "concurrent requests per client")
 	f.Int64Var(&c.MaxBodySize, "max-body-size", c.MaxBodySize, "largest request body in bytes")
 	duration := func(p *time.Duration, name, usage string) {
-		f.Var((*millis)(p), name, usage+"; `ms`, or a duration like 5m")
+		f.Var((*durationFlag)(p), name, usage+"; `ms`, or a duration like 5m")
 	}
 	duration(&c.StreamTimeout, "stream-timeout", "end requests without progress")
 	duration(&c.KeepAliveInterval, "keepalive-interval", "time between PINGs to clients")
@@ -119,13 +119,12 @@ func parseServer(args []string) (c *server.Config, importFrom string, err error)
 	return c, "", nil
 }
 
-// millis is a duration flag that also takes the plain milliseconds of the Node
-// server.
-type millis time.Duration
+// durationFlag also takes the plain milliseconds of the Node server.
+type durationFlag time.Duration
 
-func (m *millis) String() string { return time.Duration(*m).String() }
+func (m *durationFlag) String() string { return time.Duration(*m).String() }
 
-func (m *millis) Set(s string) error {
+func (m *durationFlag) Set(s string) error {
 	d, err := time.ParseDuration(s)
 	if n, nerr := strconv.ParseInt(s, 10, 32); nerr == nil {
 		d, err = time.Duration(n)*time.Millisecond, nil
@@ -133,7 +132,7 @@ func (m *millis) Set(s string) error {
 	if err != nil || d < 0 {
 		return errors.New("want milliseconds or a duration like 5m")
 	}
-	*m = millis(d)
+	*m = durationFlag(d)
 	return nil
 }
 

@@ -36,7 +36,7 @@ func runStatus(args []string) error {
 	}
 	deadline := time.Now().Add(*wait)
 	for {
-		summary, problems := readStatus(*path, expected)
+		summary, problems := loadStatus(*path, expected)
 		if len(problems) == 0 || !time.Now().Before(deadline) {
 			fmt.Print(summary)
 			if len(problems) > 0 {
@@ -57,7 +57,7 @@ type clientStatus struct {
 	Server string `json:"server"`
 }
 
-func readStatus(path string, expected []string) (summary string, problems []string) {
+func loadStatus(path string, expected []string) (summary string, problems []string) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return "", []string{err.Error()}

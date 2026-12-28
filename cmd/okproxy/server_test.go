@@ -199,12 +199,12 @@ func TestStatusCommand(t *testing.T) {
 			t.Errorf("%q: %v", args, err)
 		}
 	}
-	summary, _ := readStatus(path, nil)
+	summary, _ := loadStatus(path, nil)
 	if want := "state reconnecting\nerror refused\n"; !strings.HasPrefix(summary, want) {
 		t.Errorf("%q", summary)
 	}
 	os.WriteFile(path, []byte(serverFile(now, healthy, sessions)), 0o600)
-	summary, _ = readStatus(path, nil)
+	summary, _ = loadStatus(path, nil)
 	if !strings.Contains(summary, "\ngeneration 5\nsession legacy:12 old: a.example.test, 2 lane(s), 0 active, since ") {
 		t.Errorf("%q", summary)
 	}
