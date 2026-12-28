@@ -4,12 +4,10 @@ import (
 	"bufio"
 	"encoding/json"
 	"io"
-	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -17,11 +15,7 @@ import (
 
 // TestAppProgram runs the real program with a home directory of its own.
 func TestAppProgram(t *testing.T) {
-	home := t.TempDir()
-	bin := filepath.Join(home, "okproxy")
-	if out, err := exec.Command("go", "build", "-race=false", "-o", bin, ".").CombinedOutput(); err != nil {
-		t.Fatalf("%v\n%s", err, out)
-	}
+	home, bin := t.TempDir(), program(t)
 	command := func(args ...string) *exec.Cmd {
 		c := exec.CommandContext(t.Context(), bin, append([]string{"app"}, args...)...)
 		c.Env = append(os.Environ(), "HOME="+home)
@@ -37,12 +31,7 @@ func TestAppProgram(t *testing.T) {
 		t.Fatal("a refused start touched the state directory")
 	}
 
-	l, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	port := strconv.Itoa(l.Addr().(*net.TCPAddr).Port)
-	l.Close()
+	port := freePort(t)
 	app := command("--dev", "--menu", "--port", port)
 	stdin, _ := app.StdinPipe()
 	stdout, _ := app.StdoutPipe()

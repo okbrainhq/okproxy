@@ -26,11 +26,8 @@ const (
 	appDevPort = 4782
 )
 
-// appRunner starts the real tunnel. It stays nil until internal/client is
-// complete; then it is
-//
-//	func(c client.Config, l *slog.Logger) (app.Runner, error) { return client.New(c, l) }
-var appRunner func(client.Config, *slog.Logger) (app.Runner, error)
+// appRunner starts the real tunnel.
+func appRunner(c client.Config, l *slog.Logger) (app.Runner, error) { return client.New(c, l) }
 
 // mockFlag allows both --mock and --mock=failed.
 type mockFlag string
@@ -95,10 +92,6 @@ func runApp(args []string) error {
 	}
 	if mock != "" {
 		o.NewRunner = app.NewMockRunner(string(mock))
-	} else if appRunner == nil {
-		o.NewRunner = func(client.Config, *slog.Logger) (app.Runner, error) {
-			return nil, errors.New("this build does not contain the tunnel client yet")
-		}
 	}
 	if *menu {
 		o.MenuIn, o.MenuOut = os.Stdin, os.Stdout
