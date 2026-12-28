@@ -231,12 +231,23 @@ func TestNodeClient(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := range 24 {
 		wg.Go(func() {
+			single := i%2 == 0
 			size := i * 1000
 			if i < 4 {
-				size = 3 << 20 // below the 4 MiB a paused Node stream may hold
+				// Single-flow streams stay below the 4 MiB a paused Node stream may
+				// hold. Multipath streams are broadcast by Node's VirtualSocket onto
+				// every lane without Go's lagging-lane guard, so total concurrent
+				// multi-lane traffic (these two plus the small odd streams) must stay
+				// below Node's 4 MiB lane-buffer-limit even on macOS's small loopback
+				// TCP buffers.
+				if single {
+					size = 3 << 20
+				} else {
+					size = 3 << 19
+				}
 			}
 			body := pattern(size)
-			got, err := exchange(limited(t), s, i%2 == 0, body, 64<<10)
+			got, err := exchangeNode(limited(t), s, single, body, 64<<10)
 			if err != nil || !bytes.Equal(got, body) {
 				t.Errorf("stream %d: %d of %d bytes, %v", i, len(got), len(body), err)
 			}
@@ -379,6 +390,52 @@ func serveNode(ctx context.Context, st *wire.Stream) {
 		f, err := st.Recv(ctx)
 		if err != nil || errors.Join(st.Send(ctx, f.Type, f.Payload)) != nil || f.Type == fin {
 			return
+		}
+	}
+}
+
+// exchangeNode mirrors exchange in util_test.go, but sends the tunnelMode
+// header that real peers exchange so the Node client applies the matching
+// single-flow or multipath outbound mode.
+func exchangeNode(ctx context.Context, s *wire.Session, single bool, body []byte, piece int) ([]byte, error) {
+	st, err := s.Open(single)
+	if err != nil {
+		return nil, err
+	}
+	defer st.Close()
+	hdr := `{"tunnelMode":"multipath"}`
+	if single {
+		hdr = `{"tunnelMode":"single-flow"}`
+	}
+	sent := make(chan error, 1)
+	go func() {
+		sent <- func() error {
+			if err := st.Send(ctx, headers, []byte(hdr)); err != nil {
+				return err
+			}
+			for rest := body; len(rest) > 0; {
+				n := min(piece, len(rest))
+				if err := st.Send(ctx, data, rest[:n]); err != nil {
+					return err
+				}
+				rest = rest[n:]
+			}
+			return st.Send(ctx, fin, nil)
+		}()
+	}()
+	var got bytes.Buffer
+	for {
+		f, err := st.Recv(ctx)
+		if err != nil {
+			st.Abort("receive failed")
+			return nil, errors.Join(err, <-sent)
+		}
+		got.Write(f.Payload)
+		if f.Type == headers {
+			got.Reset()
+		}
+		if f.Type == fin {
+			return got.Bytes(), <-sent
 		}
 	}
 }
