@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -470,6 +471,53 @@ func TestRegistryFile(t *testing.T) {
 	}
 	if _, err := LoadRegistry(filepath.Dir(path)); err == nil {
 		t.Error("directory accepted")
+	}
+}
+
+func TestWriteFileDistinguishesDirSync(t *testing.T) {
+	now := time.Now()
+	dir := t.TempDir()
+	v1 := NewRegistry()
+	v2, _, err := v1.Add(entry("a", now.AddDate(1, 0, 0), "a.test"), false, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-rename failure: target is a non-empty directory, so rename fails.
+	blocked := filepath.Join(dir, "blocked")
+	if err := os.Mkdir(blocked, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(blocked, "keep"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err = WriteRegistry(blocked, v2)
+	if err == nil {
+		t.Fatal("expected pre-rename error")
+	}
+	if errors.Is(err, ErrDirSync) {
+		t.Fatalf("pre-rename error must not wrap ErrDirSync: %v", err)
+	}
+	if temps, _ := filepath.Glob(filepath.Join(dir, ".okproxy-*")); len(temps) != 0 {
+		t.Fatalf("leftover temp files: %v", temps)
+	}
+
+	// Post-rename failure: rename succeeds, then directory sync reports EIO.
+	path := filepath.Join(dir, "registry.json")
+	if err := WriteRegistry(path, v1); err != nil {
+		t.Fatal(err)
+	}
+	origSyncDir := syncDir
+	syncDir = func(string) error { return syscall.EIO }
+	t.Cleanup(func() { syncDir = origSyncDir })
+
+	err = WriteRegistry(path, v2)
+	if !errors.Is(err, ErrDirSync) || !errors.Is(err, syscall.EIO) {
+		t.Fatalf("post-rename sync error = %v, want ErrDirSync wrapping EIO", err)
+	}
+	got, loadErr := LoadRegistry(path)
+	if loadErr != nil || got.Generation != v2.Generation {
+		t.Fatalf("expected renamed generation %d on disk, got %v (err %v)", v2.Generation, got, loadErr)
 	}
 }
 

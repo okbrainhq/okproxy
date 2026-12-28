@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
 import test from "node:test";
-import { bytes, duration, expiry, explain, hero, list, logLine, setupStep, toMs, toSeconds } from "../../web/view.js";
+import { bytes, duration, expiry, explain, formatInstant, hero, identityExpiryBadge, isIdentityRevoked, list, logLine, needsReplacement, setupStep, toMs, toSeconds } from "../../web/view.js";
 
 const read = (name) => readFileSync(new URL(`../../web/${name}`, import.meta.url), "utf8");
 const NOW = Date.parse("2027-01-10T12:00:00Z");
@@ -28,8 +28,11 @@ test("the expiry warning starts 30 days before the end", () => {
   assert.equal(at(30 * DAY).tone, "");
   assert.deepEqual(at(30 * DAY - 1), { tone: "attention", text: "29 days left" });
   assert.equal(at(DAY).text, "1 day left");
-  assert.equal(at(1000).text, "expires today");
+  assert.equal(at(23 * 3600 * 1000).text, "less than 24 hours left");
+  assert.equal(at(1000).text, "less than 24 hours left");
   assert.deepEqual(at(0), { tone: "error", text: "expired" });
+  assert.equal(formatInstant("2027-12-28T20:00:00Z"), "2027-12-28 20:00:00 UTC");
+  assert.equal(formatInstant("2027-12-29T01:30:00+05:30"), "2027-12-28 20:00:00 UTC");
 });
 
 test("the top of the page tells whether the tunnel is up, why not, and what to do", () => {
@@ -39,8 +42,20 @@ test("the top of the page tells whether the tunnel is up, why not, and what to d
   assert.match(partly.why, /1 of 2/);
   const failed = hero(state({ state: "failed", error: "the server refused this identity: revoked" }), NOW);
   assert.equal(failed.title, "The tunnel is down");
+  assert.equal(failed.action, "import");
   assert.match(failed.why, /revoked/);
   assert.match(failed.next, /new identity file/);
+  assert.equal(isIdentityRevoked({ state: "failed", error: "the server refused this identity: revoked" }), true);
+  assert.equal(needsReplacement({ state: "failed", error: "invalid configuration: the identity has expired on 2026-11-30" }), true);
+  assert.equal(hero(state({ state: "failed", error: "init rejected: domain-active" }), NOW).action, "start");
+  assert.deepEqual(
+    identityExpiryBadge(new Date(NOW + 364 * DAY).toISOString(), { state: "failed", error: "the server refused this identity: revoked" }, NOW),
+    { tone: "error", text: "revoked" },
+  );
+  assert.deepEqual(
+    identityExpiryBadge(new Date(NOW + 364 * DAY).toISOString(), { state: "connected" }, NOW),
+    { tone: "", text: "364 days left" },
+  );
   const again = hero(state({ state: "reconnecting", error: "dial tcp: connection refused" }), NOW);
   assert.match(again.why, /broke 2 min ago/);
   assert.match(again.next, /keeps trying/);
@@ -94,6 +109,13 @@ test("the page follows its own content security policy", () => {
   const html = read("index.html");
   assert.doesNotMatch(html, /<script(?![^>]*\bsrc=)|<style|\son\w+=|\sstyle=|https?:\/\//);
   assert.match(html, /ML-KEM-1024 \+ P-384 key exchange, ML-DSA-87 \+ P-384 identity/);
+  assert.match(html, /id="import-replacement"[^>]*>Import replacement</);
+  assert.match(html, /<dt>Certificate expiry<\/dt>/);
+  assert.doesNotMatch(html, /<dt>Valid until<\/dt>/);
+  assert.match(html, /<code class="cmd">okproxy ca issue-client<\/code>/);
+  assert.match(read("app.css"), /code\.cmd\s*\{[^}]*display:\s*inline-block[^}]*white-space:\s*nowrap/);
+  assert.match(html, /Current log: <span id="log-file"><\/span>.*rotated logs/);
+  assert.doesNotMatch(html, /All of it:/);
   for (const name of ["app.js", "view.js"]) assert.doesNotMatch(read(name), /innerHTML|insertAdjacentHTML|\beval\(/);
   for (const name of ["app.css", "vendor/okcore/ok-theme.css"]) assert.doesNotMatch(read(name), /@import|url\(\s*["']?(?!\.)/);
   // Every id that the script asks for exists.

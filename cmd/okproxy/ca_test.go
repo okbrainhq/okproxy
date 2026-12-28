@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/mldsa"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -473,6 +474,157 @@ func TestExitCode(t *testing.T) {
 	// The exit status of a helper program is not ours.
 	if exitCode(fmt.Errorf("stty: %w", codeError(7))) != 1 {
 		t.Fatal("wrapped exit code used")
+	}
+}
+
+func TestCAIssueRegistryWriteErrors(t *testing.T) {
+	dir := t.TempDir()
+	caDir := filepath.Join(dir, "ca")
+	if err := os.MkdirAll(caDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	ca, err := pki.NewCA("test", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealed, err := pki.SealCA(ca, testPassphrase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pki.WriteSecret(filepath.Join(caDir, sealedName), sealed); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := ca.IssueServer("t.example.com", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvEntry, err := srv.Entry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldClient, err := ca.IssueClient("mac", "t.example.com:9443", []string{"a.example.com"}, []pki.ServerPin{srvEntry.Pin()}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldEntry, err := oldClient.Entry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := pki.NewRegistry()
+	reg, _, err = reg.Add(srvEntry, false, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg, _, err = reg.Add(oldEntry, false, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	regPath := filepath.Join(caDir, registryName)
+	if err := pki.WriteRegistry(regPath, reg); err != nil {
+		t.Fatal(err)
+	}
+
+	passFD := func(t *testing.T) string {
+		t.Helper()
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprintln(w, testPassphrase)
+		w.Close()
+		fd, err := syscall.Dup(int(r.Fd()))
+		r.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fmt.Sprintf("%d", fd)
+	}
+
+	origWriteRegistry, origWriteIdentity := writeRegistry, writeIdentity
+	t.Cleanup(func() {
+		writeRegistry = origWriteRegistry
+		writeIdentity = origWriteIdentity
+	})
+
+	// 1. Pre-rename registry failure: non-commit is certain, so output is removed.
+	outPre := filepath.Join(dir, "pre-fail.okproxy")
+	writeRegistry = func(string, *pki.Registry) error {
+		return errors.New("disk full before rename")
+	}
+	err = caIssueClient([]string{
+		"--dir", caDir, "--passphrase-fd", passFD(t),
+		"--name", "mac", "--domain", "a.example.com", "--server", "t.example.com:9443",
+		"--replace", "--out", outPre,
+	})
+	if err == nil || !strings.Contains(err.Error(), "disk full before rename") {
+		t.Fatalf("pre-rename error = %v", err)
+	}
+	if _, statErr := os.Stat(outPre); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected %s to be unlinked on pre-rename error, stat err = %v", outPre, statErr)
+	}
+	afterPre, err := pki.LoadRegistry(regPath)
+	if err != nil || afterPre.Generation != reg.Generation {
+		t.Fatalf("registry changed on pre-rename failure: %v (err %v)", afterPre, err)
+	}
+
+	// 2. Post-rename directory sync failure: new registry may already be visible
+	// with the old serial revoked, so the newly issued identity must be retained.
+	outSync := filepath.Join(dir, "sync-fail.okproxy")
+	writeRegistry = func(path string, r *pki.Registry) error {
+		if err := origWriteRegistry(path, r); err != nil {
+			return err
+		}
+		return fmt.Errorf("%s: %w: %w", path, pki.ErrDirSync, syscall.EIO)
+	}
+	err = caIssueClient([]string{
+		"--dir", caDir, "--passphrase-fd", passFD(t),
+		"--name", "mac", "--domain", "a.example.com", "--server", "t.example.com:9443",
+		"--replace", "--out", outSync,
+	})
+	if err == nil {
+		t.Fatal("expected error on post-rename directory sync failure")
+	}
+	kept, loadErr := pki.LoadIdentity(outSync)
+	if loadErr != nil {
+		t.Fatalf("expected %s to be retained and readable, err = %v", outSync, loadErr)
+	}
+	wantGen := fmt.Sprintf("generation %d", reg.Generation+1)
+	contains(t, err.Error(), outSync, kept.Serial, wantGen, oldClient.Serial)
+	afterSync, err := pki.LoadRegistry(regPath)
+	if err != nil || afterSync.Generation != reg.Generation+1 {
+		t.Fatalf("expected renamed generation %d on disk, got %v (err %v)", reg.Generation+1, afterSync, err)
+	}
+	if e, ok := afterSync.Lookup(oldClient.Serial); !ok || !e.Revoked {
+		t.Fatalf("expected old serial %s to be revoked in renamed registry", oldClient.Serial)
+	}
+
+	// 3. Identity file directory sync failure: retain the file and report that
+	// the registry was not updated.
+	outIDSync := filepath.Join(dir, "id-sync-fail.okproxy")
+	writeRegistry = origWriteRegistry
+	writeIdentity = func(path string, id *pki.Identity) error {
+		if err := origWriteIdentity(path, id); err != nil {
+			return err
+		}
+		return fmt.Errorf("%s: %w: %w", path, pki.ErrDirSync, syscall.EIO)
+	}
+	err = caIssueClient([]string{
+		"--dir", caDir, "--passphrase-fd", passFD(t),
+		"--name", "other", "--domain", "b.example.com", "--server", "t.example.com:9443",
+		"--out", outIDSync,
+	})
+	if err == nil {
+		t.Fatal("expected error on identity dir sync failure")
+	}
+	keptID, loadErr := pki.LoadIdentity(outIDSync)
+	if loadErr != nil {
+		t.Fatalf("expected %s to be retained, err = %v", outIDSync, loadErr)
+	}
+	contains(t, err.Error(), outIDSync, keptID.Serial, fmt.Sprintf("still generation %d", afterSync.Generation))
+	afterIDSync, err := pki.LoadRegistry(regPath)
+	if err != nil || afterIDSync.Generation != afterSync.Generation {
+		t.Fatalf("registry should not have advanced on identity write error: %v (err %v)", afterIDSync, err)
 	}
 }
 

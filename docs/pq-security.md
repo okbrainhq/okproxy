@@ -60,8 +60,48 @@ or of two such pairs during a planned key change. The client compares the
 ML-DSA key before it sends its own certificate, and both keys together before
 it uses the connection. This comes on top of the certificate checks.
 
-Go picks the TLS cipher and may choose AES-128-GCM. That is sound, but it
-means that this is not strict CNSA 2.0, which asks for AES-256.
+Go picks the TLS 1.3 cipher suite automatically and may choose AES-128-GCM
+(not configurable in the standard library). That is sound, but it means this is
+not strict CNSA 2.0, which asks for AES-256 (and whose TLS profile draft
+specifies pure post-quantum key exchange).
+
+**No certification claim.** okproxy is not FIPS 140-3 validated, CNSA 2.0
+compliant, or certified under any government or standards program. The
+standards and agency documents listed below inform the design choices; they are
+not binding on a self-hosted deployment and do not imply endorsement or
+certification.
+
+## Primary-source references
+
+- **NIST FIPS 203** (Final, August 2024), ML-KEM:
+  <https://csrc.nist.gov/pubs/fips/203/final>
+- **NIST FIPS 204** (Final, August 2024), ML-DSA:
+  <https://csrc.nist.gov/pubs/fips/204/final>
+- **NIST IR 8547** (Final, October 2026), transition timelines (classical
+  public-key algorithms deprecated after 2030 and disallowed after 2035; allows
+  hybrid transition while noting added complexity):
+  <https://csrc.nist.gov/pubs/ir/8547/final>
+- **RFC 9881** (IETF Standards Track, October 2025), ML-DSA in X.509:
+  <https://www.rfc-editor.org/rfc/rfc9881>
+- **RFC 10024** (IETF Standards Track, August 2026), hybrid key exchange in
+  TLS 1.3 (`SecP384r1MLKEM1024`):
+  <https://www.rfc-editor.org/rfc/rfc10024>
+- **RFC 9266** (IETF, July 2022), `tls-exporter` channel binding:
+  <https://www.rfc-editor.org/rfc/rfc9266>
+- **`draft-ietf-tls-mldsa`** (*Internet-Draft*, approved and in the RFC Editor
+  queue as Informational — not yet a final RFC), ML-DSA in TLS 1.3:
+  <https://datatracker.ietf.org/doc/draft-ietf-tls-mldsa/>
+- **BSI TR-02102-1** (January 2026, German federal technical guideline),
+  recommends hybrid key agreement and hybrid signatures, including two
+  independent signatures that must both verify with dedicated keys:
+  <https://www.bsi.bund.de/SharedDocs/Downloads/EN/BSI/Publications/TechGuidelines/TG02102/BSI-TR-02102-1.pdf?__blob=publicationFile>
+- **NSA advisory PP-26-4956** (v1.0, December 2026, US NSS guidance), advises
+  TLS 1.3, P-384/P-521 over 256-bit curves during transition, standing up PQ
+  CAs, and allows RFC 10024 hybrid key exchange where needed:
+  <https://media.defense.gov/2026/Dec/01/2004039413/-1/-1/0/CSA_Immediate_Actions_Push_Toward_PQC.PDF>
+  (compare **`draft-becker-cnsa2-tls-profile`**, *Internet-Draft*, not final,
+  which specifies pure PQ and AES-256-GCM for CNSA 2.0:
+  <https://datatracker.ietf.org/doc/draft-becker-cnsa2-tls-profile/>)
 
 ## Keys and files
 
@@ -74,6 +114,14 @@ means that this is not strict CNSA 2.0, which asks for AES-256.
 
 - Keep the CA off the public server. Use a long random passphrase. Without the
   file and its passphrase nothing new can be issued.
+- **Fresh server deployment.** When standing up a new Go server while leaving
+  an older system untouched, create a new, independent CA (`okproxy ca init` in
+  a fresh `--dir`), issue the new server identity first, then issue client
+  identities against that new server host. Each client file embeds the new CA
+  roots and pins the new server's ML-DSA-87 and P-384 public key hashes, so a
+  fresh client will not trust or talk to an old server or old CA. Do not reuse
+  or cross-sign an old RSA CA, and do not copy legacy credentials or point
+  fresh clients at an old server host.
 - Identity files must have mode 0600 and belong to the user that runs okproxy.
   The program refuses them otherwise.
 - Move an identity file over a trusted channel such as `scp`, then delete the

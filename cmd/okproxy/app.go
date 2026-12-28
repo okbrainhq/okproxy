@@ -47,9 +47,9 @@ func (m *mockFlag) Set(s string) error {
 
 func runApp(args []string) error {
 	f := flag.NewFlagSet("okproxy app", flag.ContinueOnError)
-	dev := f.Bool("dev", false, "development instance: port 4782, state in ~/.okproxy-dev")
+	dev := f.Bool("dev", false, "development instance: port 4782, state in ~/.okproxy-go-dev")
 	port := f.Int("port", 0, "local `port` of the page (default 4781, with --dev 4782)")
-	dir := f.String("state-dir", "", "`directory` for settings, identity and logs (default ~/.okproxy)")
+	dir := f.String("state-dir", "", "`directory` for settings, identity and logs (default ~/.okproxy-go)")
 	menu := f.Bool("menu", false, "talk to the menu bar app on stdin and stdout")
 	printURL := f.Bool("print-url", false, "print the address of the page to stdout")
 	var mock mockFlag
@@ -79,7 +79,7 @@ func runApp(args []string) error {
 		if err != nil {
 			return err
 		}
-		*dir = filepath.Join(home, ".okproxy")
+		*dir = filepath.Join(home, ".okproxy-go")
 		if *dev {
 			*dir += "-dev"
 		}

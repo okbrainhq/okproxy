@@ -25,13 +25,33 @@ export function list(items, max = 3) {
   return `${items.slice(0, max).join(", ")} and ${items.length - max} more`;
 }
 
+/** Formats a timestamp as one explicit UTC instant. */
+export function formatInstant(date) {
+  const d = new Date(date);
+  if (Number.isNaN(d.getTime())) return String(date ?? "");
+  return d.toISOString().replace("T", " ").replace(/\.\d{3}Z$/, " UTC");
+}
+
 /** How long an identity is still valid, and how loudly to say so. */
 export function expiry(date, now) {
   const left = new Date(date).getTime() - now;
   if (left <= 0) return { tone: "error", text: "expired" };
   const days = Math.floor(left / DAY);
-  const text = days === 0 ? "expires today" : `${days} ${days === 1 ? "day" : "days"} left`;
+  const text = days === 0 ? "less than 24 hours left" : `${days} ${days === 1 ? "day" : "days"} left`;
   return { tone: days < EXPIRY_WARNING_DAYS ? "attention" : "", text };
+}
+
+export function isIdentityRevoked(status) {
+  return status?.state === "failed" && /revoked/i.test(status.error || "");
+}
+
+export function needsReplacement(status) {
+  return status?.state === "failed" && /revoked|identity has expired|certificate has expired/i.test(status.error || "");
+}
+
+export function identityExpiryBadge(expires, status, now) {
+  if (isIdentityRevoked(status)) return { tone: "error", text: "revoked" };
+  return expiry(expires, now);
 }
 
 // Causes in the words of the tunnel client and of Go's network errors. The
@@ -81,7 +101,10 @@ export function hero(state, now) {
       return { tone: "attention", badge: "Reconnecting", title: "The tunnel is down for the moment", ...reason(status, `The connection broke ${since} ago.`), auto: true };
     case "failed": {
       const e = explain(status.error || "Unknown reason");
-      return { tone: "error", badge: "Failed", title: "The tunnel is down", why: e.why, next: e.next, raw: e.raw };
+      return {
+        tone: "error", badge: "Failed", title: "The tunnel is down",
+        why: e.why, next: e.next, raw: e.raw, action: needsReplacement(status) ? "import" : "start",
+      };
     }
   }
   let next = "Press Start to make your domain reachable.";

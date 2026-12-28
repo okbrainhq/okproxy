@@ -45,6 +45,11 @@ const (
 	renewWarning = 30 * 24 * time.Hour
 )
 
+var (
+	writeIdentity = pki.WriteIdentity
+	writeRegistry = pki.WriteRegistry
+)
+
 func init() { commands["ca"] = runCA }
 
 func runCA(args []string) error {
@@ -380,10 +385,24 @@ func issue(f *caFlags, out string, req request) (*pki.Registry, []pki.Entry, err
 	}
 	// The file first: an identity without an entry is useless, but an entry
 	// without its file could already have revoked the old identity.
-	if err := pki.WriteIdentity(out, id); err != nil {
+	if err := writeIdentity(out, id); err != nil {
+		if errors.Is(err, pki.ErrDirSync) {
+			return nil, nil, fmt.Errorf("kept %s (serial %s): identity file was renamed into place, but syncing its directory failed (%w); registry was not updated (still generation %d)", out, entry.Serial, err, registry.Generation)
+		}
 		return nil, nil, err
 	}
-	if err := pki.WriteRegistry(f.path(registryName), next); err != nil {
+	if err := writeRegistry(f.path(registryName), next); err != nil {
+		if errors.Is(err, pki.ErrDirSync) {
+			rev := ""
+			if len(revoked) > 0 {
+				serials := make([]string, len(revoked))
+				for i, r := range revoked {
+					serials[i] = r.Serial
+				}
+				rev = fmt.Sprintf(" (revoking %s)", strings.Join(serials, ", "))
+			}
+			return nil, nil, fmt.Errorf("kept %s (serial %s): registry generation %d%s was renamed into place, but syncing its directory failed (%w); inspect %s and reconcile before retrying or exporting", out, entry.Serial, next.Generation, rev, err, f.path(registryName))
+		}
 		os.Remove(out)
 		return nil, nil, err
 	}
@@ -419,7 +438,10 @@ func caRevoke(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := pki.WriteRegistry(f.path(registryName), next); err != nil {
+	if err := writeRegistry(f.path(registryName), next); err != nil {
+		if errors.Is(err, pki.ErrDirSync) {
+			return fmt.Errorf("revoked %s %s %s in registry generation %d, but syncing its directory failed (%w); inspect %s before exporting", e.Role, e.Name, e.Serial, next.Generation, err, f.path(registryName))
+		}
 		return err
 	}
 	fmt.Printf("Revoked %s %s %s\n", e.Role, e.Name, e.Serial)

@@ -10,8 +10,24 @@ import (
 	"syscall"
 )
 
+// ErrDirSync is wrapped when a file was atomically renamed into place, but
+// opening, syncing, or closing its parent directory failed. Because the rename
+// already succeeded, the new file may be visible on disk even though power-loss
+// durability is uncertain; callers must not assume the write did not commit.
+var ErrDirSync = errors.New("directory sync after rename failed")
+
 // WriteSecret atomically replaces path with a file of mode 0600.
 func WriteSecret(path string, data []byte) error { return writeFile(path, data, 0o600) }
+
+var syncDir = defaultSyncDir
+
+func defaultSyncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	return errors.Join(d.Sync(), d.Close())
+}
 
 func writeFile(path string, data []byte, mode fs.FileMode) error {
 	dir := filepath.Dir(path)
@@ -33,12 +49,11 @@ func writeFile(path string, data []byte, mode fs.FileMode) error {
 		return err
 	}
 	// Without this a power loss could bring the old file back, and with it a
-	// revoked identity.
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
+	// revoked identity. Any error here happens after the rename succeeded.
+	if err := syncDir(dir); err != nil {
+		return fmt.Errorf("%s: %w: %w", path, ErrDirSync, err)
 	}
-	return errors.Join(d.Sync(), d.Close())
+	return nil
 }
 
 // ReadSecret reads a file with private keys. It refuses symlinks, files of
