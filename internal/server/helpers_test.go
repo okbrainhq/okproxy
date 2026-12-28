@@ -66,7 +66,9 @@ func newSite(t *testing.T) *site {
 	k := pkitest.New(t)
 	c := DefaultConfig()
 	c.IdentityPath, c.RegistryPath = k.ServerPath, k.RegistryPath
-	return &site{Kit: k, t: t, config: c, logs: &logBook{out: t.Output()}}
+	logs := &logBook{out: t.Output()}
+	t.Cleanup(logs.mute)
+	return &site{Kit: k, t: t, config: c, logs: logs}
 }
 
 // withEdge switches to edge mode and stores public certificates, so that the
@@ -207,6 +209,13 @@ type logBook struct {
 	mu      sync.Mutex
 	entries []string
 	attrs   []map[string]string
+}
+
+// mute ends the output with the test. A lane may still log its end after that.
+func (b *logBook) mute() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.out = io.Discard
 }
 
 func (b *logBook) Enabled(context.Context, slog.Level) bool { return true }

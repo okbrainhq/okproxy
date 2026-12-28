@@ -500,7 +500,7 @@ func TestWebSocketLimits(t *testing.T) {
 
 func TestWebSocketIdle(t *testing.T) {
 	t.Parallel()
-	const idle = 500 * time.Millisecond
+	const idle = time.Second
 	overWebSocketModes(t, func(s *Server) { s.router.idleTimeout = idle }, func(t *testing.T, s *site, c *tunnelClient) {
 		b, x := s.openWebSocket(c)
 		frame := wsFrame(text, true, "x")

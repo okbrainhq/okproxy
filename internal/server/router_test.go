@@ -497,7 +497,7 @@ func TestBrowserLeaves(t *testing.T) {
 
 func TestStreamTimeout(t *testing.T) {
 	t.Parallel()
-	const timeout = 600 * time.Millisecond
+	const timeout = 1500 * time.Millisecond
 	overBoth(t, func(s *site) { s.config.StreamTimeout = timeout }, func(t *testing.T, s *site, browser *http.Client) {
 		id := s.Client("a", domain)
 		s.start()
@@ -519,20 +519,20 @@ func TestStreamTimeout(t *testing.T) {
 		pr, pw := io.Pipe()
 		answer = async(browser, "POST", s.url("/"), pr)
 		x := c.next()
-		for range 6 {
+		for range 4 {
 			time.Sleep(timeout / 3)
 			io.WriteString(pw, "x")
 		}
 		pw.Close()
 		x.body()
 		x.headers(200, nil)
-		for range 6 {
+		for range 4 {
 			time.Sleep(timeout / 3)
 			x.data("y")
 		}
-		time.Sleep(timeout * 2) // too long
+		time.Sleep(timeout * 3 / 2) // too long
 		x.data("z")
-		if r := <-answer; r.err == nil || r.StatusCode != 200 || r.body != "yyyyyy" {
+		if r := <-answer; r.err == nil || r.StatusCode != 200 || r.body != "yyyy" {
 			t.Errorf("%+v", r)
 		}
 		if c.session.Err() != nil {

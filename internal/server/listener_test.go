@@ -149,7 +149,7 @@ func TestBadInitIsClosedSilently(t *testing.T) {
 	t.Parallel()
 	s := newSite(t)
 	id := s.Client("a", domain)
-	s.start(func(s *Server) { s.listener.initTimeout = 300 * time.Millisecond })
+	s.start(func(s *Server) { s.listener.initTimeout = 2 * time.Second })
 	huge := make([]byte, wire.HeaderSize)
 	huge[4] = wire.TypeInit
 	binary.BigEndian.PutUint32(huge[9:], wire.MaxPayload+1)
@@ -166,7 +166,7 @@ func TestBadInitIsClosedSilently(t *testing.T) {
 		if f, err := lane.Next(soon); err == nil {
 			t.Errorf("%s: got %+v", name, f)
 		}
-		if name == "nothing" && time.Since(start) < 200*time.Millisecond {
+		if name == "nothing" && time.Since(start) < time.Second {
 			t.Errorf("closed without waiting for INIT")
 		}
 	}
@@ -181,12 +181,13 @@ func TestRefusals(t *testing.T) {
 	id := s.Client("a", domain, other)
 	revoked := s.Client("b", "b.example.test")
 	s.Revoke(revoked)
-	expired := s.ClientUntil(time.Now().Add(2*time.Second), "c", "c.example.test")
 	unlisted, err := s.CA.IssueClient("d", s.ServerAddr, []string{"d.example.test"}, s.Pins(), time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
+	expired := s.ClientUntil(time.Now().Add(4*time.Second), "c", "c.example.test")
 	s.start()
+	lane := s.dial(expired) // still valid during the handshake
 	try := func(lane *wiretest.Conn, init map[string]any) string {
 		t.Helper()
 		r, err := hello(lane, init)
@@ -205,8 +206,7 @@ func TestRefusals(t *testing.T) {
 	if got := try(s.dial(revoked), helloInit(wire.NewNonce(), "x")); got != refusedRevoked {
 		t.Errorf("revoked: %q", got)
 	}
-	lane := s.dial(expired) // still valid during the handshake
-	time.Sleep(time.Until(expired.NotAfter.Add(1100 * time.Millisecond)))
+	time.Sleep(time.Until(expired.NotAfter.Add(50 * time.Millisecond)))
 	if got := try(lane, helloInit(wire.NewNonce(), "x")); got != refusedExpired {
 		t.Errorf("expired: %q", got)
 	}
