@@ -34,3 +34,6 @@ temp/
 # OS
 .DS_Store
 Thumbs.db
+
+# Output of scripts/build-go.sh
+/dist/

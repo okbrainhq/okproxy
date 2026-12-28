@@ -1,0 +1,38 @@
+# Settings of scripts/deploy/client-go.sh. Copy to .deploy.client-go (ignored by git).
+# The file is read by bash: quote values with spaces.
+# For a second client use another file: OKPROXY_CONFIG=.deploy.client-go-2 scripts/deploy/client-go.sh ...
+
+# The client machine, as user@host. Not needed with --local.
+DEPLOY_HOST=me@client.example.com
+# SSH_PORT=2222
+
+# Names the unit okproxy-client-go-NAME.
+CLIENT_NAME=nas
+
+# From `okproxy ca issue-client`. It also contains the address of the server.
+# Needed for the first install and to renew. Delete it here afterwards.
+IDENTITY=~/nas.okproxy
+
+# The local web app.
+TARGET=localhost:3000
+
+# system: starts at boot, runs as its own user, needs sudo.
+# user:   runs as you, without sudo.
+# SCOPE=system
+
+# An existing unit that this client replaces. If the new client does not
+# connect, the old unit runs again. `uninstall` also brings it back.
+# OLD_UNIT=okproxy-client
+
+# A public address of this client that must answer after each change.
+CHECK_URL=https://nas.example.com/
+
+# Use all network interfaces at once.
+# MULTIPATH=yes
+# Connections per interface. More keep the app quick during large transfers.
+# PARALLEL_SOCKETS=1
+# Pass the public host name to the web app instead of TARGET.
+# PRESERVE_HOST=yes
+
+# Output of scripts/build-go.sh.
+# DIST=dist
