@@ -166,6 +166,9 @@ func (m *manager) syncSites() {
 	names := map[string]bool{}
 	for _, name := range m.domains() {
 		domain, err := acme.CanonicalDomain(name)
+		if err == nil && !acme.Certifiable(domain) {
+			err = fmt.Errorf("%q is not under a top-level domain", domain)
+		}
 		if err == nil {
 			names[domain] = true
 		} else if !m.rejected[name] {

@@ -50,7 +50,7 @@ func importCaddy(stateDir, caddyDir string, roots *x509.CertPool, now time.Time,
 		for _, entry := range names {
 			dir := filepath.Join(base, issuer.Name(), entry.Name())
 			domain, err := acme.CanonicalDomain(entry.Name())
-			if err != nil || domain != entry.Name() {
+			if err != nil || domain != entry.Name() || !acme.Certifiable(domain) {
 				log.Warn("edge: import: skipped, not a plain domain name", "dir", dir)
 				continue
 			}

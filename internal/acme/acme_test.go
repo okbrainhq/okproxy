@@ -386,12 +386,28 @@ func TestCanonicalDomain(t *testing.T) {
 	for in, want := range map[string]string{
 		"App.Example.Test.": "app.example.test", "a.b": "a.b", "xn--bcher-kva.example": "xn--bcher-kva.example",
 		"": "", "localhost": "", "*.example.test": "", "a..b": "", "../b.c": "", "-a.b": "", "a.b:443": "",
-		"127.0.0.1": "", "bücher.example": "", "a_b.example": "", "a.b..": "", "a/b.c": "",
+		"127.0.0.1": "127.0.0.1", "\u212Aelvin.example": "", "bücher.example": "", "a_b.example": "", "a.b..": "", "a/b.c": "",
 		strings.Repeat("a", 64) + ".b": "", strings.Repeat("a.", 127) + "b": "",
 	} {
 		got, err := CanonicalDomain(in)
 		if got != want || (err == nil) != (want != "") {
 			t.Errorf("CanonicalDomain(%q) = %q, %v; want %q", in, got, err, want)
 		}
+	}
+}
+
+func TestCertifiable(t *testing.T) {
+	t.Parallel()
+	for in, want := range map[string]bool{
+		"example.test": true, "1.example": true, "a.b2": true, "a.2b": true, "xn--bcher-kva.example": true,
+		"127.0.0.1": false, "1.2": false, "example.123": false,
+	} {
+		if Certifiable(in) != want {
+			t.Errorf("Certifiable(%q) = %v", in, !want)
+		}
+	}
+	// Obtain refuses before it talks to the CA.
+	if _, err := new(Client).Obtain(t.Context(), "127.0.0.1", newKey(t), nil); err == nil || !strings.Contains(err.Error(), "canonical domain") {
+		t.Errorf("Obtain for an address: %v", err)
 	}
 }

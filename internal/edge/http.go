@@ -17,7 +17,11 @@ func hostDomain(host string) (string, error) {
 	if i := strings.LastIndexByte(host, ':'); i >= 0 && strings.Trim(host[i+1:], "0123456789") == "" {
 		host = host[:i]
 	}
-	return acme.CanonicalDomain(host)
+	domain, err := acme.CanonicalDomain(host)
+	if err == nil && !acme.Certifiable(domain) {
+		return "", errNotEligible
+	}
+	return domain, err
 }
 
 // servePlain is all of port 80: pending challenges and the redirect to HTTPS.

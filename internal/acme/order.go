@@ -53,7 +53,7 @@ type challenge struct {
 // Obtain orders a certificate for exactly one domain and the given P-384 key.
 // The returned chain, leaf first, has passed CheckChain and is currently valid.
 func (c *Client) Obtain(ctx context.Context, domain string, key *ecdsa.PrivateKey, present PresentFunc) ([]*x509.Certificate, error) {
-	if canonical, err := CanonicalDomain(domain); err != nil || canonical != domain {
+	if canonical, err := CanonicalDomain(domain); err != nil || canonical != domain || !Certifiable(domain) {
 		return nil, fmt.Errorf("acme: %.300q is not a canonical domain name", domain)
 	}
 	if _, err := publicJWK(&key.PublicKey); err != nil {

@@ -224,9 +224,12 @@ func get(t *testing.T, c *http.Client, url string) (*http.Response, string) {
 
 func TestIssuesAndServes(t *testing.T) {
 	t.Parallel()
-	r := newWorld(t, "App.Example.Test.", other, "*.example.test", "localhost").start()
+	r := newWorld(t, "App.Example.Test.", other, "*.example.test", "localhost", "192.0.2.1", "example.123").start()
 	r.waitCertificate(domain)
 	r.waitCertificate(other)
+	if r.server.manager.serves("192.0.2.1") || r.server.manager.serves("example.123") {
+		t.Error("serves a name that no CA can certify")
+	}
 	for _, http2 := range []bool{false, true} {
 		res, body := get(t, r.client(domain, http2), "https://"+domain+"/x")
 		if want := res.Proto + " " + domain; res.StatusCode != 200 || body != want {
@@ -1006,6 +1009,7 @@ func TestImportCaddy(t *testing.T) {
 	write("zerossl", "expired.example.test", issue(w.ca, "expired.example.test", now.Add(-9*day), 8*day), keyData)
 	write("zerossl", "wrong.example.test", issue(w.ca, other, now.Add(-day), 60*day), keyData)
 	write("zerossl", "wildcard_.example.test", issue(w.ca, "*.example.test", now.Add(-day), 60*day), keyData)
+	write("zerossl", "example.123", issue(w.ca, "example.123", now.Add(-day), 60*day), keyData)
 
 	names, err := importCaddy(w.dir, caddy, w.ca.Roots, now, nil)
 	if err != nil || !reflect.DeepEqual(names, []string{domain}) {
