@@ -1,0 +1,100 @@
+// Checks what the app's page says. Needs only Node:
+//   node --test tests/web/view.test.mjs
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { readFileSync, readdirSync } from "node:fs";
+import test from "node:test";
+import { bytes, duration, expiry, explain, hero, list, logLine, setupStep, toMs, toSeconds } from "../../web/view.js";
+
+const read = (name) => readFileSync(new URL(`../../web/${name}`, import.meta.url), "utf8");
+const NOW = Date.parse("2027-01-10T12:00:00Z");
+const DAY = 86400000;
+const lane = (state) => ({ name: "default", state, since: "2027-01-10T11:59:00Z", rttMs: 20 });
+const state = (status, more = {}) => ({
+  status: { since: "2027-01-10T11:58:00Z", server: "t.example.com:9443", lanes: [], ...status },
+  settings: { target: "localhost:3000" }, identity: { name: "laptop" }, ...more,
+});
+
+test("sizes and times", () => {
+  assert.deepEqual([0, 999, 1000, 45600, 999600, 1.4e6, 3e15].map(bytes), ["0 B", "999 B", "1.0 kB", "46 kB", "1.0 MB", "1.4 MB", "3.0 PB"]);
+  assert.deepEqual([-5, 59e3, 61e3, 3.7e6, DAY, 2 * DAY + 3.6e6].map(duration), ["0 s", "59 s", "1 min", "1 h 1 min", "1 day 0 h", "2 days 1 h"]);
+  assert.equal(list(["a", "b", "c", "d", "e"]), "a, b, c and 2 more");
+  assert.deepEqual([toMs("30"), toMs("0.5"), toMs("0"), toMs(""), toMs("-1"), toMs("x")], [30000, 500, -1, null, null, null]);
+  assert.deepEqual([toSeconds(-1), toSeconds(1500)], ["0", "1.5"]);
+});
+
+test("the expiry warning starts 30 days before the end", () => {
+  const at = (ms) => expiry(new Date(NOW + ms).toISOString(), NOW);
+  assert.equal(at(30 * DAY).tone, "");
+  assert.deepEqual(at(30 * DAY - 1), { tone: "attention", text: "29 days left" });
+  assert.equal(at(DAY).text, "1 day left");
+  assert.equal(at(1000).text, "expires today");
+  assert.deepEqual(at(0), { tone: "error", text: "expired" });
+});
+
+test("the top of the page tells whether the tunnel is up, why not, and what to do", () => {
+  assert.equal(hero(state({ state: "connected", lanes: [lane("connected")] }), NOW).tone, "good");
+  const partly = hero(state({ state: "connected", lanes: [lane("connected"), lane("connecting")] }), NOW);
+  assert.equal(partly.tone, "attention");
+  assert.match(partly.why, /1 of 2/);
+  const failed = hero(state({ state: "failed", error: "the server refused this identity: revoked" }), NOW);
+  assert.equal(failed.title, "The tunnel is down");
+  assert.match(failed.why, /revoked/);
+  assert.match(failed.next, /new identity file/);
+  const again = hero(state({ state: "reconnecting", error: "dial tcp: connection refused" }), NOW);
+  assert.match(again.why, /broke 2 min ago/);
+  assert.match(again.next, /keeps trying/);
+  assert.match(hero(state({ state: "stopped" }), NOW).next, /Press Start/);
+  assert.match(hero(state({ state: "stopped" }, { identity: null }), NOW).next, /Import/);
+  assert.match(hero(state({ state: "stopped" }, { settings: { target: "" } }), NOW).next, /target/);
+});
+
+test("known errors get an explanation, unknown ones stay visible", () => {
+  for (const [error, why] of [
+    ["init rejected: unknown", /does not know/],
+    ["init rejected: domain-active", /Another client/],
+    ["init rejected: limit", /too many/],
+    ["this identity is already in use by OkBrainCC (pid 5)", /Another program/],
+    ["dial tcp: lookup x: no such host", /name of the server/],
+    ["dial tcp 1.2.3.4:9443: i/o timeout", /does not answer/],
+    ["x509: certificate signed by unknown authority", /prove their identities/],
+    ["The identity has expired. Import a new identity file.", /expired/],
+  ]) {
+    assert.match(explain(error).why, why, error);
+    assert.equal(explain(error).raw, error);
+  }
+  assert.deepEqual(explain("strange thing").why, "strange thing");
+});
+
+test("the setup guide asks for one thing at a time", () => {
+  assert.equal(setupStep(state({}, { identity: null, settings: { target: "" } })), "identity");
+  assert.equal(setupStep(state({}, { settings: { target: "" } })), "target");
+  assert.equal(setupStep(state({})), "start");
+});
+
+test("log lines", () => {
+  const l = logLine('time=2027-01-10T12:00:00Z level=WARN msg="lost \\"it\\"" attempt=2');
+  assert.deepEqual([l.level, l.text], ["WARN", 'lost "it" attempt=2']);
+  assert.match(l.time, /^\d\d:\d\d:\d\d$/);
+  assert.equal(logLine("free text").text, "free text");
+});
+
+test("the page follows its own content security policy", () => {
+  const html = read("index.html");
+  assert.doesNotMatch(html, /<script(?![^>]*\bsrc=)|<style|\son\w+=|\sstyle=|https?:\/\//);
+  assert.match(html, /ML-KEM-1024 \+ P-384 key exchange, ML-DSA-87 \+ P-384 identity/);
+  for (const name of ["app.js", "view.js"]) assert.doesNotMatch(read(name), /innerHTML|insertAdjacentHTML|\beval\(/);
+  for (const name of ["app.css", "vendor/okcore/ok-theme.css"]) assert.doesNotMatch(read(name), /@import|url\(\s*["']?(?!\.)/);
+  // Every id that the script asks for exists.
+  const ids = new Set([...html.matchAll(/\sid="([^"]+)"/g)].map((m) => m[1]));
+  for (const [, id] of read("app.js").matchAll(/(?:\$|put)\("([^"]+)"/g)) assert.ok(ids.has(id), id);
+});
+
+test("vendored OkCore files are unchanged", () => {
+  const dir = "vendor/okcore/";
+  const sums = read(`${dir}SHA256SUMS`).trim().split("\n").map((line) => line.split(/\s+/));
+  for (const [sum, name] of sums) assert.equal(createHash("sha256").update(read(dir + name)).digest("hex"), sum, name);
+  const files = readdirSync(new URL(`../../web/${dir}`, import.meta.url)).filter((f) => !["SHA256SUMS", "UPSTREAM_SHA"].includes(f));
+  assert.deepEqual(files.sort(), sums.map(([, name]) => name).sort());
+  assert.match(read(`${dir}UPSTREAM_SHA`), /^[0-9a-f]{40}\n$/);
+});
