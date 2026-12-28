@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -34,6 +35,7 @@ type nodeWorld struct {
 	legacy  *legacyCA
 	target  *httptest.Server
 	read    chan struct{} // one element for every MiB that the browser has read
+	hashed  atomic.Int64  // bytes of request bodies that the target has read
 	lanes   laneMeter
 }
 
@@ -226,7 +228,7 @@ func (w *nodeWorld) serveTarget(rw http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(rw, "%s %s %s %s %s %s", r.Method, r.RequestURI, h.Get("X-Forwarded-Host"), h.Get("X-Forwarded-Proto"), h.Get("X-Forwarded-For"), h.Get("Cookie"))
 	case "/hash":
 		h := sha256.New()
-		io.Copy(h, r.Body)
+		io.Copy(io.MultiWriter(h, writerFunc(func(p []byte) { w.hashed.Add(int64(len(p))) })), r.Body)
 		fmt.Fprintf(rw, "%x", h.Sum(nil))
 	case "/large", "/film.mp4":
 		// Node clients have no flow control. A response that is 4 MiB ahead of
@@ -289,6 +291,32 @@ func (w *nodeWorld) serveTarget(rw http.ResponseWriter, r *http.Request) {
 	}
 }
 
+type writerFunc func([]byte)
+
+func (f writerFunc) Write(p []byte) (int, error) { f(p); return len(p), nil }
+
+// upload is a request body that waits for the target. The Node client ends the
+// session when a body is 4 MiB ahead of it, which happens on a busy machine.
+type upload struct {
+	r     *bytes.Reader
+	w     *nodeWorld
+	start int64
+}
+
+func (w *nodeWorld) upload(body []byte) io.Reader {
+	return &upload{bytes.NewReader(body), w, w.hashed.Load()}
+}
+
+func (u *upload) Read(p []byte) (int, error) {
+	sent := u.r.Size() - int64(u.r.Len())
+	for end := time.Now().Add(soon); sent-(u.w.hashed.Load()-u.start) > 2<<20; time.Sleep(100 * time.Microsecond) {
+		if time.Now().After(end) {
+			return 0, errors.New("the target does not read")
+		}
+	}
+	return u.r.Read(p[:min(len(p), 64<<10)])
+}
+
 // exercise uses the tunnel in every way that matters.
 func (w *nodeWorld) exercise(host string) {
 	t := w.t
@@ -305,10 +333,10 @@ func (w *nodeWorld) exercise(host string) {
 	if _, body, err := fetch(browser, "POST", url+"/info", strings.NewReader("form")); err != nil || !strings.HasPrefix(body, "POST") {
 		t.Errorf("POST: %q %v", body, err)
 	}
-	upload := bytes.Repeat([]byte("0123456789abcde\n"), 2<<20) // 32 MiB
-	want := fmt.Sprintf("%x", sha256.Sum256(upload))
+	data := bytes.Repeat([]byte("0123456789abcde\n"), 2<<20) // 32 MiB
+	want := fmt.Sprintf("%x", sha256.Sum256(data))
 	for _, kind := range []string{"application/json", "application/octet-stream"} { // on all lanes, and on one
-		if _, body, err := fetch(browser, "POST", url+"/hash", bytes.NewReader(upload), "Content-Type", kind); err != nil || body != want {
+		if _, body, err := fetch(browser, "POST", url+"/hash", w.upload(data), "Content-Type", kind); err != nil || body != want {
 			t.Errorf("upload as %s: %q %v", kind, body, err)
 		}
 	}
