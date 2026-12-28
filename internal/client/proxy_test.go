@@ -867,8 +867,7 @@ func TestSessionReset(t *testing.T) {
 		io.WriteString(w, "old")
 	})
 	r.Lanes(2)
-	r.wait("both lanes", func(s Status) bool { return s.Lanes[1].State == LaneConnected })
-	r.do(request1{Path: "/new"}, nil) // one kept connection belongs to every session here
+	r.wait("both lanes", func(s Status) bool { return s.Lanes[0].State == LaneConnected && s.Lanes[1].State == LaneConnected })
 	unchanged(t, func() {
 		for round := range 5 {
 			old := r.Lanes(2)
@@ -900,11 +899,10 @@ func TestSessionReset(t *testing.T) {
 				t.Fatalf("%+v, %v", s, sess.Err())
 			}
 		}
-		// Two quick requests can leave two kept connections. Start again with a
-		// session that has one, like before.
+		// How many connections to the target are kept depends on the timing. End
+		// with a session without any, like before.
 		r.Drop()
 		r.Lanes(2)
-		r.do(request1{Path: "/new"}, nil)
 	})
 }
 

@@ -65,13 +65,19 @@ func newRealSite(t *testing.T, scope string) *realSite {
 
 	server := exec.Command(s.okproxy, "server", "--identity", "server.okproxy", "--registry", "registry.json", "--status-file", "server.json",
 		"--tls-addr", s.tunnel, "--http-addr", s.public, "--legacy-dir", "old", "--legacy-handover", realDomain)
-	server.Dir, server.Stderr = s.work, os.Stderr
+	log, err := os.Create(s.work + "/server.log")
+	s.must(err)
+	server.Dir, server.Stderr = s.work, log
 	server.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
-	if !testing.Verbose() {
-		server.Stderr = nil
-	}
 	s.must(server.Start())
-	t.Cleanup(func() { server.Process.Kill(); server.Wait() })
+	t.Cleanup(func() {
+		server.Process.Kill()
+		server.Wait()
+		log.Close()
+		if t.Failed() {
+			t.Logf("server:\n%s", s.read(log.Name()))
+		}
+	})
 
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "hello ", r.Host) }))
 	t.Cleanup(target.Close)
@@ -114,10 +120,16 @@ func realProgram(t *testing.T) string {
 	return realDir + "/okproxy"
 }
 
+var usedAddrs sync.Map
+
+// freeAddr never returns the same address twice: it may not be in use yet.
 func freeAddr(t *testing.T) string {
 	t.Helper()
 	for range 1000 {
 		addr := fmt.Sprintf("127.0.0.1:%d", 10000+rand.IntN(5000)) // the scripts and tests/go use others
+		if _, used := usedAddrs.LoadOrStore(addr, true); used {
+			continue
+		}
 		if ln, err := net.Listen("tcp", addr); err == nil {
 			ln.Close()
 			return addr

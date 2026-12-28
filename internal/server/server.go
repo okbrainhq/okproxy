@@ -87,11 +87,6 @@ func New(c Config, log *slog.Logger) (*Server, error) {
 		stopWebSockets: stop,
 	}
 	s.checkIdentity(registry)
-	if c.StatusPath != "" {
-		if err := s.writeStatus(); err != nil {
-			return nil, fmt.Errorf("status file: %w", err)
-		}
-	}
 	return s, nil
 }
 
@@ -127,12 +122,21 @@ func (s *Server) Run(ctx context.Context) error {
 		tunnel.Close()
 		return err
 	}
+	defer public.Close()
 	return s.serve(ctx, tunnel, func(ctx context.Context) error { return s.serveProxy(ctx, public) })
 }
 
 // serve runs the tunnel side and the public side. The public side stops first,
 // so that running requests can still use the tunnel.
 func (s *Server) serve(ctx context.Context, tunnel net.Listener, servePublic func(context.Context) error) error {
+	// Not before the ports are open: a server that cannot start must not look
+	// ready, and must not replace the file of one that runs.
+	if s.config.StatusPath != "" {
+		if err := s.writeStatus(); err != nil {
+			tunnel.Close()
+			return fmt.Errorf("status file: %w", err)
+		}
+	}
 	s.log.Info("tunnel server listening", "addr", tunnel.Addr().String(), "registry", s.hub.registry.Generation, "legacy", s.config.LegacyDir != "")
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()

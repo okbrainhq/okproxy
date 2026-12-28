@@ -373,7 +373,6 @@ func TestNewRefusesDamagedFiles(t *testing.T) {
 		"no legacy key":           remove("certs/server-key.pem"),
 		"no legacy CA":            remove("ca/ca-cert.pem"),
 		"empty legacy CA":         write("ca/ca-cert.pem", ""),
-		"unwritable status file":  func(c *Config) { c.StatusPath = "/nonexistent/status.json" },
 		"handover without legacy": func(c *Config) { c.LegacyDir, c.LegacyHandover = "", []string{domain} },
 		"bad handover domain":     func(c *Config) { c.LegacyHandover = []string{"*.example.test"} },
 		"no streams":              func(c *Config) { c.MaxStreams = 0 },

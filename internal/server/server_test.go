@@ -97,6 +97,37 @@ func TestStop(t *testing.T) {
 	}
 }
 
+// A server that cannot start leaves no status behind that looks ready.
+func TestCannotStart(t *testing.T) {
+	t.Parallel()
+	s := newSite(t)
+	ln := listen(t)
+	defer ln.Close()
+	taken := ln.Addr().String()
+	ctx, cancel := context.WithTimeout(t.Context(), soon)
+	defer cancel()
+	status := filepath.Join(t.TempDir(), "status.json")
+	for name, change := range map[string]func(*Config){
+		"tunnel port in use":     func(c *Config) { c.TunnelAddr = taken },
+		"public port in use":     func(c *Config) { c.HTTPAddr = taken },
+		"unwritable status file": func(c *Config) { c.StatusPath = "/nonexistent/status.json" },
+	} {
+		c := s.config
+		c.TunnelAddr, c.HTTPAddr, c.StatusPath = "127.0.0.1:0", "127.0.0.1:0", status
+		change(&c)
+		server, err := New(c, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := server.Run(ctx); err == nil {
+			t.Errorf("%s: no error", name)
+		}
+		if _, err := os.Stat(status); !os.IsNotExist(err) {
+			t.Errorf("%s: there is a status file, %v", name, err)
+		}
+	}
+}
+
 func TestStatusFile(t *testing.T) {
 	t.Parallel()
 	s := newSite(t)
@@ -115,6 +146,7 @@ func TestStatusFile(t *testing.T) {
 		}
 		return st
 	}
+	s.eventually("a status file", func() bool { _, err := os.Stat(s.config.StatusPath); return err == nil })
 	st := read()
 	if st.PID != os.Getpid() || st.Mode != "behind-proxy" || !st.Registry.Healthy || st.Registry.Generation != s.Registry.Generation ||
 		st.Legacy == nil || !st.Legacy.Healthy || !st.IdentityExpires.Equal(s.Server.NotAfter) || st.Sessions == nil || len(st.Sessions) != 0 ||
