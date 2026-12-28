@@ -90,12 +90,22 @@ func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	x.session, x.domain = s, domain
+	if !s.cred.dual() && unframed[r.Method] && r.Body != nil && r.Body != http.NoBody {
+		w.Header().Set("Connection", "close") // the body stays unread
+		x.respond(http.StatusBadRequest, "Bad Request")
+		return
+	}
 	if upgrade {
 		x.serveWebSocket()
 	} else {
 		x.serveHTTP()
 	}
 }
+
+// unframed are the methods whose body the Node client passes on without a
+// length. The target would take that body for the next request, so anybody could
+// slip a request past the checks in front of it, and get the answers mixed up.
+var unframed = map[string]bool{"GET": true, "HEAD": true, "OPTIONS": true, "DELETE": true, "TRACE": true}
 
 // hostDomain returns the domain in a Host header.
 func hostDomain(host string) (string, error) {
