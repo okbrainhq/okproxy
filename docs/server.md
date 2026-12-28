@@ -98,8 +98,9 @@ Headers that only concern one connection are not passed on, in both directions:
 
 ## Status
 
-`--status-file` is JSON with mode 0600. It is replaced atomically at start, on every
-change and at least every 5 seconds, and removed on a clean stop.
+`--status-file` is JSON with mode 0600. It is written as soon as the ports are open, on
+every change and at least every 5 seconds, always atomically, and removed on a clean
+stop.
 
 ```json
 {

@@ -532,9 +532,7 @@ func TestNodeClientRevocation(t *testing.T) {
 			t.Fatal("the revoked client is back")
 		}
 	}
-	if w.logs.count("refused: revoked") == 0 {
-		t.Error("the revoked client did not try again")
-	}
+	w.eventually("the revoked client tries again", func() bool { return w.logs.count("refused: revoked") > 0 })
 	w.want(domain, "/", 404, "Unknown tunnel domain")
 	w.exercise(other)
 }

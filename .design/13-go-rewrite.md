@@ -47,6 +47,11 @@ phase 5 of the runbook, the owner removes it in a separate change.
   the 12 requests per second below. With `setNoDelay(true)` on both ends, in a
   copy, it was 6,300. The old test `test-streaming.js` fails on the machine used
   here for the same reason, on `main` too, and passes in that copy.
+- **Tests on an overloaded machine find product bugs.** The whole suite ran many times
+  on 10, 4, 2 and 1 CPUs at once. Besides impatient tests this showed a client that kept
+  a WebSocket for ever when the browser left a stuck target, a server that wrote a
+  healthy status file although its port was in use, and checks in the deploy scripts
+  that failed at random (`printf … | grep -q` with `pipefail`).
 
 ## Performance
 

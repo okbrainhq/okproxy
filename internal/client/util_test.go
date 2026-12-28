@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/okbrainhq/okproxy/internal/client/clienttest"
@@ -150,6 +151,9 @@ func (r *rig) dialTimes() []time.Duration {
 func (r *rig) wait(what string, ok func(Status) bool) Status {
 	r.t.Helper()
 	for end := time.Now().Add(5 * time.Minute); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+		if r.Addr == "" { // in a bubble: whoever changed the status has also logged it
+			synctest.Wait()
+		}
 		if s := r.c.Status(); ok(s) {
 			return s
 		}
