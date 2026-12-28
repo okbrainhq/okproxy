@@ -23,6 +23,7 @@ type Stream struct {
 	sendWake chan struct{}
 	recvWake chan struct{}
 	done     chan struct{} // closed once, by release
+	ended    chan struct{} // closed once, when the peer's FIN is in the inbox
 
 	// Guarded by the session mutex.
 	err      error // set once the stream is released
@@ -61,6 +62,11 @@ func (st *Stream) ID() uint32 { return st.id }
 // a side that has read the peer's FIN and waits for something else, such as a
 // slow target, because Recv has nothing more to report then.
 func (st *Stream) Done() <-chan struct{} { return st.done }
+
+// PeerEnded is closed when the peer's FIN has arrived, even if frames before it
+// are still unread. On a WebSocket it tells the client that the browser is gone:
+// the server has released the stream and grants no more credit.
+func (st *Stream) PeerEnded() <-chan struct{} { return st.ended }
 
 // Send queues a HEADERS, UPGRADE, DATA or FIN frame and copies the payload. It
 // waits while the lanes are congested or the peer has not granted credit. If it

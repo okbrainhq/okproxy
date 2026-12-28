@@ -3,6 +3,7 @@ package client
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"fmt"
@@ -433,5 +434,47 @@ func TestWebSocketSlowTarget(t *testing.T) {
 	wantFin(t, st)
 	if s := r.c.Status(); s.Reconnects != 0 {
 		t.Fatalf("%+v", s)
+	}
+}
+
+// The browser is gone, but the target does not notice, because it is stuck in a
+// write or does not read. The server grants no more credit then.
+func TestWebSocketEndsWhileStuck(t *testing.T) {
+	t.Parallel()
+	piece := wsFrame(2, make([]byte, 64<<10), false, 0)
+	for name, f := range map[string]func(net.Conn){
+		"target only writes": func(c net.Conn) {
+			for {
+				if _, err := c.Write(piece); err != nil {
+					return
+				}
+			}
+		},
+		"target does nothing": func(net.Conn) {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			over := make(chan struct{})
+			r := tunnelTo(t, rawTarget(t, func(c net.Conn, br *bufio.Reader) {
+				head(br)
+				io.WriteString(c, accept101+"\r\n")
+				f(c)
+				<-over
+			}), nil)
+			defer close(over)
+			st := r.Open(wsRequest)
+			upgraded(t, st)
+			for { // until nothing moves in either direction
+				ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+				err := st.Send(ctx, wire.TypeData, piece)
+				cancel()
+				if err != nil {
+					break
+				}
+			}
+			fin(t, st)
+			st.Close()
+			eventually(t, "stream ends", func() bool { return r.c.Status().ActiveStreams == 0 })
+		})
 	}
 }

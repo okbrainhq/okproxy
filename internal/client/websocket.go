@@ -71,6 +71,7 @@ func (r *request) webSocket(ctx context.Context) {
 	if !r.answer(ctx, wire.TypeUpgrade, resp.StatusCode, headers) {
 		return
 	}
+	go r.limitEnd(ctx)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -111,6 +112,22 @@ func (r *request) upgrade(ctx context.Context, early *frameBuffer) (*http.Respon
 	}
 	<-done
 	return resp, err
+}
+
+// limitEnd aborts the stream if it is still there some time after the browser has
+// left. toTarget does not see the end while the target does not read, and closing
+// the target does not end a Send that waits for credit.
+func (r *request) limitEnd(ctx context.Context) {
+	select {
+	case <-r.st.PeerEnded():
+	case <-ctx.Done():
+		return
+	}
+	select {
+	case <-time.After(closeGrace + time.Second): // later than toTarget
+		r.st.Abort("WebSocket closed")
+	case <-ctx.Done():
+	}
 }
 
 // fromTarget relays whole frames to the browser and ends the stream.

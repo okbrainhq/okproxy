@@ -317,6 +317,7 @@ func (s *Session) newStream(id uint32) *Stream {
 		sendWake: make(chan struct{}, 1),
 		recvWake: make(chan struct{}, 1),
 		done:     make(chan struct{}),
+		ended:    make(chan struct{}),
 		expected: 1,
 		pin:      -1,
 	}
@@ -491,6 +492,7 @@ func (s *Session) deliver(st *Stream, f Frame) {
 		st.openType = f.Type
 	case f.Type == TypeFin:
 		st.recvEnded = true
+		close(st.ended)
 	}
 	if st.inbox.len() == 0 {
 		st.progress = time.Now()

@@ -157,9 +157,10 @@ func TestResponses(t *testing.T) {
 		var next answer
 		s.connect(id, func(c *call) {
 			c.body()
-			c.Send(context.Background(), wire.TypeHeaders, []byte(next.payload))
-			if next.body != "" {
-				c.data(next.body)
+			a := next // the browser may have its answer, and the next one be set, before this ends
+			c.Send(context.Background(), wire.TypeHeaders, []byte(a.payload))
+			if a.body != "" {
+				c.data(a.body)
 			}
 			c.end()
 		})

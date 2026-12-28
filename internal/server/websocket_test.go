@@ -607,6 +607,10 @@ func TestStuckBrowsers(t *testing.T) {
 
 		_, x = s.openWebSocket(c)
 		done = pour(x, wsFrame(2, false, block))
+		go func() { // the end is ERROR or FIN, whatever comes first
+			x.body()
+			x.Close()
+		}()
 		<-done
 		s.eventually("the WebSocket is over", func() bool { return s.session(id).ActiveStreams == 0 })
 		if c.session.Err() != nil {
