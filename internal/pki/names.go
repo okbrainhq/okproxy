@@ -82,8 +82,9 @@ func checkDomains(domains []string) error {
 	return nil
 }
 
-// normalizeHost accepts a DNS name or an IP address without brackets.
-func normalizeHost(s string) (string, error) {
+// NormalizeHost returns the one spelling of a tunnel server's host. It accepts
+// a DNS name or an IP address without brackets.
+func NormalizeHost(s string) (string, error) {
 	if ip, err := netip.ParseAddr(s); err == nil {
 		if ip.Zone() != "" {
 			return "", fmt.Errorf("address %q has a zone", s)
@@ -104,7 +105,7 @@ func SplitServer(addr string) (host, port string, err error) {
 	if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 || strconv.FormatUint(n, 10) != port {
 		return "", "", fmt.Errorf("server address %q: bad port", addr)
 	}
-	if host, err = normalizeHost(host); err != nil {
+	if host, err = NormalizeHost(host); err != nil {
 		return "", "", fmt.Errorf("server address %q: %w", addr, err)
 	}
 	return host, port, nil

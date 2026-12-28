@@ -28,7 +28,7 @@ func TestProgram(t *testing.T) {
 		t.Fatalf("%v\n%s", err, out)
 	}
 	for name, test := range map[string]func(*caTool){
-		"ca end to end": testCAEndToEnd, "ca refuses": testCARefuses, "list shows expiry": testListShowsExpiry, "command table": testCommandTable,
+		"ca end to end": testCAEndToEnd, "ca server keys": testCAServerKeys, "ca refuses": testCARefuses, "list shows expiry": testListShowsExpiry, "command table": testCommandTable,
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -140,6 +140,9 @@ func testCAEndToEnd(c *caTool) {
 		t.Fatal("ca.sealed mode", m)
 	}
 
+	// Without a server there are no keys that the client could pin.
+	c.fails("no valid server identity was issued for t.example.com", "", "ca", "issue-client", "--name", "mac",
+		"--domain", "a.example.com", "--server", "t.example.com:9443")
 	c.okKey("ca", "issue-server", "--host", "T.example.com")
 	contains(t, c.okKey("ca", "issue-client", "--name", "mac", "--domain", "B.example.com", "--domain", "a.example.com",
 		"--server", "t.example.com:9443"), "Wrote mac.okproxy", "a.example.com, b.example.com", "generation 3")
@@ -191,19 +194,27 @@ func testCAEndToEnd(c *caTool) {
 	// Two servers have the same name, so revoke wants the serial.
 	c.okKey("ca", "issue-server", "--host", "2001:DB8::1", "--out", "v6.okproxy")
 	c.fails("not unique", "", "ca", "revoke", "server")
-	contains(t, c.ok("ca", "revoke", load("v6.okproxy").Serial), "Clients do not see this")
+	contains(t, c.ok("ca", "revoke", load("v6.okproxy").Serial), "New client files will not accept its keys")
 
 	contains(t, c.ok("ca", "inspect", "mac.okproxy"), "client", "mac", mac.Serial, "t.example.com:9443", "ML-DSA-87 CA",
-		pki.Fingerprint(mac.Trust.PQRoot), pki.Fingerprint(mac.Trust.ClassicRoot))
+		pki.Fingerprint(mac.Trust.PQRoot), pki.Fingerprint(mac.Trust.ClassicRoot), "accepts keys",
+		fmt.Sprintf("%x", pki.KeyHash(server.Pair.PQ.Leaf)), fmt.Sprintf("%x", pki.KeyHash(server.Pair.Classic.Leaf)))
 	contains(t, c.ok("ca", "inspect", "server.okproxy"), "server", server.Serial, "t.example.com")
 	contains(t, c.ok("ca", "inspect", "installed.json"), "generation", nas.Serial, "revoked")
 	contains(t, c.ok("ca", "inspect", ".okproxy-ca/ca.sealed"), "encrypted")
 	os.Chmod(file("mac.okproxy"), 0o644)
 	contains(t, c.ok("ca", "inspect", "mac.okproxy"), "warning", "0644")
 
-	// Not one of these commands may have printed a private key.
-	for _, name := range []string{"server.okproxy", "mac.okproxy", "nas.okproxy", "v6.okproxy"} {
-		id, err := pki.ParseIdentity([]byte(read(t, file(name))))
+	c.noSecrets("server.okproxy", "mac.okproxy", "nas.okproxy", "v6.okproxy")
+}
+
+// noSecrets checks that no command so far has printed a private key.
+func (c *caTool) noSecrets(files ...string) {
+	c.t.Helper()
+	t := c.t
+	for _, name := range files {
+		path := filepath.Join(c.dir, name)
+		id, err := pki.ParseIdentity([]byte(read(t, path)))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -223,7 +234,7 @@ func testCAEndToEnd(c *caTool) {
 					t.Fatalf("a private key of %s was printed (form %d)", name, i)
 				}
 			}
-			if !slices.ContainsFunc(forms[3:], func(f string) bool { return strings.Contains(read(t, file(name)), f) }) {
+			if !slices.ContainsFunc(forms[3:], func(f string) bool { return strings.Contains(read(t, path), f) }) {
 				t.Fatal("control failed: the search does not even find the key in", name)
 			}
 		}
@@ -231,6 +242,112 @@ func testCAEndToEnd(c *caTool) {
 	if s := c.output.String(); strings.Contains(s, "PRIVATE KEY") || strings.Contains(s, testPassphrase) || strings.Contains(s, `"key"`) {
 		t.Fatal("secret in the output")
 	}
+}
+
+func testCAServerKeys(c *caTool) {
+	t := c.t
+	const host = "t.example.com"
+	load := func(name string) *pki.Identity {
+		t.Helper()
+		id, err := pki.LoadIdentity(filepath.Join(c.dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	pin := func(id *pki.Identity) pki.ServerPin {
+		t.Helper()
+		e, err := id.Entry()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return e.Pin()
+	}
+	client := func(name, out string, want ...*pki.Identity) *pki.Identity {
+		t.Helper()
+		c.okKey("ca", "issue-client", "--name", name, "--domain", name+".example.com", "--server", host+":9443", "--replace", "--out", out)
+		id := load(out)
+		var pins []pki.ServerPin
+		for _, s := range want {
+			pins = append(pins, pin(s))
+		}
+		if !slices.Equal(id.ServerPins, pins) {
+			t.Fatalf("%s pins %x, want %x", out, id.ServerPins, pins)
+		}
+		return id
+	}
+	lacks := func(out, part string) {
+		t.Helper()
+		if strings.Contains(out, part) {
+			t.Fatalf("unexpected %q:\n%s", part, out)
+		}
+	}
+	server := func(args ...string) []string {
+		return append([]string{"ca", "issue-server", "--host", host}, args...)
+	}
+
+	c.okKey("ca", "init")
+	c.okKey(server()...)
+	first := load("server.okproxy")
+	mac := client("mac", "mac.okproxy", first)
+
+	// Everything that would change the keys by accident is refused, before the
+	// passphrase is needed.
+	c.fails("use --renew to keep its keys", "", server("--out", "x.okproxy")...)
+	c.fails("use one", "", server("--renew", "--replace")...)
+	c.fails("only for --replace", "", server("--keep-old")...)
+	c.fails("no such file", "", server("--renew", "--current", "missing.okproxy")...)
+	c.fails("not a server identity for", "", server("--renew", "--current", "mac.okproxy")...)
+	c.fails("not a server identity for u.example.com", "", "ca", "issue-server", "--host", "u.example.com", "--renew")
+
+	// Renewal keeps the keys.
+	out := c.okKey(server("--renew")...)
+	contains(t, out, "Wrote server-renewed.okproxy", "clients need no new file")
+	lacks(out, "These clients")
+	renewed := load("server-renewed.okproxy")
+	if pin(renewed) != pin(first) || renewed.Serial == first.Serial {
+		t.Fatal("not a renewal")
+	}
+	lacks(c.ok("ca", "list"), "needs new file")
+	client("nas", "nas.okproxy", renewed)
+	c.fails("revoke "+renewed.Serial+" instead", "", "ca", "revoke", first.Serial)
+
+	// Planned change: both keys count until the old identity is revoked.
+	out = c.okKey(server("--replace", "--keep-old", "--out", "next.okproxy")...)
+	contains(t, out, "These clients need a new file", mac.Serial, "nas", "The old identity stays valid")
+	next := load("next.okproxy")
+	if pin(next).PQ == pin(first).PQ || pin(next).Classic == pin(first).Classic {
+		t.Fatal("the keys did not change")
+	}
+	c.fails("already has two valid server identities", "", server("--replace", "--keep-old", "--out", "x.okproxy")...)
+	mac = client("mac", "mac2.okproxy", first, next)
+	list := c.ok("ca", "list")
+	if n := strings.Count(list, "needs new file"); n != 1 {
+		t.Fatalf("%d clients need a new file, want only nas:\n%s", n, list)
+	}
+	out = c.ok("ca", "revoke", renewed.Serial)
+	contains(t, out, "still accept the revoked keys", mac.Serial, "nas")
+	for _, current := range []string{"server.okproxy", "server-renewed.okproxy"} {
+		c.fails("unknown or revoked", "", server("--renew", "--current", current, "--out", "x.okproxy")...)
+	}
+	client("mac", "mac3.okproxy", next)
+
+	// Stolen server file: one step revokes the old keys and makes new ones.
+	out = c.okKey(server("--replace", "--out", "clean.okproxy")...)
+	contains(t, out, "Revoked the previous server identity "+next.Serial, "They cannot connect", "mac", "nas")
+	client("mac", "mac4.okproxy", load("clean.okproxy"))
+	registry, err := pki.LoadRegistry(filepath.Join(c.dir, ".okproxy-ca/registry.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := registry.Lookup(next.Serial); !e.Revoked || registry.ValidServers(host) != 1 {
+		t.Fatal("the stolen identity is still valid")
+	}
+	c.ok("ca", "inspect", "mac2.okproxy")
+	if left, _ := filepath.Glob(filepath.Join(c.dir, "x.okproxy")); len(left) != 0 {
+		t.Fatal("a refused command left", left)
+	}
+	c.noSecrets("server.okproxy", "server-renewed.okproxy", "next.okproxy", "clean.okproxy", "mac.okproxy", "mac2.okproxy")
 }
 
 func testCARefuses(c *caTool) {
@@ -248,7 +365,10 @@ func testCARefuses(c *caTool) {
 	c.fails("no terminal", "", issue...)
 	c.fails("--host is required", testPassphrase, "ca", "issue-server", "--dir", "ca")
 	c.fails("are required", testPassphrase, "ca", "issue-client", "--dir", "ca", "--name", "a")
-	c.fails("invalid domain", testPassphrase, "ca", "issue-client", "--dir", "ca", "--name", "a", "--domain", "*.example.com", "--server", "t.example.com:1")
+	c.okKey("ca", "issue-server", "--host", "u.example.com", "--dir", "ca", "--out", "u")
+	c.fails("invalid domain", testPassphrase, "ca", "issue-client", "--dir", "ca", "--name", "a", "--domain", "*.example.com", "--server", "u.example.com:1")
+	c.fails("no valid server identity", testPassphrase, "ca", "issue-client", "--dir", "ca", "--name", "a", "--domain", "a.example.com", "--server", "t.example.com:1")
+	c.fails("want host:port", testPassphrase, "ca", "issue-client", "--dir", "ca", "--name", "a", "--domain", "a.example.com", "--server", "u.example.com")
 	c.fails("want 1 argument", "", "ca", "revoke", "--dir", "ca")
 	c.fails("want 0 argument", "", "ca", "list", "--dir", "ca", "extra")
 	c.fails("unknown or missing", "", "ca", "destroy")
@@ -299,8 +419,8 @@ func testListShowsExpiry(c *caTool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name, issued := range map[string]time.Time{"gone": now.AddDate(-1, -1, 0), "soon": now.AddDate(0, -11, -10)} {
-		id, err := ca.IssueClient(name, "t.example.com:1", []string{name + ".example.com"}, issued)
+	add := func(id *pki.Identity, err error) pki.Entry {
+		t.Helper()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -311,7 +431,19 @@ func testListShowsExpiry(c *caTool) {
 		if r, _, err = r.Add(e, false, now); err != nil {
 			t.Fatal(err)
 		}
+		return e
 	}
+	// The server is expired: clients are not issued for it until it is renewed.
+	pins := []pki.ServerPin{add(ca.IssueServer("t.example.com", now.AddDate(-1, -1, 0))).Pin()}
+	for name, issued := range map[string]time.Time{"gone": now.AddDate(-1, -1, 0), "soon": now.AddDate(0, -11, -10)} {
+		add(ca.IssueClient(name, "t.example.com:1", []string{name + ".example.com"}, pins, issued))
+	}
+	c.okKey("ca", "init", "--dir", "ca")
+	if err := pki.WriteRegistry(filepath.Join(c.dir, "ca", "registry.json"), r); err != nil {
+		t.Fatal(err)
+	}
+	c.fails("has expired: run okproxy ca issue-server --renew first", "", "ca", "issue-client", "--dir", "ca", "--name", "a",
+		"--domain", "a.example.com", "--server", "t.example.com:1")
 	if err := pki.WriteRegistry(filepath.Join(c.dir, "r.json"), r); err != nil {
 		t.Fatal(err)
 	}

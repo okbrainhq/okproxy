@@ -5,10 +5,13 @@
 //  2. Inside that session each side proves its P-384 identity by signing the
 //     TLS exporter and both ML-DSA certificates. The client proves first.
 //
-// Both must succeed and there is no fallback. Tunnel frames follow on the same
-// connection. The client is authenticated once it has verified the server's
-// proof. The server only knows that it sent its proof, so it must not treat
-// the peer as ready before it has received a valid INIT.
+// Both must succeed and there is no fallback. A client also requires that both
+// keys of the server are pinned in its identity.
+//
+// Tunnel frames follow on the same connection. The client is authenticated once
+// it has verified the server's proof. The server only knows that it sent its
+// proof, so it must not treat the peer as ready before it has received a valid
+// INIT.
 package dualauth
 
 import (
@@ -64,8 +67,8 @@ type Config struct {
 	Authorize func(*Peer) error
 }
 
-// AllowAny is the Authorize function of clients: they accept every server that
-// their CA certified for ServerName.
+// AllowAny is the Authorize function of clients. Client itself accepts only a
+// server that the CA certified for ServerName and whose keys are pinned.
 func AllowAny(*Peer) error { return nil }
 
 // ServerTLS returns a new TLS configuration for accepting dual clients, also
@@ -110,6 +113,24 @@ func checkPolicy(cs tls.ConnectionState) error {
 	}
 	return nil
 }
+
+// checkServer is checkPolicy for clients. It also looks for the ML-DSA key in
+// the pins. The complete check follows with the proof, but here it comes before
+// the client sends its certificate, so a forged server does not learn who
+// connects.
+func (c *Config) checkServer(cs tls.ConnectionState) error {
+	if err := checkPolicy(cs); err != nil {
+		return err
+	}
+	key := pki.KeyHash(cs.PeerCertificates[0])
+	if !slices.ContainsFunc(c.Identity.ServerPins, func(p pki.ServerPin) bool { return p.PQ == key }) {
+		return errNotPinned
+	}
+	return nil
+}
+
+var errNotPinned = errors.New("the server does not have the keys in this identity file; " +
+	"if it was given new keys, this client needs a new file, otherwise this is not the real server")
 
 func (c *Config) check() error {
 	if c.Identity == nil || c.Identity.Pair == nil || c.Identity.Trust == nil {
@@ -161,7 +182,9 @@ func Client(ctx context.Context, raw net.Conn, c *Config) (*tls.Conn, *Peer, err
 		if t := c.Identity.NotAfter; time.Now().After(t) {
 			return nil, fmt.Errorf("this identity expired on %s", t.Format(time.DateOnly))
 		}
-		conn = tls.Client(raw, c.tlsConfig())
+		cfg := c.tlsConfig()
+		cfg.VerifyConnection = c.checkServer
+		conn = tls.Client(raw, cfg)
 		if err := conn.HandshakeContext(ctx); err != nil {
 			return nil, err
 		}
@@ -306,6 +329,10 @@ func (c *Config) verifyProof(p *proof, cs *tls.ConnectionState, role string) (*P
 		// have the same names. Checked again because it is the whole point.
 		if err := classic.VerifyHostname(c.ServerName); err != nil {
 			return nil, err
+		}
+		// Both keys have to come from the same pin.
+		if !slices.Contains(c.Identity.ServerPins, e.Pin()) {
+			return nil, errNotPinned
 		}
 	}
 	return &Peer{Name: e.Name, Serial: e.Serial, Domains: e.Domains, NotAfter: e.NotAfter,

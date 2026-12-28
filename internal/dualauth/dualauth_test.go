@@ -48,9 +48,22 @@ var shared = sync.OnceValue(func() *world {
 	now := time.Now()
 	w := &world{now: now, ca: must(pki.NewCA("okproxy", now.AddDate(-2, 0, 0))), evil: must(pki.NewCA("okproxy", now.AddDate(-2, 0, 0)))}
 	w.server = must(w.ca.IssueServer(host, now))
-	w.client = must(w.ca.IssueClient("p0", host+":9443", []string{"p0.example.test"}, now))
+	w.client = w.issue(w.ca, "p0", now)
 	return w
 })
+
+// issue creates a client that accepts the keys of w.server.
+func (w *world) issue(ca *pki.CA, name string, at time.Time) *pki.Identity {
+	return must(ca.IssueClient(name, host+":9443", []string{name + ".example.test"}, pinsOf(w.server), at))
+}
+
+func pinsOf(servers ...*pki.Identity) []pki.ServerPin {
+	var out []pki.ServerPin
+	for _, id := range servers {
+		out = append(out, pki.ServerPin{PQ: pki.KeyHash(id.Pair.PQ.Leaf), Classic: pki.KeyHash(id.Pair.Classic.Leaf)})
+	}
+	return out
+}
 
 func (w *world) serverCfg() *Config { return &Config{Identity: w.server, Authorize: AllowAny} }
 func (w *world) clientCfg() *Config {
@@ -197,20 +210,17 @@ func TestIPAddressServer(t *testing.T) {
 // Everything a certificate can get wrong, on either side and on either half.
 func TestRejectedCertificates(t *testing.T) {
 	w := shared()
-	client := func(name string, domains ...string) *pki.Identity {
-		return must(w.ca.IssueClient(name, host+":9443", domains, w.now))
-	}
-	other, reissued := client("p1", "p1.example.test"), client("p0", "p0.example.test")
+	other, reissued := w.issue(w.ca, "p1", w.now), w.issue(w.ca, "p0", w.now)
 	wrongHost := must(w.ca.IssueServer("other.example.test", w.now))
-	evilC := must(w.evil.IssueClient("p0", host+":9443", []string{"p0.example.test"}, w.now))
+	evilC := w.issue(w.evil, "p0", w.now)
 	evilS := must(w.evil.IssueServer(host, w.now))
 	mine, srv := w.client.Pair, w.server.Pair
 
 	past := w.now.AddDate(-1, -1, 0)
-	expiredC := must(w.ca.IssueClient("p0", host+":9443", []string{"p0.example.test"}, past))
+	expiredC := w.issue(w.ca, "p0", past)
 	expiredC.NotAfter = w.now.AddDate(1, 0, 0) // an attacker skips the local check
 	expiredS := must(w.ca.IssueServer(host, past))
-	futureC := must(w.ca.IssueClient("p0", host+":9443", []string{"p0.example.test"}, w.now.AddDate(0, 0, 1)))
+	futureC := w.issue(w.ca, "p0", w.now.AddDate(0, 0, 1))
 
 	// The classic half alone is bad, but copies serial, names and validity.
 	evilClassic := func(p *pki.Pair) tls.Certificate {
@@ -319,7 +329,7 @@ func TestAuthorize(t *testing.T) {
 
 func TestBadConfigFailsClosed(t *testing.T) {
 	w := shared()
-	expired := must(w.ca.IssueClient("p0", host+":9443", []string{"p0.example.test"}, w.now.AddDate(-1, -1, 0)))
+	expired := w.issue(w.ca, "p0", w.now.AddDate(-1, -1, 0))
 	for name, tc := range map[string]struct {
 		edit func(*Config)
 		msg  string
@@ -386,7 +396,11 @@ func TestOtherParameters(t *testing.T) {
 			cfg.VerifyConnection = nil
 			tc.edit(cfg)
 			go func() { tls.Server(a, cfg).Handshake(); a.Close() }()
-			wantErr(t, dial(t.Context(), b, w.clientCfg()), "")
+			msg := "tls: "
+			if tc.name == "no ALPN" { // TLS itself accepts this, only our check does not
+				msg = tc.msg
+			}
+			wantErr(t, dial(t.Context(), b, w.clientCfg()), msg)
 		})
 	}
 }
@@ -548,13 +562,28 @@ func TestRelayWithStolenMLDSACA(t *testing.T) {
 	fakeS := certify(w.server.Pair.PQ.Leaf, w.ca.PQ, newPQ(), nil)
 	fakeC := certify(w.client.Pair.PQ.Leaf, w.ca.PQ, newPQ(), nil)
 
+	// The pins stop a forged server key already in TLS. The proof must not
+	// depend on that, so this client has the forged key in its pin.
+	pinned := w.clientCfg()
+	pinned.Identity = with(w.client, w.client.Pair.PQ, w.client.Pair.Classic)
+	pinned.Identity.ServerPins = []pki.ServerPin{{PQ: pki.KeyHash(fakeS.Leaf), Classic: pki.KeyHash(w.server.Pair.Classic.Leaf)}}
+	t.Run("forged certificates", func(t *testing.T) { relay(t, pinned, fakeS, fakeC) })
+
+	// Even the real ML-DSA keys of both sides are not enough.
+	t.Run("genuine keys", func(t *testing.T) { relay(t, w.clientCfg(), w.server.Pair.PQ, w.client.Pair.PQ) })
+}
+
+// relay sits between a real server and a real client with the given ML-DSA
+// halves and passes on everything after TLS.
+func relay(t *testing.T, client *Config, fakeS, fakeC tls.Certificate) {
+	w := shared()
 	srvA, srvB := tcpPair(t) // real server <-> attacker
 	cliA, cliB := tcpPair(t) // attacker <-> real client
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	sres, cres := make(chan result, 1), make(chan result, 1)
 	go func() { sres <- accept(ctx, srvA, w.serverCfg()) }()
-	go func() { cres <- dial(ctx, cliB, w.clientCfg()) }()
+	go func() { cres <- dial(ctx, cliB, client) }()
 
 	toServer := tls.Client(srvB, (&Config{Identity: with(w.client, fakeC, w.client.Pair.Classic), ServerName: host}).tlsConfig())
 	toClient := tls.Server(cliA, (&Config{Identity: with(w.server, fakeS, w.server.Pair.Classic)}).tlsConfig())
@@ -586,7 +615,7 @@ func TestRelayWithStolenP384CA(t *testing.T) {
 	wantErr(t, c, "unknown authority")
 
 	// A real client cannot use a forged P-384 half to become someone else.
-	victim := must(w.ca.IssueClient("victim", host+":9443", []string{"victim.example.test"}, w.now))
+	victim := w.issue(w.ca, "victim", w.now)
 	cc.Identity = with(w.client, w.client.Pair.PQ, certify(victim.Pair.PQ.Leaf, w.ca.Classic, newClassic(), nil))
 	s, _ = connect(t, w.serverCfg(), cc)
 	wantErr(t, s, "not the same identity")
@@ -611,6 +640,95 @@ func TestStolenCAIsVisibleInKeyHashes(t *testing.T) {
 	}
 	s, _ := connect(t, sc, cc)
 	wantErr(t, s, "unregistered key")
+}
+
+// A client accepts only servers with pinned keys. In every case here the CA
+// did certify the server for the right host, so nothing but the pins can stop it.
+func TestServerPins(t *testing.T) {
+	w := shared()
+	server := func() *pki.Identity { return must(w.ca.IssueServer(host, w.now)) }
+	client := func(accepts ...*pki.Identity) *Config {
+		id := must(w.ca.IssueClient("p0", host+":9443", []string{"p0.example.test"}, pinsOf(accepts...), w.now))
+		return &Config{Identity: id, Authorize: AllowAny, ServerName: host}
+	}
+	replaced, third := server(), server()
+	renewed := must(w.ca.RenewServer(w.server, w.now.Add(time.Minute)))
+	// Whoever has the CA keys can copy everything but the server's own keys.
+	leaf := w.server.Pair.PQ.Leaf
+	forgedPQ, forgedClassic := certify(leaf, w.ca.PQ, newPQ(), nil), certify(leaf, w.ca.Classic, newClassic(), nil)
+	forged := with(w.server, forgedPQ, forgedClassic)
+	// The halves of two pinned servers, joined by a new pair of certificates.
+	mixed := with(w.server, w.server.Pair.PQ, certify(leaf, w.ca.Classic, replaced.Pair.Classic.PrivateKey.(crypto.Signer), nil))
+
+	old, planned, current := client(w.server), client(w.server, replaced), client(replaced)
+	unpinned := client(w.server)
+	unpinned.Identity.ServerPins = nil
+	for _, tc := range []struct {
+		name   string
+		server *pki.Identity
+		client *Config
+		ok     bool
+	}{
+		{"stolen CA keys", forged, old, false},
+		{"stolen CA keys, two pins", forged, planned, false},
+		{"stolen CA keys, control", forged, client(forged), true},
+		{"stolen CA keys and ML-DSA server key", with(w.server, w.server.Pair.PQ, forgedClassic), old, false},
+		{"stolen CA keys and P-384 server key", with(w.server, forgedPQ, w.server.Pair.Classic), old, false},
+		{"replaced server, old client", replaced, old, false},
+		{"replaced server, new client", replaced, current, true},
+		{"old server, new client", w.server, current, false},
+		{"renewed server, old client", renewed, old, true},
+		{"renewed server, new client", renewed, current, false},
+		{"planned change, old server", w.server, planned, true},
+		{"planned change, renewed server", renewed, planned, true},
+		{"planned change, new server", replaced, planned, true},
+		{"planned change, third server", third, planned, false},
+		{"planned change, mixed halves", mixed, planned, false},
+		{"no pins", w.server, unpinned, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cc := *tc.client
+			cc.Authorize = func(*Peer) error {
+				if !tc.ok {
+					t.Error("Authorize saw a server that is not pinned")
+				}
+				return nil
+			}
+			_, c := connect(t, &Config{Identity: tc.server, Authorize: AllowAny}, &cc)
+			if !tc.ok {
+				wantErr(t, c, "does not have the keys in this identity file")
+			} else if c.err != nil {
+				t.Fatal(c.err)
+			}
+		})
+	}
+}
+
+// A forged server must not even learn which client connects.
+func TestForgedServerSeesNoClientCertificate(t *testing.T) {
+	w := shared()
+	leaf := w.server.Pair.PQ.Leaf
+	forged := certify(leaf, w.ca.PQ, newPQ(), nil)
+	for name, tc := range map[string]struct {
+		cert tls.Certificate
+		seen bool
+	}{"forged": {forged, false}, "control": {w.server.Pair.PQ, true}} {
+		a, b := tcpPair(t)
+		cfg, seen := w.serverCfg().ServerTLS(), false
+		cfg.Certificates = []tls.Certificate{tc.cert}
+		cfg.ClientAuth, cfg.VerifyConnection = tls.RequestClientCert, nil
+		cfg.VerifyPeerCertificate = func(raw [][]byte, _ [][]*x509.Certificate) error {
+			seen = len(raw) > 0
+			return nil
+		}
+		done := make(chan struct{})
+		go func() { tls.Server(a, cfg).Handshake(); a.Close(); close(done) }()
+		dial(t.Context(), b, w.clientCfg())
+		if <-done; seen != tc.seen {
+			t.Errorf("%s: client certificate seen: %v", name, seen)
+		}
+	}
 }
 
 func TestNoResumption(t *testing.T) {
@@ -734,7 +852,7 @@ func TestLargestIdentity(t *testing.T) {
 		d := strings.Join([]string{label, label, label, label}, ".") // 255 characters
 		domains = append(domains, string(rune('a'+i%26))+string(rune('a'+i/26))+d[4:])
 	}
-	id := must(w.ca.IssueClient(strings.Repeat("n", 64), host+":9443", domains, w.now))
+	id := must(w.ca.IssueClient(strings.Repeat("n", 64), host+":9443", domains, pinsOf(w.server), w.now))
 	cc := w.clientCfg()
 	cc.Identity = id
 	s, c := connect(t, w.serverCfg(), cc)

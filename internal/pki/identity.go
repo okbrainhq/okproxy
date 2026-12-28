@@ -9,13 +9,14 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"time"
 )
 
 const maxIdentitySize = 128 << 10 // a file with 32 long domains is about 60 KB
 
 // Identity is everything one server or client needs to authenticate: its own
-// pair, the CA certificates, and for clients the address of the server.
+// pair, the CA certificates, and for clients the address and keys of the server.
 type Identity struct {
 	Pair   *Pair
 	Trust  *Trust
@@ -26,17 +27,21 @@ type Identity struct {
 	// it is the one host name or IP address of the tunnel server.
 	Domains  []string
 	NotAfter time.Time
+	// ServerPins are the keys a client accepts from its server: one pair, or
+	// two during a planned key change. Empty in a server identity.
+	ServerPins []ServerPin
 }
 
 // An identity is stored as one file, so a renewal is a single atomic rename
 // and the halves can never get out of step.
 type identityFile struct {
-	Version     int      `json:"okproxyIdentity"`
-	Server      string   `json:"server"`
-	PQ          halfFile `json:"pq"`
-	Classic     halfFile `json:"classic"`
-	PQRoot      []byte   `json:"pqRoot"`
-	ClassicRoot []byte   `json:"classicRoot"`
+	Version     int       `json:"okproxyIdentity"`
+	Server      string    `json:"server"`
+	ServerKeys  []pinFile `json:"serverKeys"`
+	PQ          halfFile  `json:"pq"`
+	Classic     halfFile  `json:"classic"`
+	PQRoot      []byte    `json:"pqRoot"`
+	ClassicRoot []byte    `json:"classicRoot"`
 }
 
 type halfFile struct {
@@ -46,7 +51,7 @@ type halfFile struct {
 
 // newIdentity checks the complete profile. It does not look at the clock:
 // an expired file must still load so that a program can say so.
-func newIdentity(p *Pair, t *Trust, server string) (*Identity, error) {
+func newIdentity(p *Pair, t *Trust, server string, pins []ServerPin) (*Identity, error) {
 	role := RoleServer
 	if server != "" {
 		role = RoleClient
@@ -58,11 +63,15 @@ func newIdentity(p *Pair, t *Trust, server string) (*Identity, error) {
 			return nil, fmt.Errorf("server address %q is not in normal form", server)
 		}
 	}
+	if err := checkPins(role, pins); err != nil {
+		return nil, err
+	}
 	e, err := t.VerifyPair(p.PQ.Leaf, p.Classic.Leaf, role, p.PQ.Leaf.NotAfter)
 	if err != nil {
 		return nil, err
 	}
-	return &Identity{Pair: p, Trust: t, Server: server, Name: e.Name, Serial: e.Serial, Domains: e.Domains, NotAfter: e.NotAfter}, nil
+	return &Identity{Pair: p, Trust: t, Server: server, Name: e.Name, Serial: e.Serial, Domains: e.Domains, NotAfter: e.NotAfter,
+		ServerPins: slices.Clone(pins)}, nil
 }
 
 // Entry returns the registry entry for this identity.
@@ -71,7 +80,9 @@ func (id *Identity) Entry() (Entry, error) {
 	if id.Server == "" {
 		role = RoleServer
 	}
-	return id.Trust.VerifyPair(id.Pair.PQ.Leaf, id.Pair.Classic.Leaf, role, id.NotAfter)
+	e, err := id.Trust.VerifyPair(id.Pair.PQ.Leaf, id.Pair.Classic.Leaf, role, id.NotAfter)
+	e.ServerPins = slices.Clone(id.ServerPins)
+	return e, err
 }
 
 // LoadIdentity reads an identity file. It refuses symlinks, files of other
@@ -119,7 +130,11 @@ func ParseIdentity(data []byte) (*Identity, error) {
 	if err != nil {
 		return nil, err
 	}
-	return newIdentity(p, trust, f.Server)
+	pins, err := decodePins(f.ServerKeys)
+	if err != nil {
+		return nil, err
+	}
+	return newIdentity(p, trust, f.Server, pins)
 }
 
 // WriteIdentity atomically replaces path with a file of mode 0600. It writes
@@ -144,7 +159,7 @@ func encodeIdentity(id *Identity) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return encodeFile(identityFile{1, id.Server, pq, classic, id.Trust.PQRoot.Raw, id.Trust.ClassicRoot.Raw})
+	return encodeFile(identityFile{1, id.Server, encodePins(id.ServerPins), pq, classic, id.Trust.PQRoot.Raw, id.Trust.ClassicRoot.Raw})
 }
 
 func encodeFile(v any) ([]byte, error) {

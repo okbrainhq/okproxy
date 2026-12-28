@@ -24,11 +24,16 @@ const caUsage = `usage: okproxy ca <command> [flags]
 
   init          [--name NAME]
   issue-server  --host HOST [--out FILE]
+                --renew [--current FILE]    new certificates for the same keys
+                --replace [--keep-old]      new keys: clients need new files
   issue-client  --name NAME --domain DOMAIN [--domain ...] --server HOST:PORT [--replace] [--out FILE]
   revoke        NAME|SERIAL
   list
   export        [--install PATH]     print registry.json, or install it atomically
   inspect       FILE                 show the public data of an okproxy file
+
+Clients accept only the server keys that were valid when their file was issued,
+so issue the server first.
 
 All commands except inspect take --dir DIR (default ~/.okproxy-ca). init and
 issue-* ask for the CA passphrase, or read one line from --passphrase-fd N.
@@ -164,16 +169,102 @@ func caInit(args []string) error {
 func caIssueServer(args []string) error {
 	f := newCAFlags("issue-server", true)
 	host := f.String("host", "", "DNS `name` or IP address that clients connect to")
-	out := f.String("out", "server.okproxy", "identity `file` to create")
+	renew := f.Bool("renew", false, "issue new certificates for the keys in --current; clients need nothing")
+	current := f.String("current", "server.okproxy", "current server identity `file`, for --renew")
+	replace := f.Bool("replace", false, "make new keys and revoke the current ones; clients need new files")
+	keepOld := f.Bool("keep-old", false, "with --replace: keep the current keys valid until you revoke them (never if they were stolen)")
+	out := f.String("out", "", "identity `file` to create (default server.okproxy, or server-renewed.okproxy with --renew)")
 	if err := f.parse(args, 0); err != nil {
 		return err
 	}
 	if *host == "" {
 		return errors.New("--host is required")
 	}
-	return issue(f, *out, false, func(ca *pki.CA) (*pki.Identity, error) {
-		return ca.IssueServer(*host, time.Now())
+	if *renew && *replace {
+		return errors.New("--renew keeps the keys and --replace changes them: use one")
+	}
+	if *keepOld && !*replace {
+		return errors.New("--keep-old is only for --replace")
+	}
+	if *out == "" {
+		*out = "server.okproxy"
+		if *renew {
+			*out = "server-renewed.okproxy"
+		}
+	}
+	name, err := pki.NormalizeHost(*host)
+	if err != nil {
+		return err
+	}
+	var old *pki.Identity
+	registry, revoked, err := issue(f, *out, request{
+		check: func(r *pki.Registry) (err error) {
+			if !*renew {
+				if n := r.ValidServers(name); n > 0 && !*replace {
+					return fmt.Errorf("host %s already has a server identity: use --renew to keep its keys, or --replace for new ones", name)
+				} else if n > 1 && *keepOld {
+					return fmt.Errorf("host %s already has two valid server identities: revoke the oldest first", name)
+				}
+				return nil
+			}
+			if old, err = pki.LoadIdentity(*current); err != nil {
+				return err
+			}
+			e, err := old.Entry()
+			if err != nil {
+				return err
+			}
+			if e.Role != pki.RoleServer || e.Domains[0] != name {
+				return fmt.Errorf("%s is not a server identity for %s", *current, name)
+			}
+			if _, ok := r.ValidServer(e.Pin()); !ok {
+				return fmt.Errorf("the keys in %s are unknown or revoked: use --replace for new ones", *current)
+			}
+			return nil
+		},
+		create: func(ca *pki.CA) (*pki.Identity, error) {
+			if *renew {
+				return ca.RenewServer(old, time.Now())
+			}
+			return ca.IssueServer(name, time.Now())
+		},
+		add: func(r *pki.Registry, e pki.Entry) (*pki.Registry, []pki.Entry, error) {
+			if *keepOld {
+				next, err := r.AddNextServer(e)
+				return next, nil, err
+			}
+			return r.Add(e, *replace, time.Now())
+		},
 	})
+	if err != nil {
+		return err
+	}
+	if *renew {
+		fmt.Printf("\nThe keys are unchanged, so clients need no new file. Replace the file on the\nserver and restart it, then delete %s.\n", *current)
+		return nil
+	}
+	for _, e := range revoked {
+		fmt.Printf("\nRevoked the previous server identity %s\n", e.Serial)
+	}
+	if *keepOld {
+		printOutdated(registry, name, "Bring them their files before the server gets the new keys")
+		fmt.Println("\nThe old identity stays valid. Revoke it when the server has changed over.")
+	} else {
+		printOutdated(registry, name, "They cannot connect to a server with the new keys")
+	}
+	return nil
+}
+
+// printOutdated lists the clients that need a new file.
+func printOutdated(r *pki.Registry, host, why string) {
+	clients := r.Outdated(host, time.Now())
+	if len(clients) == 0 {
+		return
+	}
+	fmt.Printf("\nThese clients need a new file (issue-client --replace). %s:\n", why)
+	for _, e := range clients {
+		fmt.Printf("  %s  %s  %s\n", e.Serial, e.Name, strings.Join(e.Domains, ","))
+	}
 }
 
 func caIssueClient(args []string) error {
@@ -196,73 +287,110 @@ func caIssueClient(args []string) error {
 	if *out == "" {
 		*out = filepath.Base(*name) + ".okproxy"
 	}
-	return issue(f, *out, *replace, func(ca *pki.CA) (*pki.Identity, error) {
-		return ca.IssueClient(*name, *server, domains, time.Now())
+	host, _, err := pki.SplitServer(*server)
+	if err != nil {
+		return err
+	}
+	var pins []pki.ServerPin
+	registry, revoked, err := issue(f, *out, request{
+		check: func(r *pki.Registry) error {
+			if pins = r.ServerPins(host, time.Now()); len(pins) > 0 {
+				return nil
+			}
+			if r.ValidServers(host) > 0 {
+				return fmt.Errorf("the server identity for %s has expired: run okproxy ca issue-server --renew first", host)
+			}
+			return fmt.Errorf("no valid server identity was issued for %s: run okproxy ca issue-server --host %s first", host, host)
+		},
+		create: func(ca *pki.CA) (*pki.Identity, error) {
+			return ca.IssueClient(*name, *server, domains, pins, time.Now())
+		},
+		add: func(r *pki.Registry, e pki.Entry) (*pki.Registry, []pki.Entry, error) {
+			next, revoked, err := r.Add(e, *replace, time.Now())
+			if errors.Is(err, pki.ErrOwned) {
+				err = fmt.Errorf("%w; use --replace to revoke it", err)
+			}
+			return next, revoked, err
+		},
 	})
-}
-
-func issue(f *caFlags, out string, replace bool, create func(*pki.CA) (*pki.Identity, error)) error {
-	unlock, err := f.lock()
 	if err != nil {
 		return err
 	}
-	defer unlock()
-	if err := mustNotExist(out); err != nil {
-		return err
-	}
-	registry, err := pki.LoadRegistry(f.path(registryName))
-	if err != nil {
-		return err
-	}
-	sealed, err := pki.ReadSecret(f.path(sealedName), 1<<20)
-	if err != nil {
-		return err
-	}
-	pass, err := readPassphrase(f.passphraseFD, false)
-	if err != nil {
-		return err
-	}
-	ca, err := pki.OpenCA(sealed, pass)
-	if err != nil {
-		return err
-	}
-	id, err := create(ca)
-	if err != nil {
-		return err
-	}
-	entry, err := id.Entry()
-	if err != nil {
-		return err
-	}
-	next, revoked, err := registry.Add(entry, replace, time.Now())
-	if errors.Is(err, pki.ErrOwned) {
-		return fmt.Errorf("%w; use --replace to revoke it", err)
-	}
-	if err != nil {
-		return err
-	}
-	// The file first: an identity without an entry is useless, but an entry
-	// without its file could already have revoked the old identity.
-	if err := pki.WriteIdentity(out, id); err != nil {
-		return err
-	}
-	if err := pki.WriteRegistry(f.path(registryName), next); err != nil {
-		os.Remove(out)
-		return err
-	}
-
-	fmt.Printf("Wrote %s. It contains private keys: move it, do not copy it around.\n", out)
-	printIdentity(id)
+	owned := registry.Domains()
 	for _, old := range revoked {
 		fmt.Printf("\nRevoked the previous identity %s %s\n", old.Name, old.Serial)
 		for _, d := range old.Domains {
-			if !slices.Contains(id.Domains, d) {
+			if !slices.Contains(owned, d) {
 				fmt.Printf("  %s has no owner any more\n", d)
 			}
 		}
 	}
-	fmt.Printf("\nThe server accepts this only after registry generation %d is installed (okproxy ca export).\n", next.Generation)
+	fmt.Printf("\nThe server accepts this only after registry generation %d is installed (okproxy ca export).\n", registry.Generation)
 	return nil
+}
+
+// request holds what differs between the issue commands.
+type request struct {
+	check  func(*pki.Registry) error // runs before the passphrase is needed
+	create func(*pki.CA) (*pki.Identity, error)
+	add    func(*pki.Registry, pki.Entry) (*pki.Registry, []pki.Entry, error)
+}
+
+// issue creates an identity file and registers it. It returns the new registry
+// and the entries that were revoked.
+func issue(f *caFlags, out string, req request) (*pki.Registry, []pki.Entry, error) {
+	unlock, err := f.lock()
+	if err != nil {
+		return nil, nil, err
+	}
+	defer unlock()
+	registry, err := pki.LoadRegistry(f.path(registryName))
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := req.check(registry); err != nil {
+		return nil, nil, err
+	}
+	if err := mustNotExist(out); err != nil {
+		return nil, nil, fmt.Errorf("%w: choose another file with --out", err)
+	}
+	sealed, err := pki.ReadSecret(f.path(sealedName), 1<<20)
+	if err != nil {
+		return nil, nil, err
+	}
+	pass, err := readPassphrase(f.passphraseFD, false)
+	if err != nil {
+		return nil, nil, err
+	}
+	ca, err := pki.OpenCA(sealed, pass)
+	if err != nil {
+		return nil, nil, err
+	}
+	id, err := req.create(ca)
+	if err != nil {
+		return nil, nil, err
+	}
+	entry, err := id.Entry()
+	if err != nil {
+		return nil, nil, err
+	}
+	next, revoked, err := req.add(registry, entry)
+	if err != nil {
+		return nil, nil, err
+	}
+	// The file first: an identity without an entry is useless, but an entry
+	// without its file could already have revoked the old identity.
+	if err := pki.WriteIdentity(out, id); err != nil {
+		return nil, nil, err
+	}
+	if err := pki.WriteRegistry(f.path(registryName), next); err != nil {
+		os.Remove(out)
+		return nil, nil, err
+	}
+
+	fmt.Printf("Wrote %s. It contains private keys: move it, do not copy it around.\n", out)
+	printIdentity(id)
+	return next, revoked, nil
 }
 
 func caRevoke(args []string) error {
@@ -283,6 +411,10 @@ func caRevoke(args []string) error {
 	if err != nil {
 		return err
 	}
+	// Someone who finds the old serial in a stolen file means its keys.
+	if s, ok := registry.ValidServer(e.Pin()); ok && e.Revoked {
+		return fmt.Errorf("serial %s was renewed and its keys are still valid: revoke %s instead", e.Serial, s.Serial)
+	}
 	next, err := registry.Revoke(e.Serial)
 	if err != nil {
 		return err
@@ -292,7 +424,8 @@ func caRevoke(args []string) error {
 	}
 	fmt.Printf("Revoked %s %s %s\n", e.Role, e.Name, e.Serial)
 	if e.Role == pki.RoleServer {
-		fmt.Println("Clients do not see this. If the server file was stolen, read docs/pq-security.md.")
+		fmt.Println("New client files will not accept its keys. Existing files are not changed by this.")
+		printOutdated(next, e.Domains[0], "Until then they still accept the revoked keys")
 	} else {
 		fmt.Printf("This takes effect when registry generation %d is installed on the server (okproxy ca export).\n", next.Generation)
 	}
@@ -417,6 +550,9 @@ func printIdentity(id *pki.Identity) {
 	fmt.Printf("  %-13s %s\n", names, strings.Join(id.Domains, ", "))
 	if id.Server != "" {
 		fmt.Printf("  %-13s %s\n", "server", id.Server)
+		for _, p := range id.ServerPins {
+			fmt.Printf("  %-13s ML-DSA-87 %x\n  %-13s P-384     %x\n", "accepts keys", p.PQ, "", p.Classic)
+		}
 	}
 	expires := id.NotAfter.Format(time.RFC3339)
 	if time.Now().After(id.NotAfter) {
@@ -438,6 +574,14 @@ func printRegistry(r *pki.Registry) error {
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(w, "SERIAL\tROLE\tNAME\tSTATUS\tEXPIRES\tDOMAINS")
 	now := time.Now()
+	outdated := map[string]bool{}
+	for _, s := range r.Entries() {
+		if s.Role == pki.RoleServer {
+			for _, e := range r.Outdated(s.Domains[0], now) {
+				outdated[e.Serial] = true
+			}
+		}
+	}
 	for _, e := range r.Entries() {
 		status := "valid"
 		switch {
@@ -445,6 +589,8 @@ func printRegistry(r *pki.Registry) error {
 			status = "revoked"
 		case !e.Active(now):
 			status = "expired"
+		case outdated[e.Serial]:
+			status = "needs new file" // see Registry.Outdated
 		case !e.Active(now.Add(renewWarning)):
 			status = "renew soon"
 		}

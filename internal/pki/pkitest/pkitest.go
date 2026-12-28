@@ -9,13 +9,16 @@ import (
 	"github.com/okbrainhq/okproxy/internal/pki"
 )
 
-const year = 365 * 24 * time.Hour
+const (
+	year = 365 * 24 * time.Hour
+	host = "127.0.0.1"
+)
 
 // Kit is one CA with everything it issued. Files are in a t.TempDir().
 // Call its methods from the test goroutine only.
 type Kit struct {
 	CA           *pki.CA
-	Server       *pki.Identity // for host 127.0.0.1, listed in the registry
+	Server       *pki.Identity // for host 127.0.0.1, listed in the registry; clients pin its keys
 	ServerPath   string        // identity file of Server
 	Registry     *pki.Registry // current contents of RegistryPath
 	RegistryPath string
@@ -38,7 +41,7 @@ func New(t testing.TB) *Kit {
 	if k.CA, err = pki.NewCA("test", time.Now().Add(-2*year)); err != nil {
 		t.Fatal(err)
 	}
-	if k.Server, err = k.CA.IssueServer("127.0.0.1", time.Now()); err != nil {
+	if k.Server, err = k.CA.IssueServer(host, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	k.ServerPath = k.Write(k.Server)
@@ -46,9 +49,44 @@ func New(t testing.TB) *Kit {
 	return k
 }
 
+// Pins returns the server keys that new clients pin.
+func (k *Kit) Pins() []pki.ServerPin { return k.Registry.ServerPins(host, time.Now()) }
+
+// RenewServer gives Server new certificates for the same keys. Existing
+// clients accept it.
+func (k *Kit) RenewServer() {
+	k.t.Helper()
+	id, err := k.CA.RenewServer(k.Server, time.Now())
+	if err != nil {
+		k.t.Fatal(err)
+	}
+	k.add(id, false)
+	k.Server, k.ServerPath = id, k.Write(id)
+}
+
+// ReplaceServer gives Server new keys, which existing clients reject. With
+// keepOld the old identity stays valid too, and new clients accept both.
+func (k *Kit) ReplaceServer(keepOld bool) {
+	k.t.Helper()
+	id, err := k.CA.IssueServer(host, time.Now())
+	if err != nil {
+		k.t.Fatal(err)
+	}
+	if keepOld {
+		e, err := id.Entry()
+		if err != nil {
+			k.t.Fatal(err)
+		}
+		k.save(k.Registry.AddNextServer(e))
+	} else {
+		k.add(id, true)
+	}
+	k.Server, k.ServerPath = id, k.Write(id)
+}
+
 // Client issues an identity for one year and adds it to the registry file. It
 // fails the test if another client owns the name or a domain. For an identity
-// that the registry does not know, call k.CA.IssueClient instead.
+// that the registry does not know, call k.CA.IssueClient with k.Pins() instead.
 func (k *Kit) Client(name string, domains ...string) *pki.Identity {
 	k.t.Helper()
 	return k.issue(time.Now(), false, name, domains)
@@ -86,7 +124,7 @@ func (k *Kit) Write(id *pki.Identity) string {
 
 func (k *Kit) issue(now time.Time, replace bool, name string, domains []string) *pki.Identity {
 	k.t.Helper()
-	id, err := k.CA.IssueClient(name, k.ServerAddr, domains, now)
+	id, err := k.CA.IssueClient(name, k.ServerAddr, domains, k.Pins(), now)
 	if err != nil {
 		k.t.Fatal(err)
 	}

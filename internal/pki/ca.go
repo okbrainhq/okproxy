@@ -17,6 +17,7 @@ import (
 	"encoding/json/v2"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"maps"
 	"math/big"
 	"net"
@@ -66,8 +67,9 @@ func NewCA(name string, now time.Time) (*CA, error) {
 }
 
 // IssueClient creates an identity that may serve the given public domains
-// through the tunnel server at host:port.
-func (ca *CA) IssueClient(name, server string, domains []string, now time.Time) (*Identity, error) {
+// through the tunnel server at host:port. The client will accept only servers
+// with one of the pinned key pairs, see Registry.ServerPins.
+func (ca *CA) IssueClient(name, server string, domains []string, pins []ServerPin, now time.Time) (*Identity, error) {
 	if err := checkName(name); err != nil {
 		return nil, err
 	}
@@ -83,13 +85,41 @@ func (ca *CA) IssueClient(name, server string, domains []string, now time.Time) 
 		DNSNames:    domains,
 		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
 	}
-	return ca.issue(tmpl, net.JoinHostPort(host, port), now)
+	pq, classic, err := newKeys()
+	if err != nil {
+		return nil, err
+	}
+	return ca.issue(tmpl, pq, classic, net.JoinHostPort(host, port), pins, now)
 }
 
-// IssueServer creates the identity of a tunnel server. Each has exactly one
-// host name or IP address, which keeps the first TLS flight small.
+// IssueServer creates the identity of a tunnel server with new keys. Each has
+// exactly one host name or IP address, which keeps the first TLS flight small.
 func (ca *CA) IssueServer(host string, now time.Time) (*Identity, error) {
-	host, err := normalizeHost(host)
+	pq, classic, err := newKeys()
+	if err != nil {
+		return nil, err
+	}
+	return ca.issueServer(host, pq, classic, now)
+}
+
+// RenewServer creates new certificates for the keys of an existing server
+// identity, so clients that pinned them need no new file.
+func (ca *CA) RenewServer(current *Identity, now time.Time) (*Identity, error) {
+	// Also refuses client identities and those of another CA.
+	e, err := ca.Trust().VerifyPair(current.Pair.PQ.Leaf, current.Pair.Classic.Leaf, RoleServer, current.NotAfter)
+	if err != nil {
+		return nil, fmt.Errorf("not a server identity of this CA: %w", err)
+	}
+	pq, ok1 := current.Pair.PQ.PrivateKey.(crypto.Signer)
+	classic, ok2 := current.Pair.Classic.PrivateKey.(crypto.Signer)
+	if !ok1 || !ok2 {
+		return nil, errors.New("the server identity has no private keys")
+	}
+	return ca.issueServer(e.Domains[0], pq, classic, now)
+}
+
+func (ca *CA) issueServer(host string, pq, classic crypto.Signer, now time.Time) (*Identity, error) {
+	host, err := NormalizeHost(host)
 	if err != nil {
 		return nil, err
 	}
@@ -102,10 +132,10 @@ func (ca *CA) IssueServer(host string, now time.Time) (*Identity, error) {
 	} else {
 		tmpl.DNSNames = []string{host}
 	}
-	return ca.issue(tmpl, "", now)
+	return ca.issue(tmpl, pq, classic, "", nil, now)
 }
 
-func (ca *CA) issue(tmpl *x509.Certificate, server string, now time.Time) (*Identity, error) {
+func (ca *CA) issue(tmpl *x509.Certificate, pqKey, classicKey crypto.Signer, server string, pins []ServerPin, now time.Time) (*Identity, error) {
 	tmpl.SerialNumber = newSerial() // shared by both halves: it names the pair
 	tmpl.KeyUsage = x509.KeyUsageDigitalSignature
 	tmpl.BasicConstraintsValid = true
@@ -121,10 +151,7 @@ func (ca *CA) issue(tmpl *x509.Certificate, server string, now time.Time) (*Iden
 	if !tmpl.NotAfter.After(now) {
 		return nil, errors.New("the CA has expired: create a new one")
 	}
-	pqKey, classicKey, err := newKeys()
-	if err != nil {
-		return nil, err
-	}
+	var err error
 	p := &Pair{}
 	if p.PQ, err = sign(tmpl, ca.PQ.Leaf, pqKey, ca.PQ.PrivateKey.(crypto.Signer)); err != nil {
 		return nil, err
@@ -132,7 +159,7 @@ func (ca *CA) issue(tmpl *x509.Certificate, server string, now time.Time) (*Iden
 	if p.Classic, err = sign(tmpl, ca.Classic.Leaf, classicKey, ca.Classic.PrivateKey.(crypto.Signer)); err != nil {
 		return nil, err
 	}
-	return newIdentity(p, ca.Trust(), server)
+	return newIdentity(p, ca.Trust(), server, pins)
 }
 
 func newKeys() (pq, classic crypto.Signer, err error) {

@@ -14,6 +14,8 @@ version and `--legacy-dir` clients do not have these properties.
 | Downgrade to older algorithms | There is one protocol version, one key exchange and no fallback |
 | A client that claims another client's domain | The registry gives each domain one owner. The server uses the registry, not the client's claim |
 | Client certificates forged with a stolen CA key | The server accepts only keys listed in the registry |
+| Servers forged with a stolen CA key | A client accepts only the server keys that are pinned in its identity file |
+| A stolen server file | Replace the server keys and give every client a new file. A client with the new file rejects the old server |
 | A stolen client file | Revoke it. Live sessions end within 5 seconds after the new registry is installed |
 
 ## What is not protected
@@ -29,10 +31,12 @@ version and `--legacy-dir` clients do not have these properties.
 - **Stolen identity files.** `*.okproxy` holds both private keys, unencrypted,
   because the service has to start on its own. Having two algorithms does not
   help here. Only file permissions and revocation do.
-- **Server revocation.** Clients have no registry. They accept every
-  certificate from their CA for the server's host name until it expires, at
-  most 365 days. So revoking a server identity does not stop a thief. See
-  "If something is stolen".
+- **Clients that still have an old file.** Clients have no registry, so
+  revoking a server identity does not reach them. What protects a client is
+  its own file: until it gets a new one, it accepts the server keys that were
+  valid when the file was issued. A thief with the old server file can use it
+  against such a client until that certificate expires, at most 365 days, or
+  longer with a stolen CA key as well. See "If something is stolen".
 - **Metadata.** An observer sees addresses, times and sizes. A server learns
   the client's certificate, with its domains, during the handshake.
 
@@ -51,6 +55,11 @@ the second authentication: each side signs a value that is unique to the TLS
 session, its role, and both ML-DSA certificates. The code is in
 `internal/dualauth`. It has not had an independent audit.
 
+A client file also holds the SHA-384 hashes of the server's two public keys,
+or of two such pairs during a planned key change. The client compares the
+ML-DSA key before it sends its own certificate, and both keys together before
+it uses the connection. This comes on top of the certificate checks.
+
 Go picks the TLS cipher and may choose AES-128-GCM. That is sound, but it
 means that this is not strict CNSA 2.0, which asks for AES-256.
 
@@ -68,8 +77,8 @@ means that this is not strict CNSA 2.0, which asks for AES-256.
 - Identity files must have mode 0600 and belong to the user that runs okproxy.
   The program refuses them otherwise.
 - Move an identity file over a trusted channel such as `scp`, then delete the
-  original. It also tells the client which CA to trust, so compare the CA
-  fingerprints with `okproxy ca inspect FILE`.
+  original. It also tells the client which CA and which server keys to trust,
+  so compare them with `okproxy ca inspect FILE`.
 - The CA lasts 5 years, identities 365 days. Renewal is manual. `ca list`
   marks identities with less than 30 days left.
 
@@ -86,6 +95,30 @@ server refuses a registry that is damaged or older than its own and keeps the
 last good one. After a restart it cannot know that a file is old, so never
 restore an old registry.
 
+**Renewing the server.** Clients pin its keys, not its certificates, so keep the
+keys. Copy the current `server.okproxy` from the server to the CA computer, then:
+
+```
+okproxy ca issue-server --host tunnel.example.com --renew --current server.okproxy
+```
+
+Install `server-renewed.okproxy` as the server's file, restart the server and
+delete the other copies. Clients need nothing. In `ca list` the previous
+certificate is marked as revoked. That does not affect the keys.
+
+**Changing the server keys as planned.**
+
+1. `okproxy ca issue-server --host tunnel.example.com --replace --keep-old --out next.okproxy`.
+   It lists the clients that need a new file.
+2. Issue and install a new file for each of them. These files accept the current
+   and the next server keys. `ca list` shows which clients still need one.
+3. Install `next.okproxy` on the server and restart it. Delete the old file.
+4. `okproxy ca revoke OLD-SERIAL`. Files issued from now on accept only the new
+   keys. `ca list` marks the clients that still accept the old ones. If nobody
+   else had the old file, that can wait until they are renewed anyway.
+
+Do not use `--keep-old` if the old keys may be stolen.
+
 **Renewing a client.** Issue with `--replace`, which revokes the old identity in
 the same registry. Bring the new file to the client first. Then install the
 registry, which disconnects the old identity, and switch the client over. If
@@ -95,10 +128,12 @@ on its own.
 ## If something is stolen
 
 - **Client file:** `ca revoke`, export, install. Then issue a new one.
-- **Server file:** make the stolen host name worthless. Issue a server identity
-  for a **new host name** and new client identities with that `--server`, or
-  start over with a new CA. A new client file for the same host name and CA
-  does not help.
-- **CA file and passphrase:** create a new CA and issue everything again. Until
-  then the thief can impersonate the server to clients, but cannot connect to
-  the server as a client.
+- **Server file:** `ca issue-server --host HOST --replace`. This revokes the old
+  keys, makes new ones and lists the clients that need a new file. Install the
+  new server file, then issue every listed client again. The tunnel is down for
+  a client until it has its new file, and only then is it safe from the thief.
+- **CA file and passphrase:** the thief cannot connect as a client, because the
+  registry does not list the forged keys, and cannot impersonate the server,
+  because clients do not pin them. Still create a new CA and issue everything
+  again: one of the two protections is gone on each side. If the server file
+  was stolen too, treat it as urgent.

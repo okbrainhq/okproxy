@@ -44,9 +44,17 @@ var shared = sync.OnceValue(func() *world {
 	now := time.Now()
 	w := &world{now: now, ca: must(NewCA("okproxy", now)), evil: must(NewCA("okproxy", now))}
 	w.server = must(w.ca.IssueServer("tunnel.example.test", now))
-	w.client = must(w.ca.IssueClient("p0", "tunnel.example.test:9443", []string{"b.example.test", "A.example.test."}, now))
+	w.client = must(w.ca.IssueClient("p0", "tunnel.example.test:9443", []string{"b.example.test", "A.example.test."}, pinsOf(w.server), now))
 	return w
 })
+
+func pinsOf(servers ...*Identity) []ServerPin {
+	var out []ServerPin
+	for _, id := range servers {
+		out = append(out, must(id.Entry()).Pin())
+	}
+	return out
+}
 
 func wantErr(t *testing.T, what string, err error, part string) {
 	t.Helper()
@@ -97,10 +105,11 @@ func TestIssue(t *testing.T) {
 	w := shared()
 	c, s := w.client, w.server
 	if c.Name != "p0" || c.Server != "tunnel.example.test:9443" || !slices.Equal(c.Domains, []string{"a.example.test", "b.example.test"}) ||
-		c.Serial != SerialHex(c.Pair.Classic.Leaf) || len(c.Serial) != 32 {
+		c.Serial != SerialHex(c.Pair.Classic.Leaf) || len(c.Serial) != 32 ||
+		len(c.ServerPins) != 1 || c.ServerPins[0] != (ServerPin{KeyHash(s.Pair.PQ.Leaf), KeyHash(s.Pair.Classic.Leaf)}) {
 		t.Fatalf("client %+v", c)
 	}
-	if s.Server != "" || !slices.Equal(s.Domains, []string{"tunnel.example.test"}) {
+	if s.Server != "" || s.ServerPins != nil || !slices.Equal(s.Domains, []string{"tunnel.example.test"}) {
 		t.Fatalf("server %+v", s)
 	}
 	if d := c.NotAfter.Sub(w.now); d < 364*24*time.Hour || d > 366*24*time.Hour {
@@ -133,14 +142,36 @@ func TestIssue(t *testing.T) {
 		"duplicate": {"a", "t.example.test:1", []string{"x.test", "X.test."}}, "too many": {"a", "t.example.test:1", many},
 		"IP as domain": {"a", "t.example.test:1", []string{"10.0.0.1"}},
 	} {
-		if _, err := w.ca.IssueClient(tc.name, tc.server, tc.domains, w.now); err == nil {
+		if _, err := w.ca.IssueClient(tc.name, tc.server, tc.domains, pinsOf(w.server), w.now); err == nil {
 			t.Errorf("%s accepted", name)
 		}
 	}
+	_, err = w.ca.IssueClient("a", "t.example.test:1", many[:1], nil, w.now)
+	wantErr(t, "client without pins", err, "pinned keys")
 	for _, h := range []string{"", "localhost", "t.example.test:9443", "*.example.test"} {
 		if _, err := w.ca.IssueServer(h, w.now); err == nil {
 			t.Errorf("host %q accepted", h)
 		}
+	}
+}
+
+func TestRenewServer(t *testing.T) {
+	w := shared()
+	later := w.now.Add(300 * 24 * time.Hour)
+	next := must(w.ca.RenewServer(w.server, later))
+	if next.Serial == w.server.Serial || !next.NotAfter.After(w.server.NotAfter) || !slices.Equal(next.Domains, w.server.Domains) {
+		t.Fatalf("renewed %+v", next)
+	}
+	if !slices.Equal(pinsOf(next), pinsOf(w.server)) {
+		t.Fatal("the keys changed")
+	}
+	// It is a complete identity, also when the old one has expired already.
+	must(ParseIdentity(must(encodeIdentity(next))))
+	must(w.ca.RenewServer(w.server, w.server.NotAfter.Add(time.Hour)))
+
+	for name, id := range map[string]*Identity{"client": w.client, "other CA": must(w.evil.IssueServer("tunnel.example.test", w.now))} {
+		_, err := w.ca.RenewServer(id, w.now)
+		wantErr(t, name, err, "not a server identity of this CA")
 	}
 }
 
@@ -284,7 +315,9 @@ func TestNewTrust(t *testing.T) {
 func TestIdentityRoundTrip(t *testing.T) {
 	w := shared()
 	expired := must(must(NewCA("old", w.now.AddDate(-2, 0, 0))).IssueServer("10.1.2.3", w.now.AddDate(-1, -6, 0)))
-	for _, id := range []*Identity{w.client, w.server, expired} {
+	next := must(w.ca.IssueServer("tunnel.example.test", w.now))
+	twoPins := must(w.ca.IssueClient("p0", "tunnel.example.test:9443", []string{"a.example.test"}, pinsOf(w.server, next), w.now))
+	for _, id := range []*Identity{w.client, w.server, expired, twoPins} {
 		path := filepath.Join(t.TempDir(), "x.okproxy")
 		if err := WriteIdentity(path, id); err != nil {
 			t.Fatal(err)
@@ -294,14 +327,14 @@ func TestIdentityRoundTrip(t *testing.T) {
 		}
 		got := must(LoadIdentity(path))
 		if got.Name != id.Name || got.Serial != id.Serial || got.Server != id.Server || !slices.Equal(got.Domains, id.Domains) ||
-			!got.NotAfter.Equal(id.NotAfter) || !got.Trust.PQRoot.Equal(id.Trust.PQRoot) || !got.Trust.ClassicRoot.Equal(id.Trust.ClassicRoot) {
+			!got.NotAfter.Equal(id.NotAfter) || !slices.Equal(got.ServerPins, id.ServerPins) || !got.Trust.PQRoot.Equal(id.Trust.PQRoot) || !got.Trust.ClassicRoot.Equal(id.Trust.ClassicRoot) {
 			t.Fatalf("got %+v, want %+v", got, id)
 		}
 		if !bytes.Equal(must(encodeIdentity(got)), must(os.ReadFile(path))) {
 			t.Fatal("encoding is not stable")
 		}
 		a, b := must(id.Entry()), must(got.Entry())
-		if a.PQKeyHash != b.PQKeyHash || a.ClassicKeyHash != b.ClassicKeyHash || a.PQKeyHash == a.ClassicKeyHash {
+		if a.Pin() != b.Pin() || a.PQKeyHash == a.ClassicKeyHash || !slices.Equal(b.ServerPins, id.ServerPins) {
 			t.Fatal("key hashes")
 		}
 	}
@@ -314,7 +347,7 @@ func TestIdentityRoundTrip(t *testing.T) {
 
 // identityWith returns an edited identity file.
 func identityWith(id *Identity, edit func(*identityFile)) []byte {
-	f := identityFile{1, id.Server, must(encodeHalf(id.Pair.PQ)), must(encodeHalf(id.Pair.Classic)), id.Trust.PQRoot.Raw, id.Trust.ClassicRoot.Raw}
+	f := identityFile{1, id.Server, encodePins(id.ServerPins), must(encodeHalf(id.Pair.PQ)), must(encodeHalf(id.Pair.Classic)), id.Trust.PQRoot.Raw, id.Trust.ClassicRoot.Raw}
 	edit(&f)
 	return must(json.Marshal(f))
 }
@@ -322,15 +355,19 @@ func identityWith(id *Identity, edit func(*identityFile)) []byte {
 func TestParseIdentityRejects(t *testing.T) {
 	w := shared()
 	good := must(encodeIdentity(w.client))
-	other := must(w.ca.IssueClient("p1", "t.example.test:1", []string{"p1.example.test"}, w.now))
-	reissued := must(w.ca.IssueClient("p0", "t.example.test:1", w.client.Domains, w.now))
+	other := must(w.ca.IssueClient("p1", "t.example.test:1", []string{"p1.example.test"}, pinsOf(w.server), w.now))
+	reissued := must(w.ca.IssueClient("p0", "t.example.test:1", w.client.Domains, pinsOf(w.server), w.now))
 	rename := func(old, new string) []byte { return bytes.Replace(good, []byte(old), []byte(new), 1) }
 	edit := func(e func(*identityFile)) []byte { return identityWith(w.client, e) }
 	leafOf := func(p *Pair) func(*identityFile) {
 		return func(f *identityFile) { f.PQ, f.Classic = must(encodeHalf(p.PQ)), must(encodeHalf(p.Classic)) }
 	}
-	if _, err := ParseIdentity(edit(func(*identityFile) {})); err != nil {
-		t.Fatal("control failed:", err)
+	pin := func(pq, classic string) pinFile { return pinFile{strings.Repeat(pq, 96), strings.Repeat(classic, 96)} }
+	for _, data := range [][]byte{edit(func(*identityFile) {}), identityWith(w.server, func(*identityFile) {}),
+		edit(func(f *identityFile) { f.ServerKeys = append(f.ServerKeys, pin("a", "b")) })} {
+		if _, err := ParseIdentity(data); err != nil {
+			t.Fatal("control failed:", err)
+		}
 	}
 	cases := map[string][]byte{
 		"empty":            nil,
@@ -368,7 +405,22 @@ func TestParseIdentityRejects(t *testing.T) {
 			f.PQ, f.Classic = must(encodeHalf(w.ca.PQ)), must(encodeHalf(w.ca.Classic))
 		}),
 		"server pair with an address": edit(leafOf(w.server.Pair)),
-		"CA flag":                     edit(leafOf(w.bothHalves(w.client, func(c *x509.Certificate) { c.IsCA = true }))),
+		"no pins":                     edit(func(f *identityFile) { f.ServerKeys = nil }),
+		"pins missing":                bytes.Replace(good, []byte(`"serverKeys"`), []byte(`"serverkeys"`), 1),
+		"three pins":                  edit(func(f *identityFile) { f.ServerKeys = append(f.ServerKeys, pin("a", "b"), pin("c", "d")) }),
+		"same pin twice":              edit(func(f *identityFile) { f.ServerKeys = append(f.ServerKeys, f.ServerKeys[0]) }),
+		"pins share the ML-DSA key":   edit(func(f *identityFile) { f.ServerKeys = []pinFile{pin("a", "b"), pin("a", "c")} }),
+		"pins share the P-384 key":    edit(func(f *identityFile) { f.ServerKeys = []pinFile{pin("a", "c"), pin("b", "c")} }),
+		"zero ML-DSA pin":             edit(func(f *identityFile) { f.ServerKeys[0].PQ = pin("0", "0").PQ }),
+		"zero P-384 pin":              edit(func(f *identityFile) { f.ServerKeys[0].Classic = pin("0", "0").PQ }),
+		"half a pin":                  edit(func(f *identityFile) { f.ServerKeys[0].Classic = "" }),
+		"short pin":                   edit(func(f *identityFile) { f.ServerKeys[0].PQ = f.ServerKeys[0].PQ[2:] }),
+		"long pin":                    edit(func(f *identityFile) { f.ServerKeys[0].PQ += "00" }),
+		"pin is not hex":              edit(func(f *identityFile) { f.ServerKeys[0].PQ = pin("x", "0").PQ }),
+		"server with pins": identityWith(w.server, func(f *identityFile) {
+			f.ServerKeys = encodePins(w.client.ServerPins)
+		}),
+		"CA flag": edit(leafOf(w.bothHalves(w.client, func(c *x509.Certificate) { c.IsCA = true }))),
 		"both roles": edit(leafOf(w.bothHalves(w.client, func(c *x509.Certificate) {
 			c.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth}
 		}))),
@@ -555,7 +607,8 @@ func FuzzParseIdentity(f *testing.F) {
 	f.Add(must(encodeIdentity(w.client)))
 	f.Add(must(encodeIdentity(w.server)))
 	f.Add(identityWith(w.client, func(f *identityFile) { f.PQ, f.Classic = f.Classic, f.PQ }))
-	f.Add([]byte(`{"okproxyIdentity":1,"server":"","pq":{"cert":"","key":""},"classic":null,"pqRoot":"","classicRoot":""}`))
+	f.Add(identityWith(w.client, func(f *identityFile) { f.ServerKeys = append(f.ServerKeys, f.ServerKeys[0]) }))
+	f.Add([]byte(`{"okproxyIdentity":1,"server":"","serverKeys":[],"pq":{"cert":"","key":""},"classic":null,"pqRoot":"","classicRoot":""}`))
 	f.Fuzz(func(t *testing.T, data []byte) {
 		id, err := ParseIdentity(data)
 		if err != nil {
@@ -564,8 +617,11 @@ func FuzzParseIdentity(f *testing.F) {
 			}
 			return
 		}
+		if (id.Server == "") != (len(id.ServerPins) == 0) {
+			t.Fatal("accepted a client without pins or a server with pins")
+		}
 		again, err := ParseIdentity(must(encodeIdentity(id)))
-		if err != nil || again.Serial != id.Serial || again.Server != id.Server {
+		if err != nil || again.Serial != id.Serial || again.Server != id.Server || !slices.Equal(again.ServerPins, id.ServerPins) {
 			t.Fatal("accepted an identity that does not survive a round trip:", err)
 		}
 	})

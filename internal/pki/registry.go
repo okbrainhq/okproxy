@@ -2,7 +2,6 @@ package pki
 
 import (
 	"bytes"
-	"encoding/hex"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -18,6 +17,9 @@ const maxRegistrySize = 8 << 20
 // ErrOwned means that another active client has the name or one of the domains.
 var ErrOwned = errors.New("already has this name or one of these domains")
 
+// ErrServerExists means that the host has a server identity that is not revoked.
+var ErrServerExists = errors.New("already has a server identity")
+
 // Entry describes one issued identity. It contains no secrets.
 type Entry struct {
 	Serial, Name, Role        string
@@ -25,7 +27,11 @@ type Entry struct {
 	PQKeyHash, ClassicKeyHash [48]byte // SHA-384 of SubjectPublicKeyInfo
 	NotAfter                  time.Time
 	Revoked                   bool
+	ServerPins                []ServerPin // client: the server keys in its identity file
 }
+
+// Pin returns the keys of a server entry in the form that clients pin.
+func (e Entry) Pin() ServerPin { return ServerPin{e.PQKeyHash, e.ClassicKeyHash} }
 
 // Active reports whether the entry is neither revoked nor expired.
 func (e Entry) Active(now time.Time) bool { return !e.Revoked && now.Before(e.NotAfter) }
@@ -47,7 +53,7 @@ func (e Entry) check() error {
 	case len(e.Domains) != 1:
 		return errors.New("a server needs exactly one host name or address")
 	default:
-		if h, err := normalizeHost(e.Domains[0]); err != nil || h != e.Domains[0] {
+		if h, err := NormalizeHost(e.Domains[0]); err != nil || h != e.Domains[0] {
 			return fmt.Errorf("host %q is not in normal form", e.Domains[0])
 		}
 	}
@@ -78,15 +84,33 @@ func newRegistry(generation uint64, entries []Entry) (*Registry, error) {
 		return nil, errors.New("generation must be positive")
 	}
 	r := &Registry{Generation: generation, entries: entries, bySerial: map[string]int{}, byDomain: map[string]int{}}
+	hosts, serverKeys := map[string]int{}, map[[48]byte]bool{} // of servers that are not revoked
 	for i, e := range entries {
-		if err := e.check(); err != nil {
+		err := e.check()
+		if err == nil {
+			err = checkPins(e.Role, e.ServerPins)
+		}
+		if err != nil {
 			return nil, fmt.Errorf("entry %d: %w", i+1, err)
 		}
 		if _, dup := r.bySerial[e.Serial]; dup {
 			return nil, fmt.Errorf("serial %s is listed twice", e.Serial)
 		}
 		r.bySerial[e.Serial] = i
-		if e.Revoked || e.Role != RoleClient {
+		if e.Revoked {
+			continue
+		}
+		if e.Role == RoleServer {
+			// One entry for each key pair, so that revoking it is enough to
+			// withdraw the keys, and never more for a host than a client can pin.
+			if serverKeys[e.PQKeyHash] || serverKeys[e.ClassicKeyHash] {
+				return nil, fmt.Errorf("entry %d: another valid server has the same key", i+1)
+			}
+			serverKeys[e.PQKeyHash], serverKeys[e.ClassicKeyHash] = true, true
+			host := e.Domains[0]
+			if hosts[host]++; hosts[host] > maxServerPins {
+				return nil, fmt.Errorf("host %s would have more than %d valid server identities: revoke the oldest first", host, maxServerPins)
+			}
 			continue
 		}
 		// Expired owners count too. The rule then does not depend on the
@@ -103,7 +127,7 @@ func newRegistry(generation uint64, entries []Entry) (*Registry, error) {
 
 func (r *Registry) entry(i int) Entry {
 	e := r.entries[i]
-	e.Domains = slices.Clone(e.Domains)
+	e.Domains, e.ServerPins = slices.Clone(e.Domains), slices.Clone(e.ServerPins)
 	return e
 }
 
@@ -147,29 +171,135 @@ func (r *Registry) Entries() []Entry {
 	return out
 }
 
-// Add registers a new identity. A client name and a domain have at most one
-// owner: if e takes over either from an active entry, that is ErrOwned unless
-// replace is set. The old entries are revoked in the same step and returned.
+// Add registers a new identity. The entries it takes over from are revoked in
+// the same step and returned.
 //
-// Names are exclusive because a client locks its identity by name: two
-// identities with one name could not run on the same machine.
+// A client name and a domain have at most one owner: if e takes over either
+// from an active entry, that is ErrOwned unless replace is set. Names are
+// exclusive because a client locks its identity by name: two identities with
+// one name could not run on the same machine.
+//
+// A server with the keys of a valid entry is its renewal. Other keys for a host
+// that has a server are ErrServerExists unless replace is set, also when that
+// server is expired: its clients would reject the new keys, so nobody should
+// change them by accident. See AddNextServer for a planned change.
 func (r *Registry) Add(e Entry, replace bool, now time.Time) (*Registry, []Entry, error) {
 	entries := r.Entries()
+	renewal := false
+	if e.Role == RoleServer {
+		_, renewal = r.ValidServer(e.Pin())
+		if !renewal && r.knownServer(e.Pin()) {
+			return nil, nil, errors.New("these server keys were revoked")
+		}
+	}
 	var revoked []Entry
 	for i := range entries {
 		old := &entries[i]
-		if e.Role != RoleClient || old.Role != RoleClient || old.Revoked || !overlap(*old, e) {
+		switch {
+		case old.Revoked || old.Role != e.Role:
 			continue
-		}
-		if old.Active(now) && !replace {
-			return nil, nil, fmt.Errorf("client %s (%s, serial %s) %w", old.Name, strings.Join(old.Domains, ", "), old.Serial, ErrOwned)
+		case e.Role == RoleServer:
+			if !slices.Equal(old.Domains, e.Domains) || renewal && old.Pin() != e.Pin() {
+				continue
+			}
+			if !renewal && !replace {
+				return nil, nil, fmt.Errorf("host %s (serial %s) %w", old.Domains[0], old.Serial, ErrServerExists)
+			}
+		default:
+			if !overlap(*old, e) {
+				continue
+			}
+			if old.Active(now) && !replace {
+				return nil, nil, fmt.Errorf("client %s (%s, serial %s) %w", old.Name, strings.Join(old.Domains, ", "), old.Serial, ErrOwned)
+			}
 		}
 		old.Revoked = true
 		revoked = append(revoked, *old)
 	}
-	e.Domains = slices.Clone(e.Domains)
-	next, err := newRegistry(r.Generation+1, append(entries, e))
+	next, err := r.with(entries, e)
 	return next, revoked, err
+}
+
+// AddNextServer registers a server with new keys and keeps the current one.
+// Clients issued from now on pin both, until one of them is revoked.
+func (r *Registry) AddNextServer(e Entry) (*Registry, error) {
+	if e.Role != RoleServer || r.knownServer(e.Pin()) {
+		return nil, errors.New("not a server with new keys")
+	}
+	return r.with(r.Entries(), e)
+}
+
+func (r *Registry) with(entries []Entry, e Entry) (*Registry, error) {
+	e.Domains, e.ServerPins = slices.Clone(e.Domains), slices.Clone(e.ServerPins)
+	return newRegistry(r.Generation+1, append(entries, e))
+}
+
+func (r *Registry) knownServer(p ServerPin) bool {
+	return slices.ContainsFunc(r.entries, func(e Entry) bool { return e.Role == RoleServer && e.Pin() == p })
+}
+
+// ValidServer returns the one server entry with these keys that is not revoked.
+// It may be expired: then its keys can still be renewed.
+func (r *Registry) ValidServer(p ServerPin) (Entry, bool) {
+	i := slices.IndexFunc(r.entries, func(e Entry) bool { return e.Role == RoleServer && !e.Revoked && e.Pin() == p })
+	if i < 0 {
+		return Entry{}, false
+	}
+	return r.entry(i), true
+}
+
+// ValidServers counts the server entries of a normalized host that are not
+// revoked. They may be expired.
+func (r *Registry) ValidServers(host string) int {
+	n := 0
+	for _, e := range r.entries {
+		if e.Role == RoleServer && !e.Revoked && e.Domains[0] == host {
+			n++
+		}
+	}
+	return n
+}
+
+// ServerPins returns the keys of the active servers of a normalized host, in
+// the order of issuance. New clients pin exactly these.
+func (r *Registry) ServerPins(host string, now time.Time) []ServerPin {
+	var out []ServerPin
+	for _, e := range r.entries {
+		if e.Role == RoleServer && e.Domains[0] == host && e.Active(now) {
+			out = append(out, e.Pin())
+		}
+	}
+	return out
+}
+
+// Outdated returns the active clients of a server host that need a new identity
+// file: they do not accept all its current keys, or still accept revoked ones.
+func (r *Registry) Outdated(host string, now time.Time) []Entry {
+	keys := map[ServerPin]bool{} // all that the host ever had; true if not revoked
+	for _, e := range r.entries {
+		if e.Role == RoleServer && e.Domains[0] == host {
+			keys[e.Pin()] = keys[e.Pin()] || !e.Revoked
+		}
+	}
+	current := r.ServerPins(host, now)
+	var out []Entry
+	for i, e := range r.entries {
+		if e.Role != RoleClient || !e.Active(now) {
+			continue
+		}
+		ours, outdated := false, false
+		for _, p := range e.ServerPins {
+			valid, known := keys[p]
+			ours, outdated = ours || known, outdated || known && !valid
+		}
+		for _, p := range current {
+			outdated = outdated || !slices.Contains(e.ServerPins, p)
+		}
+		if ours && outdated {
+			out = append(out, r.entry(i))
+		}
+	}
+	return out
 }
 
 func overlap(a, b Entry) bool {
@@ -198,14 +328,14 @@ type registryFile struct {
 
 // Status is a word, not a flag, so that a missing field cannot mean "not revoked".
 type entryFile struct {
-	Serial         string    `json:"serial"`
-	Name           string    `json:"name"`
-	Role           string    `json:"role"`
-	Status         string    `json:"status"` // valid | revoked
-	Domains        []string  `json:"domains"`
-	NotAfter       time.Time `json:"notAfter"`
-	PQKeyHash      string    `json:"pqKeySHA384"`
-	ClassicKeyHash string    `json:"classicKeySHA384"`
+	Serial     string    `json:"serial"`
+	Name       string    `json:"name"`
+	Role       string    `json:"role"`
+	Status     string    `json:"status"` // valid | revoked
+	Domains    []string  `json:"domains"`
+	NotAfter   time.Time `json:"notAfter"`
+	pinFile              // the keys of this identity
+	ServerKeys []pinFile `json:"serverKeys"`
 }
 
 // Encode returns the file contents. The same registry always gives the same bytes.
@@ -217,7 +347,7 @@ func (r *Registry) Encode() ([]byte, error) {
 			status = "revoked"
 		}
 		f.Entries = append(f.Entries, entryFile{e.Serial, e.Name, e.Role, status, e.Domains, e.NotAfter.UTC(),
-			hex.EncodeToString(e.PQKeyHash[:]), hex.EncodeToString(e.ClassicKeyHash[:])})
+			encodePins([]ServerPin{e.Pin()})[0], encodePins(e.ServerPins)})
 	}
 	return encodeFile(f)
 }
@@ -240,17 +370,16 @@ func ParseRegistry(data []byte) (*Registry, error) {
 		if e.Status != "valid" && e.Status != "revoked" {
 			return nil, fmt.Errorf("entry %d: bad status %q", i+1, e.Status)
 		}
-		entries[i] = Entry{Serial: e.Serial, Name: e.Name, Role: e.Role, Domains: e.Domains, NotAfter: e.NotAfter, Revoked: e.Status == "revoked"}
-		for _, h := range []struct {
-			out *[48]byte
-			hex string
-		}{{&entries[i].PQKeyHash, e.PQKeyHash}, {&entries[i].ClassicKeyHash, e.ClassicKeyHash}} {
-			b, err := hex.DecodeString(h.hex)
-			if err != nil || len(b) != len(h.out) {
-				return nil, fmt.Errorf("entry %d: bad key hash", i+1)
-			}
-			copy(h.out[:], b)
+		own, err := e.pinFile.decode()
+		if err != nil {
+			return nil, fmt.Errorf("entry %d: %w", i+1, err)
 		}
+		pins, err := decodePins(e.ServerKeys)
+		if err != nil {
+			return nil, fmt.Errorf("entry %d: %w", i+1, err)
+		}
+		entries[i] = Entry{Serial: e.Serial, Name: e.Name, Role: e.Role, Domains: e.Domains, NotAfter: e.NotAfter,
+			PQKeyHash: own.PQ, ClassicKeyHash: own.Classic, Revoked: e.Status == "revoked", ServerPins: pins}
 	}
 	return newRegistry(f.Generation, entries)
 }

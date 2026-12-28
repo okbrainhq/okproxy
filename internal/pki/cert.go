@@ -80,7 +80,7 @@ func isP384(c *x509.Certificate) bool {
 // own files and for peers, so both follow the same rules. The returned entry
 // describes the identity.
 //
-// It does not check possession of a key, revocation or a host name.
+// It does not check possession of a key, revocation, pins or a host name.
 func (t *Trust) VerifyPair(pq, classic *x509.Certificate, role string, at time.Time) (Entry, error) {
 	if !IsMLDSA87(pq) {
 		return Entry{}, errors.New("not an ML-DSA-87 certificate")
