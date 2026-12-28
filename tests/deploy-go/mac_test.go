@@ -104,7 +104,7 @@ func TestMacMain(t *testing.T) {
 	s.contains(s.ok(macScript, "status"), "Installed: the new app", "answers 302", "RESULT: ok")
 
 	// An update keeps the settings and the identity.
-	s.write(s.home+"/.okproxy/settings.json", "changed by the owner")
+	s.write(s.home+"/.okproxy/settings.json", `{"target":"devbox2.local:3000","autostart":true,"note":"changed by the owner"}`)
 	s.must(os.RemoveAll(s.local + "/OkProxy Client.app"))
 	s.app(s.local+"/OkProxy Client.app", "OkProxyClient", "v2")
 	s.ok(macScript, "main", "--app", s.local+"/OkProxy Client.app", "--url", "https://main.example.com/", "--without-canary")
