@@ -103,8 +103,9 @@ macos/scripts/test.sh         # on a Mac
 npm test                      # the Node version
 ```
 
-Without `node` and `openssl` the tests with old Node clients are skipped. Tests need no root, use only
-loopback and temporary directories, and never touch an installed okproxy.
+Without `node` and `openssl` the tests with old Node clients are skipped. The tests
+need no root, stay on this machine, write only to temporary directories, and never
+touch an installed okproxy.
 
 | Directory | |
 |---|---|

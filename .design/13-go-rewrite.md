@@ -68,15 +68,16 @@ Medians of three runs:
 - *Go / Node* is the state in the middle of the move.
 - Node varies a lot with 32 requests at a time, depending on how the delayed ACKs
   fall. One earlier run had 370/s.
-- Go is faster because it uses several CPUs, not because it needs less: a small
-  request costs more CPU time than with Node. Why was not examined. At the few
-  requests per second of a private tunnel it does not matter.
+- With many requests, Go is faster because it uses several CPUs, not because it needs
+  less: a small request costs more CPU time than with Node. Why was not examined. At
+  the few requests per second of a private tunnel it does not matter.
 - Loopback hides the network. Over the internet its bandwidth and delay decide. The
   40 ms of Node come on top of them.
 
 Method: `OKPROXY_BENCH=1 go test -count=1 -v -run TestCompareWithNode ./tests/go` on
 an otherwise idle machine. It takes 40 seconds. Small requests are `GET /hello` with
-an answer of 5 bytes, for 3 s with one browser connection and up to 6 s with 32.
+an answer of 5 bytes, for 3 s with one browser connection and up to 6 s with 32,
+and never so many that the limit of a session is reached.
 The download is the median of five. Memory is RSS from `/proc`, CPU time is the sum
 of server and client.
 
