@@ -305,6 +305,7 @@ func TestCreditIsEnforced(t *testing.T) {
 	for i := range 5 {
 		raw[0].Send(frame(data, uint32(i+2), string(pattern(1<<20))))
 	}
+	<-st.Done() // reading earlier would make room, and that is fine
 	wantAborted(t, st, "flow-buffer-limit")
 	wantAlive(t, s)
 }
