@@ -359,8 +359,11 @@ func (a *App) importLegacy(l legacySettings) error {
 			}
 			*s = try
 		}
-		if l.Server != "localhost:9443" { // the old default, which never worked by itself
-			keep("server", func(s *Settings) { s.Server = l.Server })
+		// Never copy a legacy server host: the fresh .okproxy identity supplies
+		// the server address, so importing old preferences cannot silently
+		// redirect the client back to an old server.
+		if strings.TrimSpace(l.Server) != "" {
+			a.log.Info("ignored legacy server host so the identity file sets the server")
 		}
 		keep("target", func(s *Settings) { s.Target = l.Target })
 		keep("domains", func(s *Settings) { s.Domains = l.Domains })
@@ -380,7 +383,7 @@ func (a *App) importIdentity(data []byte) (*identityView, error) {
 		return nil, &userError{"This is the identity of a server. Import the file that was made for this client.", "identity"}
 	}
 	if !id.NotAfter.After(time.Now()) {
-		return nil, &userError{"This identity expired on " + id.NotAfter.UTC().Format("2 January 2006") + ". Ask for a new one.", "identity"}
+		return nil, &userError{"This identity expired at " + id.NotAfter.UTC().Format("2006-01-02 15:04:05 UTC") + ". Ask for a new one.", "identity"}
 	}
 	if err := a.begin(); err != nil {
 		return nil, err
@@ -392,7 +395,7 @@ func (a *App) importIdentity(data []byte) (*identityView, error) {
 	a.mu.Lock()
 	a.identity, a.identityError = id, ""
 	a.mu.Unlock()
-	a.log.Info("identity imported", "name", id.Name, "serial", id.Serial, "expires", id.NotAfter.UTC().Format(time.DateOnly))
+	a.log.Info("identity imported", "name", id.Name, "serial", id.Serial, "expires", id.NotAfter.UTC().Format(time.RFC3339))
 	a.restart()
 	a.hub.notify()
 	return viewIdentity(id), nil

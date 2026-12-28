@@ -208,13 +208,24 @@ func TestImportIdentity(t *testing.T) {
 		view.CAFingerprints.PQ != pki.Fingerprint(k.CA.PQ.Leaf) || view.CAFingerprints.Classic != pki.Fingerprint(k.CA.Classic.Leaf) {
 		t.Fatalf("%+v", view)
 	}
+	wantLoggedExpiry := "expires=" + view.Expires.UTC().Format(time.RFC3339)
+	logged := a.logs.after(0)
+	if !slices.ContainsFunc(logged, func(l logLine) bool {
+		return strings.Contains(l.Text, "identity imported") && strings.Contains(l.Text, wantLoggedExpiry)
+	}) {
+		t.Fatalf("import log lacks explicit RFC3339 UTC expiry %q: %+v", wantLoggedExpiry, logged)
+	}
 	path := filepath.Join(dir, "identity.okproxy")
 	if st, err := os.Stat(path); err != nil || st.Mode().Perm() != 0o600 {
 		t.Fatal(st, err)
 	}
+	expiredID := k.ClientUntil(time.Now().Add(-time.Hour), "old", "old.example.com")
+	if _, err := a.importIdentity(file(t, k, expiredID)); err == nil || !strings.Contains(err.Error(), "UTC") {
+		t.Fatalf("expired identity error should include UTC zone, got: %v", err)
+	}
 	for name, bad := range map[string][]byte{
 		"empty": nil, "text": []byte("hello"), "json": []byte("{}"), "cut": good[:len(good)/2],
-		"server role": file(t, k, k.Server), "expired": file(t, k, k.ClientUntil(time.Now().Add(-time.Hour), "old", "old.example.com")),
+		"server role": file(t, k, k.Server), "expired": file(t, k, expiredID),
 	} {
 		var u *userError
 		if _, err := a.importIdentity(bad); !errors.As(err, &u) || u.field != "identity" {
@@ -303,7 +314,7 @@ func TestImportLegacy(t *testing.T) {
 	a, f := open(t, dir)
 	must(t, a.importLegacy(legacySettings{Server: "old.example.com:9443", Target: "devbox:3000", Domains: []string{"not a domain"}, Multipath: true, Autostart: true}))
 	s := a.state()
-	if s.Settings.Server != "old.example.com:9443" || s.Settings.Target != "devbox:3000" || len(s.Settings.Domains) != 0 || !s.Settings.Multipath {
+	if s.Settings.Server != "" || s.Settings.Target != "devbox:3000" || len(s.Settings.Domains) != 0 || !s.Settings.Multipath {
 		t.Fatalf("%+v", s.Settings)
 	}
 	if s.Autostart || s.Settings.Autostart {
@@ -322,15 +333,21 @@ func TestImportLegacy(t *testing.T) {
 	if !a.state().Autostart {
 		t.Fatal("the old choice was forgotten")
 	}
+	if got := a.state().Status.Server; got != k.ServerAddr {
+		t.Fatalf("status server = %q, want identity server %q", got, k.ServerAddr)
+	}
 	b, g := open(t, dir)
 	b.autostart()
-	if g.count() != 1 || !b.state().Running {
-		t.Fatal("autostart did not work after the import")
+	if g.count() != 1 || !b.state().Running || g.last().cfg.Server != "" {
+		t.Fatal("autostart did not work or overrode identity server after the import")
 	}
 	fresh, _ := open(t, t.TempDir())
+	if fresh.settings.Server != "" || fresh.saved {
+		t.Fatalf("fresh app should not require legacy state or preset server: %+v saved=%v", fresh.settings, fresh.saved)
+	}
 	must(t, fresh.importLegacy(legacySettings{Server: "localhost:9443", Target: "localhost:3000"}))
 	if fresh.settings.Server != "" {
-		t.Fatal("the placeholder of the old app overrides the identity")
+		t.Fatal("legacy server overrode the identity")
 	}
 }
 

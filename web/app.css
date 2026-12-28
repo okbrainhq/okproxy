@@ -33,6 +33,7 @@ main { max-width: 860px; margin: 0 auto; padding: 20px 20px 40px; display: grid;
 .top .badge { margin-left: auto; }
 
 .small { font-size: 12.5px; }
+code.cmd { display: inline-block; white-space: nowrap; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .error-text { color: var(--ok-red); font-size: 13px; }
 .error-text:empty, .done-text:empty { display: none; }

@@ -27,8 +27,11 @@ func TestAppProgram(t *testing.T) {
 			t.Errorf("%v: exit code %d\n%s", args, c.ProcessState.ExitCode(), out)
 		}
 	}
-	if _, err := os.Stat(filepath.Join(home, ".okproxy")); err == nil {
+	if _, err := os.Stat(filepath.Join(home, ".okproxy-go")); err == nil {
 		t.Fatal("a refused start touched the state directory")
+	}
+	if _, err := os.Stat(filepath.Join(home, ".okproxy")); err == nil {
+		t.Fatal("a refused start touched the legacy state directory")
 	}
 
 	port := freePort(t)
@@ -66,7 +69,13 @@ func TestAppProgram(t *testing.T) {
 	if err := app.Wait(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Join(home, ".okproxy-dev", "logs", "okproxy.log")); err != nil {
+	if _, err := os.Stat(filepath.Join(home, ".okproxy-go-dev", "logs", "okproxy.log")); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(home, ".okproxy-dev")); err == nil {
+		t.Fatal("fresh Go dev app touched legacy ~/.okproxy-dev")
+	}
+	if _, err := os.Stat(filepath.Join(home, ".okproxy")); err == nil {
+		t.Fatal("fresh Go dev app touched legacy ~/.okproxy")
 	}
 }

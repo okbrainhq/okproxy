@@ -1,6 +1,6 @@
 import { createClient, safeErrorMessage, setFieldError, setText } from "./vendor/okcore/ok.js";
 import { watchEvents } from "./vendor/okcore/live.js";
-import { bytes, duration, expiry, hero, list, logLine, setupStep, toMs, toSeconds } from "./view.js";
+import { bytes, duration, formatInstant, hero, identityExpiryBadge, isIdentityRevoked, list, logLine, setupStep, toMs, toSeconds } from "./view.js";
 
 const $ = (id) => document.getElementById(id);
 const el = (tag, text = "", className = "") => {
@@ -63,7 +63,10 @@ function renderHero() {
   put("hero-raw", h.raw);
   renderDomains(status.domains ?? []);
   put("route-target", status.target || "no local target yet");
+  const importPrimary = !running && h.action === "import";
+  $("import-replacement").hidden = !importPrimary;
   $("start").hidden = running;
+  $("start").classList.toggle("primary", !importPrimary);
   $("stop").hidden = !running;
   put("start", status.state === "failed" ? "Try again" : "Start");
   put("traffic", running ? `${status.activeStreams} open ${status.activeStreams === 1 ? "request" : "requests"} · ${bytes(status.bytesIn)} in · ${bytes(status.bytesOut)} out${status.reconnects ? ` · reconnected ${status.reconnects}×` : ""}` : "");
@@ -117,12 +120,15 @@ function renderIdentity() {
     put("id-serial", id.serial);
     put("id-ca-pq", id.caFingerprints.pq);
     put("id-ca-classic", id.caFingerprints.classic);
-    const e = expiry(id.expires, Date.now());
-    const day = new Date(id.expires).toLocaleDateString(undefined, { year: "numeric", month: "long", day: "numeric" });
-    $("id-expires").replaceChildren(day, el("span", e.text, `badge ${e.tone}`));
-    if (e.tone === "attention") {
+    const e = identityExpiryBadge(id.expires, state.status, Date.now());
+    const when = formatInstant(id.expires);
+    $("id-expires").replaceChildren(when, el("span", e.text, `badge ${e.tone}`));
+    if (isIdentityRevoked(state.status)) {
+      tone = "error";
+      problem ||= "This identity was revoked by the server. Import a replacement file below.";
+    } else if (e.tone === "attention") {
       tone = "attention";
-      problem ||= "This identity expires soon. Ask for a new file and import it here. The tunnel stops working on that day.";
+      problem ||= "This identity expires soon. Ask for a new file and import it here. The tunnel stops working when it expires.";
     } else if (e.tone === "error") problem ||= "This identity has expired. Ask for a new file and import it here.";
   }
   notice.hidden = !problem;
@@ -183,6 +189,11 @@ async function act(button, change, showError) {
   }
 }
 
+$("import-replacement").addEventListener("click", () => {
+  const picker = drops[1].input;
+  $("identity-card").scrollIntoView({ behavior: "smooth", block: "nearest" });
+  picker.focus();
+});
 $("start").addEventListener("click", async (event) => {
   await act(event.currentTarget, () => post("/api/start"), (error) => put("hero-error", error));
   if ($("start").hidden) $("stop").focus();
