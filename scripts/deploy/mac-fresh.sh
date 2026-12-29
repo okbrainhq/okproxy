@@ -17,7 +17,6 @@ usage: scripts/deploy/mac-fresh.sh ACTION [options]
 
   install    install or update OkProxy Go in ~/Applications (no sudo; old app untouched)
                [--dev] [--app PATH] [--install-dir DIR] [--state-dir DIR]
-               [--identity FILE] [--target HOST:PORT] [--domain DOMAIN]...
                [--multipath] [--preserve-host] [--autostart]
                [--overwrite-settings] [--restart] [--no-launch] [--dry-run]
 
@@ -123,43 +122,6 @@ stop_fresh_app() {
     [ -z "$pids" ] || die "could not stop $APP_NAME (remaining PIDs: $(printf '%s' "$pids" | tr '\n' ' '))"
 }
 
-check_target() {
-    case "$1" in
-        '') die "give the local target with --target HOST:PORT" ;;
-        *:*) ;;
-        *) die "bad target (expected HOST:PORT): $1" ;;
-    esac
-    case "$1" in
-        *[!A-Za-z0-9.:_\[\]-]*) die "bad target: $1" ;;
-    esac
-}
-
-normalize_domain() {
-    local d=$1
-    d=$(printf '%s' "$d" | LC_ALL=C tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
-    [ -n "$d" ] || return 1
-    d=$(printf '%s' "$d" | LC_ALL=C tr 'A-Z' 'a-z')
-    d=${d%.}
-    [ "${#d}" -le 253 ] || return 1
-    printf '%s\n' "$d" | LC_ALL=C grep -Eq '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$' || return 1
-    printf '%s' "$d"
-}
-
-IDENTITY_NAME=''
-IDENTITY_SERVER=''
-IDENTITY_DOMAINS=''
-
-check_identity() {
-    local file=$1 binary=$2 text
-    [ -f "$file" ] || die "identity file not found: $file"
-    text=$("$binary" ca inspect "$file") || die "the identity file is damaged: $file"
-    grep -Eq '^ *role +client$' <<<"$text" || die "this is not a client identity: $file"
-    ! grep -q EXPIRED <<<"$text" || die "the identity has expired: $file"
-    IDENTITY_NAME=$(grep -E '^ *name ' <<<"$text" | sed 's/^ *name *//' | head -n 1 || true)
-    IDENTITY_SERVER=$(grep -E '^ *server ' <<<"$text" | sed 's/^ *server *//' | head -n 1 || true)
-    IDENTITY_DOMAINS=$(grep -E '^ *domains ' <<<"$text" | sed 's/^ *domains *//' | tr ', ' '\n\n' | grep -v '^$' || true)
-}
-
 verify_bundle() {
     local bundle=$1 label=$2 plist bid exec_name import_legacy state_name
     [ -d "$bundle" ] || die "$label bundle not found: $bundle (build it first with: macos/scripts/build.sh --$ENV)"
@@ -195,28 +157,18 @@ check_writable_install_dir() {
 }
 
 write_fresh_settings() {
-    local dir=$1 target=$2 multipath=$3 preserve=$4 autostart=$5 domains=$6 d list=''
-    if [ -n "$domains" ]; then
-        while IFS= read -r d; do
-            [ -n "$d" ] || continue
-            if [ -n "$list" ]; then list="$list, \"$d\""; else list="\"$d\""; fi
-        done <<<"$domains"
-        (umask 077 && cat >"$dir/settings.json.tmp") <<JSON
-{"target": "$target", "domains": [$list], "multipath": $multipath, "preserveHost": $preserve, "autostart": $autostart}
+    local dir=$1 multipath=$2 preserve=$3 autostart=$4
+    (umask 077 && cat >"$dir/settings.json.tmp") <<JSON
+{"multipath": $multipath, "preserveHost": $preserve, "autostart": $autostart}
 JSON
-    else
-        (umask 077 && cat >"$dir/settings.json.tmp") <<JSON
-{"target": "$target", "multipath": $multipath, "preserveHost": $preserve, "autostart": $autostart}
-JSON
-    fi
     mv -f "$dir/settings.json.tmp" "$dir/settings.json"
 }
 
 # --------------------------------------------------------------------- actions
 
 do_install() {
-    local source_ver existing_pids normalized_domains='' d tmp_list=''
-    local wants_settings=0 has_identity_after=0
+    local source_ver existing_pids
+    local wants_settings=0
     local staged old_aside
 
     guard_not_legacy_state "$STATE_DIR"
@@ -226,41 +178,11 @@ do_install() {
 
     source_ver=$("$SOURCE/Contents/MacOS/okproxy" version 2>/dev/null || echo "unknown")
 
-    if [ -n "$TARGET" ] || [ -n "$DOMAINS_RAW" ] || [ "$MULTIPATH" = true ] || [ "$PRESERVE_HOST" = true ] || [ "$AUTOSTART" = true ]; then
+    if [ "$MULTIPATH" = true ] || [ "$PRESERVE_HOST" = true ] || [ "$AUTOSTART" = true ]; then
         wants_settings=1
     fi
 
-    if [ -n "$IDENTITY" ]; then
-        check_identity "$IDENTITY" "$SOURCE/Contents/MacOS/okproxy"
-        has_identity_after=1
-    elif [ -f "$STATE_DIR/identity.okproxy" ]; then
-        has_identity_after=1
-    fi
-
-    if [ -n "$DOMAINS_RAW" ]; then
-        while IFS= read -r d; do
-            [ -n "$d" ] || continue
-            d=$(normalize_domain "$d") || die "bad domain: $d"
-            if [ -n "$tmp_list" ] && grep -qxF "$d" <<<"$tmp_list"; then
-                continue
-            fi
-            if [ -n "$tmp_list" ]; then tmp_list="$tmp_list"$'\n'"$d"; else tmp_list=$d; fi
-        done <<<"$DOMAINS_RAW"
-        normalized_domains=$tmp_list
-        if [ -n "$IDENTITY" ]; then
-            while IFS= read -r d; do
-                [ -n "$d" ] || continue
-                grep -qxF "$d" <<<"$IDENTITY_DOMAINS" ||
-                    die "domain $d is not covered by identity $IDENTITY"
-            done <<<"$normalized_domains"
-        fi
-    fi
-
     if [ "$wants_settings" = 1 ]; then
-        check_target "$TARGET"
-        if [ "$AUTOSTART" = true ] && [ "$has_identity_after" = 0 ]; then
-            die "--autostart requires --identity (or an existing $STATE_DIR/identity.okproxy)"
-        fi
         if [ -f "$STATE_DIR/settings.json" ] && [ -z "$OVERWRITE_SETTINGS" ]; then
             die "$STATE_DIR/settings.json already exists; pass --overwrite-settings to replace it, or omit settings flags to keep it"
         fi
@@ -280,23 +202,12 @@ do_install() {
         if [ -n "$existing_pids" ]; then
             say "Process:     would stop running $APP_NAME before updating (--restart)"
         fi
-        if [ -n "$IDENTITY" ]; then
-            say "Identity:    would install $IDENTITY -> $STATE_DIR/identity.okproxy (name=${IDENTITY_NAME:-?}, server=${IDENTITY_SERVER:-?})"
-        elif [ -f "$STATE_DIR/identity.okproxy" ]; then
-            say "Identity:    keep existing $STATE_DIR/identity.okproxy"
-        else
-            say "Identity:    none pre-seeded (import your .okproxy file in the OkProxy Go web page)"
-        fi
         if [ "$wants_settings" = 1 ]; then
-            local dom_desc="all identity domains"
-            if [ -n "$normalized_domains" ]; then
-                dom_desc=$(printf '%s' "$normalized_domains" | tr '\n' ',' | sed 's/,/, /g')
-            fi
-            say "Settings:    would write $STATE_DIR/settings.json (target=$TARGET, domains=$dom_desc, multipath=$MULTIPATH, preserveHost=$PRESERVE_HOST, autostart=$AUTOSTART, server=from-identity)"
+            say "Settings:    would write $STATE_DIR/settings.json (multipath=$MULTIPATH, preserveHost=$PRESERVE_HOST, autostart=$AUTOSTART)"
         elif [ -f "$STATE_DIR/settings.json" ]; then
             say "Settings:    keep existing $STATE_DIR/settings.json"
         else
-            say "Settings:    none pre-seeded (configure in the OkProxy Go web page)"
+            say "Settings:    none pre-seeded (add your key file and configure in the OkProxy Go app)"
         fi
         if [ -n "$NO_LAUNCH" ]; then
             say "Launch:      skipped (--no-launch)"
@@ -315,12 +226,8 @@ do_install() {
     (umask 077 && mkdir -p "$STATE_DIR")
     chmod 0700 "$STATE_DIR"
 
-    if [ -n "$IDENTITY" ]; then
-        install -m 600 "$IDENTITY" "$STATE_DIR/identity.okproxy"
-    fi
-
     if [ "$wants_settings" = 1 ]; then
-        write_fresh_settings "$STATE_DIR" "$TARGET" "$MULTIPATH" "$PRESERVE_HOST" "$AUTOSTART" "$normalized_domains"
+        write_fresh_settings "$STATE_DIR" "$MULTIPATH" "$PRESERVE_HOST" "$AUTOSTART"
     fi
 
     staged="$INSTALL_DIR/.$APP_NAME.app.new.$$"
@@ -377,16 +284,6 @@ do_status() {
     fi
 
     say "State dir:   $STATE_DIR"
-    if [ -f "$STATE_DIR/identity.okproxy" ]; then
-        if [ -x "$APP/Contents/MacOS/okproxy" ] && check_identity "$STATE_DIR/identity.okproxy" "$APP/Contents/MacOS/okproxy" 2>/dev/null; then
-            say "Identity:    present (name=${IDENTITY_NAME:-?}, server=${IDENTITY_SERVER:-?})"
-        else
-            say "Identity:    present"
-        fi
-    else
-        say "Identity:    not imported yet"
-    fi
-
     if [ -f "$STATE_DIR/settings.json" ]; then
         say "Settings:    present ($STATE_DIR/settings.json)"
     else
@@ -472,9 +369,6 @@ ENV="prod"
 SOURCE=""
 INSTALL_DIR="${OKPROXY_FRESH_APPS_DIR:-$HOME/Applications}"
 STATE_DIR=""
-IDENTITY=""
-TARGET=""
-DOMAINS_RAW=""
 MULTIPATH=false
 PRESERVE_HOST=false
 AUTOSTART=false
@@ -495,21 +389,15 @@ while [ $# -gt 0 ]; do
         --no-launch) NO_LAUNCH=1; shift ;;
         --purge-state) PURGE_STATE=1; shift ;;
         --dry-run) DRY_RUN=1; shift ;;
-        --app | --install-dir | --state-dir | --identity | --target | --domain)
+        --identity | --identity=* | --target | --target=* | --domain | --domain=*)
+            die "${1%%=*} is no longer supported: install first, then add the key file in the app"
+            ;;
+        --app | --install-dir | --state-dir)
             [ $# -ge 2 ] || die "$1 needs a value"
             case "$1" in
                 --app) SOURCE=$2 ;;
                 --install-dir) INSTALL_DIR=$2 ;;
                 --state-dir) STATE_DIR=$2 ;;
-                --identity) IDENTITY=$2 ;;
-                --target) TARGET=$2 ;;
-                --domain)
-                    if [ -n "$DOMAINS_RAW" ]; then
-                        DOMAINS_RAW="$DOMAINS_RAW"$'\n'"$2"
-                    else
-                        DOMAINS_RAW=$2
-                    fi
-                    ;;
             esac
             shift 2
             ;;
@@ -541,7 +429,6 @@ fi
 SOURCE=$(expand_tilde "$SOURCE")
 INSTALL_DIR=$(expand_tilde "$INSTALL_DIR")
 STATE_DIR=$(expand_tilde "$STATE_DIR")
-if [ -n "$IDENTITY" ]; then IDENTITY=$(expand_tilde "$IDENTITY"); fi
 INSTALL_DIR=$(strip_trailing_slashes "$INSTALL_DIR")
 STATE_DIR=$(strip_trailing_slashes "$STATE_DIR")
 APP="$INSTALL_DIR/$APP_NAME.app"

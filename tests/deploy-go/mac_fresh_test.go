@@ -15,18 +15,15 @@ import (
 const macFreshScript = "scripts/deploy/mac-fresh.sh"
 
 type freshEnv struct {
-	t        *testing.T
-	root     string
-	home     string
-	repo     string
-	bin      string
-	logFile  string
-	srcProd  string
-	srcDev   string
-	idGood   string
-	idServer string
-	idExp    string
-	env      []string
+	t       *testing.T
+	root    string
+	home    string
+	repo    string
+	bin     string
+	logFile string
+	srcProd string
+	srcDev  string
+	env     []string
 }
 
 func repoRootForFresh(t *testing.T) string {
@@ -56,25 +53,18 @@ func newFreshEnv(t *testing.T) *freshEnv {
 	mustWrite(t, filepath.Join(legacyPrefsDir, "hq.okbrain.okproxy.client.plist"), "legacy-plist-bytes\n", 0o600)
 
 	f := &freshEnv{
-		t:        t,
-		root:     root,
-		home:     home,
-		repo:     repoRootForFresh(t),
-		bin:      bin,
-		logFile:  logFile,
-		srcProd:  filepath.Join(root, "dist", "OkProxy Go.app"),
-		srcDev:   filepath.Join(root, "dist", "OkProxy Go-Dev.app"),
-		idGood:   filepath.Join(root, "mac-new.okproxy"),
-		idServer: filepath.Join(root, "server.okproxy"),
-		idExp:    filepath.Join(root, "expired.okproxy"),
+		t:       t,
+		root:    root,
+		home:    home,
+		repo:    repoRootForFresh(t),
+		bin:     bin,
+		logFile: logFile,
+		srcProd: filepath.Join(root, "dist", "OkProxy Go.app"),
+		srcDev:  filepath.Join(root, "dist", "OkProxy Go-Dev.app"),
 	}
 
 	f.makeBundle(f.srcProd, "OkProxyGo", "hq.okbrain.okproxy.go", ".okproxy-go", "4781", "false", "okproxy v1-test")
 	f.makeBundle(f.srcDev, "OkProxyGo-Dev", "hq.okbrain.okproxy.go.dev", ".okproxy-go-dev", "4782", "false", "okproxy v1-dev")
-
-	mustWrite(t, f.idGood, "  role          client\n  name          mac-new\n  server        new.example.com:9443\n  domains       app.example.com, api.example.com\n", 0o600)
-	mustWrite(t, f.idServer, "  role          server\n  name          srv\n  domains       new.example.com\n", 0o600)
-	mustWrite(t, f.idExp, "  role          client\n  name          old\n  server        new.example.com:9443\n  domains       app.example.com\n  status        EXPIRED\n", 0o600)
 
 	// Install portable mocks in bin/ ahead of system PATH.
 	f.writeMock("uname", `#!/bin/sh
@@ -267,9 +257,6 @@ func TestMacFreshDryRunAndInstallIsolation(t *testing.T) {
 	// Dry run validates everything and touches zero files.
 	out := f.ok("install",
 		"--app", f.srcProd,
-		"--identity", f.idGood,
-		"--target", "localhost:3000",
-		"--domain", "APP.EXAMPLE.COM.",
 		"--multipath",
 		"--autostart",
 		"--dry-run",
@@ -279,9 +266,8 @@ func TestMacFreshDryRunAndInstallIsolation(t *testing.T) {
 		filepath.Join(f.home, "Applications", "OkProxy Go.app"),
 		"hq.okbrain.okproxy.go",
 		filepath.Join(f.home, ".okproxy-go"),
-		"server=new.example.com:9443",
-		"domains=app.example.com",
-		"server=from-identity",
+		"multipath=true",
+		"autostart=true",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("dry-run output missing %q:\n%s", want, out)
@@ -297,12 +283,9 @@ func TestMacFreshDryRunAndInstallIsolation(t *testing.T) {
 		t.Fatalf("dry-run called open:\n%s", string(calls))
 	}
 
-	// Real install into ~/Applications (no sudo) with pre-seeded identity and settings.
+	// Real install into ~/Applications (no sudo) with global settings flags only.
 	out = f.ok("install",
 		"--app", f.srcProd,
-		"--identity", f.idGood,
-		"--target", "localhost:3000",
-		"--domain", "APP.EXAMPLE.COM.",
 		"--multipath",
 		"--autostart",
 	)
@@ -315,9 +298,8 @@ func TestMacFreshDryRunAndInstallIsolation(t *testing.T) {
 	if err != nil || info.Mode().Perm() != 0o700 {
 		t.Fatalf("state dir mode: err=%v mode=%o", err, info.Mode().Perm())
 	}
-	idInfo, err := os.Stat(filepath.Join(stateDir, "identity.okproxy"))
-	if err != nil || idInfo.Mode().Perm() != 0o600 {
-		t.Fatalf("identity mode: err=%v mode=%o", err, idInfo.Mode().Perm())
+	if _, err := os.Stat(filepath.Join(stateDir, "identity.okproxy")); err == nil {
+		t.Fatal("mac-fresh.sh must not write identity.okproxy")
 	}
 
 	rawSettings, err := os.ReadFile(filepath.Join(stateDir, "settings.json"))
@@ -328,15 +310,13 @@ func TestMacFreshDryRunAndInstallIsolation(t *testing.T) {
 	if err := json.Unmarshal(rawSettings, &parsed); err != nil {
 		t.Fatalf("invalid settings.json %q: %v", string(rawSettings), err)
 	}
-	if _, hasServer := parsed["server"]; hasServer {
-		t.Fatalf("fresh settings.json must NOT set server override: %s", string(rawSettings))
+	for _, forbidden := range []string{"server", "target", "domains"} {
+		if _, has := parsed[forbidden]; has {
+			t.Fatalf("fresh settings.json must NOT set top-level %q: %s", forbidden, string(rawSettings))
+		}
 	}
-	if parsed["target"] != "localhost:3000" || parsed["multipath"] != true || parsed["autostart"] != true {
+	if parsed["multipath"] != true || parsed["preserveHost"] != false || parsed["autostart"] != true {
 		t.Fatalf("unexpected settings.json: %s", string(rawSettings))
-	}
-	doms, _ := parsed["domains"].([]any)
-	if len(doms) != 1 || doms[0] != "app.example.com" {
-		t.Fatalf("unexpected domains in settings.json: %s", string(rawSettings))
 	}
 
 	calls, _ := os.ReadFile(f.logFile)
@@ -347,7 +327,6 @@ func TestMacFreshDryRunAndInstallIsolation(t *testing.T) {
 	status := f.ok("status")
 	for _, want := range []string{
 		"Installed:   yes (okproxy v1-test, bundle ID hq.okbrain.okproxy.go)",
-		"Identity:    present (name=mac-new, server=new.example.com:9443)",
 		"Settings:    present",
 	} {
 		if !strings.Contains(status, want) {
@@ -392,18 +371,36 @@ func TestMacFreshSafetyRefusals(t *testing.T) {
 		t.Fatalf("expected AppStateDirectoryName refusal, got:\n%s", out)
 	}
 
-	// Refuse server identity, expired identity, uncovered domain, autostart without identity.
-	if out := f.fails("install", "--app", f.srcProd, "--identity", f.idServer, "--dry-run"); !strings.Contains(out, "not a client identity") {
-		t.Fatalf("expected server identity refusal, got:\n%s", out)
+	// Refuse removed legacy pre-seeding flags before changing anything.
+	for _, tc := range [][]string{
+		{"install", "--app", f.srcProd, "--identity", "/tmp/laptop.okproxy"},
+		{"install", "--app", f.srcProd, "--identity=/tmp/laptop.okproxy"},
+		{"install", "--app", f.srcProd, "--target", "localhost:3000"},
+		{"install", "--app", f.srcProd, "--target=localhost:3000"},
+		{"install", "--app", f.srcProd, "--domain", "app.example.com"},
+		{"install", "--app", f.srcProd, "--domain=app.example.com"},
+	} {
+		out := f.fails(tc...)
+		if !strings.Contains(out, "install first, then add the key file in the app") {
+			t.Fatalf("expected removed-flag guidance for %v, got:\n%s", tc, out)
+		}
 	}
-	if out := f.fails("install", "--app", f.srcProd, "--identity", f.idExp, "--dry-run"); !strings.Contains(out, "expired") {
-		t.Fatalf("expected expired identity refusal, got:\n%s", out)
+	if _, err := os.Stat(filepath.Join(f.home, "Applications", "OkProxy Go.app")); err == nil {
+		t.Fatal("removed flag refusal must not install app bundle")
 	}
-	if out := f.fails("install", "--app", f.srcProd, "--identity", f.idGood, "--target", "localhost:3000", "--domain", "other.example.com", "--dry-run"); !strings.Contains(out, "not covered by identity") {
-		t.Fatalf("expected uncovered domain refusal, got:\n%s", out)
+	if _, err := os.Stat(filepath.Join(f.home, ".okproxy-go")); err == nil {
+		t.Fatal("removed flag refusal must not create state dir")
 	}
-	if out := f.fails("install", "--app", f.srcProd, "--target", "localhost:3000", "--autostart", "--dry-run"); !strings.Contains(out, "--autostart requires --identity") {
-		t.Fatalf("expected autostart-without-identity refusal, got:\n%s", out)
+	if calls, _ := os.ReadFile(f.logFile); strings.Contains(string(calls), "open ") {
+		t.Fatalf("removed flag refusal called open:\n%s", string(calls))
+	}
+
+	// Usage text must not advertise removed flags.
+	help := f.ok("--help")
+	for _, removed := range []string{"--identity", "--target", "--domain"} {
+		if strings.Contains(help, removed) {
+			t.Fatalf("usage text still mentions removed option %s:\n%s", removed, help)
+		}
 	}
 
 	// Refuse non-writable install dir (no sudo).
@@ -423,10 +420,10 @@ func TestMacFreshUpdateRestartAndUninstallIsolation(t *testing.T) {
 	procsFile := filepath.Join(f.root, "procs.txt")
 
 	// Initial install with settings.
-	f.ok("install", "--app", f.srcProd, "--identity", f.idGood, "--target", "localhost:3000", "--no-launch")
+	f.ok("install", "--app", f.srcProd, "--multipath", "--no-launch")
 
 	// Refuse silently clobbering settings.json without --overwrite-settings.
-	if out := f.fails("install", "--app", f.srcProd, "--target", "localhost:4000", "--no-launch"); !strings.Contains(out, "already exists") {
+	if out := f.fails("install", "--app", f.srcProd, "--preserve-host", "--no-launch"); !strings.Contains(out, "already exists") {
 		t.Fatalf("expected settings.json overwrite protection, got:\n%s", out)
 	}
 
@@ -491,7 +488,7 @@ exit 0
 	if _, err := os.Stat(appPath); err == nil {
 		t.Fatal("uninstall did not remove OkProxy Go.app")
 	}
-	if _, err := os.Stat(filepath.Join(f.home, ".okproxy-go", "identity.okproxy")); err != nil {
+	if _, err := os.Stat(filepath.Join(f.home, ".okproxy-go", "settings.json")); err != nil {
 		t.Fatal("uninstall without --purge-state removed state dir")
 	}
 

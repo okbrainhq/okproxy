@@ -72,7 +72,7 @@ After launching:
 2. Set your local target (`host:port`) for the active key in the web UI and start the tunnel.
 3. Optionally add `~/Applications/OkProxy Go.app` under **System Settings -> General -> Login Items** so it starts after a Mac reboot, and enable **Start Automatically** in the menu bar or web UI.
 
-> Note: `mac-fresh.sh` still accepts legacy `--identity` / `--target` / `--domain` / `--autostart` pre-seeding flags, which write `~/.okproxy-go/identity.okproxy` and top-level fields in `settings.json`. Current `okproxy app` does not auto-migrate `identity.okproxy` and ignores top-level `target` and `domains` in `settings.json` (each registered key stores its own routing settings). Any file placed at `~/.okproxy-go/identity.okproxy` appears in the web UI's **Found** list so you can register it in one click and set its local target there.
+> Note: `mac-fresh.sh` only installs the app bundle and state directory—it does not accept `--identity`, `--target`, or `--domain`. Install first, then add your `.okproxy` key file and set its local target in the app.
 
 ## Where to Store `.okproxy` Key Files
 
@@ -95,7 +95,7 @@ chmod 600 ~/.okproxy-keys/laptop.okproxy
 scripts/deploy/mac-fresh.sh status
 ```
 
-Shows the installed bundle version and ID, whether `OkProxyGo` / `okproxy` processes from that bundle are running, whether `settings.json` (and any legacy `~/.okproxy-go/identity.okproxy`) exist, and whether `http://127.0.0.1:4781/` is responding.
+Shows the installed bundle version and ID, whether `OkProxyGo` / `okproxy` processes from that bundle are running, whether `settings.json` exists, and whether `http://127.0.0.1:4781/` is responding.
 
 ## 5. Updating OkProxy Go
 

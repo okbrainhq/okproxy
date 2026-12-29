@@ -882,6 +882,7 @@ func testClientKeySubmenuPresentationAndDisabledReasons() async throws {
         IdentityEntry(id: "id-3", path: "/Users/me/.okproxy-keys/gone.okproxy", state: "missing", error: "File not found at /Users/me/.okproxy-keys/gone.okproxy.", name: "gone"),
         IdentityEntry(id: "id-4", path: "/Users/me/.okproxy-keys/open.okproxy", state: "insecure", error: "readable by group or others (mode 0644). Restrict it with: chmod 600", name: "open"),
         IdentityEntry(id: "id-5", path: "/Users/me/.okproxy-keys/link.okproxy", state: "insecure", error: "is a symbolic link. Use the real path", name: "link"),
+        IdentityEntry(id: "id-5b", path: "/Users/me/.okproxy-keys/locked.okproxy", state: "insecure", error: "Cannot read /Users/me/.okproxy-keys/locked.okproxy (permission denied). Fix with: chmod 600 /Users/me/.okproxy-keys/locked.okproxy", name: "locked"),
         IdentityEntry(id: "id-6", path: "/Users/me/.okproxy-keys/old.okproxy", state: "expired", error: "This identity expired at 2025-01-01", name: "old"),
         IdentityEntry(id: "id-7", path: "/Users/me/.okproxy-keys/srv.okproxy", state: "invalid", error: "This is a server identity file, not a client key file.", name: "srv"),
         IdentityEntry(id: "id-8", path: "/Users/me/.okproxy-keys/bad.okproxy", state: "invalid", error: "corrupt file", name: ""),
@@ -891,7 +892,7 @@ func testClientKeySubmenuPresentationAndDisabledReasons() async throws {
         ShellSnapshot(isBackendRunning: true, url: url, status: TunnelStatus(state: "connected", target: "localhost:3000", name: "app"), identities: entries),
         appName: "OkProxy Go"
     )
-    try expectEqual(pres.clientKeyItems.count, 8)
+    try expectEqual(pres.clientKeyItems.count, 9)
 
     // Active key has checkmark and shows target; duplicate name disambiguated.
     try expectEqual(pres.clientKeyItems[0].isChecked, true)
@@ -917,13 +918,16 @@ func testClientKeySubmenuPresentationAndDisabledReasons() async throws {
     try expectEqual(pres.clientKeyItems[4].title, "link — symlink not allowed")
 
     try expectEqual(pres.clientKeyItems[5].isEnabled, false)
-    try expectEqual(pres.clientKeyItems[5].title, "old — expired")
+    try expectEqual(pres.clientKeyItems[5].title, "locked — permission denied")
 
     try expectEqual(pres.clientKeyItems[6].isEnabled, false)
-    try expectEqual(pres.clientKeyItems[6].title, "srv — server key, not client")
+    try expectEqual(pres.clientKeyItems[6].title, "old — expired")
 
     try expectEqual(pres.clientKeyItems[7].isEnabled, false)
-    try expectEqual(pres.clientKeyItems[7].title, "bad.okproxy — invalid file")
+    try expectEqual(pres.clientKeyItems[7].title, "srv — server key, not client")
+
+    try expectEqual(pres.clientKeyItems[8].isEnabled, false)
+    try expectEqual(pres.clientKeyItems[8].title, "bad.okproxy — invalid file")
 }
 
 @MainActor

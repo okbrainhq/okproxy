@@ -459,14 +459,14 @@ public struct IdentityEntry: Codable, Equatable, Sendable {
             if lowErr.contains("symbolic link") {
                 return "symlink not allowed"
             }
+            if lowErr.contains("permission denied") {
+                return "permission denied"
+            }
             if lowErr.contains("chmod 600") || lowErr.contains("group or others") {
                 return "permissions too open"
             }
             if lowErr.contains("not owned") {
                 return "wrong owner"
-            }
-            if lowErr.contains("permission denied") {
-                return "permission denied"
             }
             return "insecure permissions"
         case "invalid":

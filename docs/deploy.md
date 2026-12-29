@@ -325,7 +325,7 @@ scripts/deploy/mac-fresh.sh install --restart
 - **Back:** automatic if the check fails on Linux (`update --previous` reverts
   the server or Linux client binary). On the Mac, rebuild/reinstall the previous
   commit with `scripts/deploy/mac-fresh.sh install --restart` (your existing
-  `~/.okproxy-go/identity.okproxy` and `settings.json` are preserved).
+  `~/.okproxy-go/settings.json` and registered keys are preserved).
 
 ## 7. Renewal
 
