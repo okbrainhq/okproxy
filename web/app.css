@@ -120,6 +120,9 @@ input[aria-invalid=true], textarea[aria-invalid=true] { outline: 1px solid var(-
 .fp-controls { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
 .key-use-prompt { padding: 12px; border: 1px solid var(--ok-border-hi); background: var(--ok-field); }
 .key-use-prompt[hidden] { display: none; }
+.pending-deletes { display: grid; gap: 8px; }
+.pending-deletes[hidden] { display: none; }
+.pending-deletes p { margin: 0; overflow-wrap: anywhere; }
 
 /* ---- log ---- */
 .logs-head { display: flex; align-items: center; gap: 14px; padding-block: 8px; }

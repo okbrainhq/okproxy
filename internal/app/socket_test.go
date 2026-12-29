@@ -270,3 +270,50 @@ func TestMenuSocketStaleAndPermissions(t *testing.T) {
 		t.Fatalf("combining menu and menu-socket should fail: %v", err)
 	}
 }
+
+func TestM8MenuSocketRefusesLiveSocketFromSecondStateDir(t *testing.T) {
+	sockDir := filepath.Join(t.TempDir(), "okproxy-go")
+	sockPath := filepath.Join(sockDir, "menu.sock")
+
+	// 1. Start first app with stateDir1 on sockPath.
+	o1, _ := options(t, t.TempDir())
+	o1.MenuSocket = sockPath
+	_, quit1, done1 := start(t, o1)
+	defer func() { quit1(); ended(t, done1) }()
+
+	// Second app with a DIFFERENT stateDir2 pointing at the SAME sockPath MUST be refused!
+	o2, _ := options(t, t.TempDir())
+	o2.MenuSocket = sockPath
+	ctx2, cancel2 := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel2()
+	if err := Run(ctx2, o2); err == nil || !errors.Is(err, ErrAlreadyRunning) {
+		t.Fatalf("M8 regression: second state dir displaced live menu socket: %v", err)
+	}
+
+	// First listener must STILL be alive and serving!
+	_, msgs, _ := dialMenuSocket(t, sockPath)
+	waitSocketMsg(t, msgs, "first listener still alive", func(m socketMessage) bool { return m.URL != "" })
+
+	// 2. Even an external live Unix listener without a .lock file MUST be refused and never unlinked.
+	extSock := filepath.Join(sockDir, "external.sock")
+	extLn, err := net.ListenUnix("unix", &net.UnixAddr{Name: extSock, Net: "unix"})
+	must(t, err)
+	defer extLn.Close()
+	if _, _, err := listenMenuSocket(extSock); err == nil || !errors.Is(err, ErrAlreadyRunning) {
+		t.Fatalf("M8 regression: listenMenuSocket displaced external live listener: %v", err)
+	}
+	if _, err := os.Lstat(extSock); err != nil {
+		t.Fatalf("M8 regression: external live socket was removed: %v", err)
+	}
+
+	// 3. Double cleanup is safe and never removes a replaced socket at the same path.
+	ownSock := filepath.Join(sockDir, "owned.sock")
+	ln, cleanup, err := listenMenuSocket(ownSock)
+	must(t, err)
+	ln.Close()
+	cleanup()
+	cleanup() // idempotent second call
+	if _, err := os.Lstat(ownSock); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("owned socket not removed on cleanup: %v", err)
+	}
+}

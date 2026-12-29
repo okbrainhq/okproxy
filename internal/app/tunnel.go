@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/okbrainhq/okproxy/internal/client"
+	"github.com/okbrainhq/okproxy/internal/pki"
 )
 
 // Runner is the part of client.Client that the app uses.
@@ -45,6 +46,7 @@ type running struct {
 	done       chan struct{}
 	identityID string
 	serial     string
+	identity   *pki.Identity
 }
 
 func (t *tunnel) report(identityID, serial string, st client.Status) {
@@ -54,7 +56,7 @@ func (t *tunnel) report(identityID, serial string, st client.Status) {
 }
 
 // start replaces a running tunnel. A failure is also visible in status.
-func (t *tunnel) start(identityID, serial string, cfg client.Config) error {
+func (t *tunnel) start(identityID, serial string, id *pki.Identity, cfg client.Config) error {
 	if err := t.halt(); err != nil {
 		return err
 	}
@@ -71,7 +73,7 @@ func (t *tunnel) start(identityID, serial string, cfg client.Config) error {
 		return err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	run := &running{r, cancel, make(chan struct{}), identityID, serial}
+	run := &running{r, cancel, make(chan struct{}), identityID, serial, id}
 	t.run = run
 	t.mu.Unlock()
 	t.report(identityID, serial, r.Status())
@@ -161,6 +163,17 @@ func (t *tunnel) status() (s client.Status, live, wanted bool) {
 		return run.Status(), true, wanted
 	}
 	return s, false, wanted
+}
+
+// runningIdentity returns the identity currently served by a live runner, if any.
+func (t *tunnel) runningIdentity() (identityID string, id *pki.Identity) {
+	t.mu.Lock()
+	run := t.run
+	t.mu.Unlock()
+	if run == nil {
+		return "", nil
+	}
+	return run.identityID, run.identity
 }
 
 // fail ends the tunnel for a reason outside of it, such as an expired identity.

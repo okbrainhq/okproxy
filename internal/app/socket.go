@@ -24,7 +24,10 @@ const maxMenuClients = 32
 var menuWriteTimeout = 2 * time.Second
 
 // listenMenuSocket prepares and binds the Unix stream socket for --menu-socket.
-// Callers must already hold app.lock before calling this function.
+// Ownership is serialized by a companion lock file beside the socket path so a
+// second instance with a different state directory can never displace a live
+// socket. It refuses in-use sockets even when created without the lock file,
+// and only unlinks a proven stale socket or the exact inode created here.
 func listenMenuSocket(rawPath string) (*net.UnixListener, func(), error) {
 	path := strings.TrimSpace(rawPath)
 	if path == "" {
@@ -44,12 +47,32 @@ func listenMenuSocket(rawPath string) (*net.UnixListener, func(), error) {
 		return nil, nil, err
 	}
 
-	// Remove a stale socket only while holding app.lock, and only if it is a socket.
+	unlockSock, err := lockFile(path+".lock", "menu socket "+path)
+	if err != nil {
+		return nil, nil, err
+	}
+	keepLock := false
+	defer func() {
+		if !keepLock {
+			unlockSock()
+		}
+	}()
+
+	// Inspect any existing path: refuse non-sockets and live listeners; remove
+	// only a proven stale socket (ECONNREFUSED).
 	if st, err := os.Lstat(path); err == nil {
 		if st.Mode().Type() != fs.ModeSocket {
 			return nil, nil, fmt.Errorf("menu socket path %s already exists and is not a socket", path)
 		}
-		if err := os.Remove(path); err != nil {
+		conn, dialErr := net.DialTimeout("unix", path, 250*time.Millisecond)
+		if dialErr == nil {
+			conn.Close()
+			return nil, nil, fmt.Errorf("%w (menu socket %s)", ErrAlreadyRunning, path)
+		}
+		if !errors.Is(dialErr, syscall.ECONNREFUSED) && !errors.Is(dialErr, fs.ErrNotExist) {
+			return nil, nil, fmt.Errorf("menu socket %s is not stale: %w", path, dialErr)
+		}
+		if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return nil, nil, fmt.Errorf("cannot remove stale menu socket %s: %w", path, err)
 		}
 	} else if !errors.Is(err, fs.ErrNotExist) {
@@ -60,15 +83,49 @@ func listenMenuSocket(rawPath string) (*net.UnixListener, func(), error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("cannot open menu socket %s: %w", path, err)
 	}
-	ln.SetUnlinkOnClose(true)
+	// Never let net.UnixListener unlink blindly by name on Close; cleanup below
+	// checks dev/ino first so it can only unlink the exact socket we created.
+	ln.SetUnlinkOnClose(false)
+
+	sockSt, statErr := os.Lstat(path)
+	if statErr != nil || sockSt.Mode().Type() != fs.ModeSocket {
+		ln.Close()
+		return nil, nil, fmt.Errorf("cannot inspect newly created menu socket %s: %v", path, statErr)
+	}
+	sockSys, hasSys := sockSt.Sys().(*syscall.Stat_t)
+	var sockDev, sockIno uint64
+	if hasSys {
+		sockDev, sockIno = uint64(sockSys.Dev), uint64(sockSys.Ino)
+	}
+
+	unlinkOwned := func() {
+		cur, err := os.Lstat(path)
+		if err != nil || cur.Mode().Type() != fs.ModeSocket {
+			return
+		}
+		if hasSys {
+			curSys, ok := cur.Sys().(*syscall.Stat_t)
+			if !ok || uint64(curSys.Dev) != sockDev || uint64(curSys.Ino) != sockIno {
+				return
+			}
+		}
+		_ = os.Remove(path)
+	}
+
 	if err := os.Chmod(path, 0o600); err != nil {
 		ln.Close()
-		_ = os.Remove(path)
+		unlinkOwned()
 		return nil, nil, fmt.Errorf("cannot set permissions on menu socket %s: %w", path, err)
 	}
+
+	keepLock = true
+	var once sync.Once
 	cleanup := func() {
-		ln.Close()
-		_ = os.Remove(path)
+		once.Do(func() {
+			ln.Close()
+			unlinkOwned()
+			unlockSock()
+		})
 	}
 	return ln, cleanup, nil
 }

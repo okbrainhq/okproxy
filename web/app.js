@@ -1,6 +1,7 @@
 import { createClient, safeErrorMessage, setFieldError, setText } from "./vendor/okcore/ok.js";
 import { watchEvents } from "./vendor/okcore/live.js";
 import {
+  activeIdentityEntry,
   bytes,
   duration,
   expiry,
@@ -10,6 +11,8 @@ import {
   keyTitle,
   list,
   logLine,
+  pendingDeletesText,
+  settingsDraftConflict,
   setupStep,
   shortFingerprint,
   toMs,
@@ -72,7 +75,15 @@ function render() {
     inSetup = true;
   }
 
-  const warning = [state.warning, inSetup && state.identityError].filter(Boolean).join(" ");
+  const pendingDeletes = state.pendingDeletes ?? [];
+  $("pending-deletes").hidden = pendingDeletes.length === 0;
+  put("pending-deletes-text", pendingDeletesText(pendingDeletes));
+  if (pendingDeletes.length === 0) put("pending-deletes-error", "");
+
+  const nonDeleteWarning = pendingDeletes.length > 0 && state.warning?.startsWith("Old imported private key copy")
+    ? ""
+    : state.warning;
+  const warning = [nonDeleteWarning, inSetup && state.identityError].filter(Boolean).join(" ");
   $("warning").hidden = !warning;
   put("warning", warning);
   $("setup").hidden = !inSetup;
@@ -423,6 +434,13 @@ function buildKeyItem(entry, now) {
     if (ok) {
       keyErrors.delete(entry.id);
       void refreshFound();
+    } else {
+      // Unregister may have succeeded while deleting the managed copy failed;
+      // refresh state so the pending-delete banner and retry button appear.
+      try {
+        const fresh = await client.get("/api/state");
+        if (fresh?.status) { state = fresh; render(); }
+      } catch { /* ignore */ }
     }
   });
 
@@ -538,6 +556,9 @@ $("refresh-found").addEventListener("click", () => {
 
 // ---- first run ----
 
+let setupTargetIdentityId = "";
+let setupTargetDirty = false;
+
 function renderSetup() {
   const step = setupStep(state);
   const order = ["identity", "target", "start"];
@@ -549,12 +570,19 @@ function renderSetup() {
     else li.removeAttribute("aria-current");
   });
   const id = state.identity;
+  const active = activeIdentityEntry(state);
   put("setup-identity", id ? `${id.name}, for ${list(id.domains)}` : "");
   put("setup-server", id ? `The tunnel goes to ${state.status.server}.` : "");
   const target = $("setup-target");
-  if (document.activeElement !== target && !target.value) target.value = state.settings.target;
+  if (!setupTargetDirty) {
+    setupTargetIdentityId = active?.id ?? "";
+    if (document.activeElement !== target && !target.value) target.value = state.settings.target;
+  }
 }
 
+$("setup-target").addEventListener("input", () => {
+  setupTargetDirty = true;
+});
 $("setup-target-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const input = $("setup-target");
@@ -564,8 +592,15 @@ $("setup-target-form").addEventListener("submit", async (event) => {
     input.focus();
     return;
   }
-  await act(event.submitter, () => post("/api/settings", { target }), (error) => setFieldError(input, $("setup-target-error"), error));
-  if (inSetup && setupStep(state) === "start") $("setup-start").focus();
+  const ok = await act(
+    event.submitter,
+    () => post("/api/settings", { target, identityId: setupTargetIdentityId }),
+    (error) => setFieldError(input, $("setup-target-error"), error),
+  );
+  if (ok) {
+    setupTargetDirty = false;
+    if (inSetup && setupStep(state) === "start") $("setup-start").focus();
+  }
 });
 $("setup-start").addEventListener("click", (event) => act(event.currentTarget, () => post("/api/start"), (error) => put("setup-start-error", error)));
 
@@ -581,16 +616,19 @@ async function act(button, change, showError) {
     if (answer?.status) { state = answer; render(); }
     return true;
   } catch (error) {
-    showError(safeErrorMessage(error, "This did not work."), error.body?.field);
+    showError(safeErrorMessage(error, "This did not work."), error.body?.field, error.status);
     return false;
   } finally {
     if (button) button.disabled = false;
   }
 }
 
+$("retry-deletes").addEventListener("click", (event) => {
+  void act(event.currentTarget, () => post("/api/identities/cleanup"), (error) => put("pending-deletes-error", error));
+});
 $("import-replacement").addEventListener("click", () => {
-  $("identity-card").scrollIntoView({ behavior: "smooth", block: "nearest" });
-  $("add-key-path").focus();
+  $("card-drop").scrollIntoView({ behavior: "smooth", block: "nearest" });
+  drops[1]?.input.focus();
 });
 $("start").addEventListener("click", async (event) => {
   await act(event.currentTarget, () => post("/api/start"), (error) => put("hero-error", error));
@@ -614,19 +652,33 @@ const form = $("settings");
 const field = (name) => form.elements[name];
 const TIMES = ["targetTimeoutMs", "targetKeepaliveMs"];
 let dirty = false;
+let draftIdentityId = "";
+let draftIdentityName = "";
 
 function renderSettings() {
   const { settings: s, identity } = state;
+  const active = activeIdentityEntry(state);
+  const currentId = active?.id ?? "";
   put("settings-scope", identity ? `Local target, server and domain overrides apply to “${identity.name}”. Other options are global.` : "Local target, server and domain overrides are stored per client key.");
   field("server").placeholder = identity?.server ?? "";
   put("server-hint", !identity ? "Leave this empty to use the address in the active key file."
     : s.server && s.server !== identity.server ? `The active key file says ${identity.server}. Empty this field to use that.`
       : `Leave this empty to use ${identity.server} from the active key file.`);
-  $("save").disabled = $("discard").disabled = !dirty;
   if (dirty) {
-    put("settings-note", state.running ? "Saving restarts the tunnel. Open requests are cut off." : "");
+    const stale = draftIdentityId !== currentId;
+    $("settings-conflict").hidden = !stale;
+    put("settings-conflict", stale ? settingsDraftConflict(draftIdentityName, active) : "");
+    $("save").disabled = stale;
+    $("discard").disabled = false;
+    put("settings-note", !stale && state.running ? "Saving restarts the tunnel. Open requests are cut off." : "");
     return;
   }
+  draftIdentityId = currentId;
+  draftIdentityName = active ? keyTitle(active) : "";
+  $("settings-conflict").hidden = true;
+  put("settings-conflict", "");
+  $("save").disabled = true;
+  $("discard").disabled = true;
   field("target").value = s.target;
   field("server").value = s.server;
   field("domains").value = s.domains.join("\n");
@@ -667,6 +719,7 @@ form.addEventListener("submit", async (event) => {
   if (!dirty) return;
   clearSettingErrors();
   const change = {
+    identityId: draftIdentityId,
     target: field("target").value, server: field("server").value,
     domains: field("domains").value.split(/[\s,]+/).filter(Boolean),
     preserveHost: field("preserveHost").checked, multipath: field("multipath").checked,
@@ -678,9 +731,23 @@ form.addEventListener("submit", async (event) => {
     if (change[name] === null) return settingError(name, "Type a number of seconds, or 0 for no limit.");
   }
   const wasRunning = state.running;
+  let conflict = false;
   dirty = false; // so that the answer fills the form; an error brings it back
-  const ok = await act($("save"), () => post("/api/settings", change), (error, name) => { if (error) { dirty = true; settingError(name, error); } });
-  renderSettings();
+  const ok = await act($("save"), () => post("/api/settings", change), (error, name, status) => {
+    if (error) {
+      dirty = true;
+      conflict = status === 409;
+      settingError(name, error);
+    }
+  });
+  if (conflict) {
+    try {
+      const fresh = await client.get("/api/state");
+      if (fresh?.status) { state = fresh; render(); }
+    } catch { /* ignore */ }
+  } else {
+    renderSettings();
+  }
   if (ok) put("settings-note", wasRunning ? "Saved. The tunnel restarted with the new settings." : "Saved.");
 });
 

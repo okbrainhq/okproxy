@@ -5,11 +5,13 @@ import (
 	"encoding/hex"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -512,5 +514,552 @@ func TestUseIdentityRefusalLiveTunnelForDomainsAndTarget(t *testing.T) {
 	bst := b.state()
 	if !bst.Identities[2].Active || bst.Identities[2].Target != "localhost:3003" || bst.Settings.Target != "localhost:3003" {
 		t.Fatalf("persisted switch-with-target lost on reopen: %+v %+v", bst.Identities, bst.Settings)
+	}
+}
+
+func TestB1ImportNeverOverwritesUntrackedOrLegacyPath(t *testing.T) {
+	dir := t.TempDir()
+	k := pkitest.New(t)
+	k.ServerAddr = "edge.example.com:9443"
+	aBytes := file(t, k, k.Client("alice", "a.example.com"))
+	bBytes := file(t, k, k.Client("bob", "b.example.com"))
+
+	// Place A at <state>/identity.okproxy while an explicit identities list exists,
+	// register it by path, unregister it, then import unrelated B.
+	a, _ := open(t, dir)
+	// First establish an explicit empty identities list by adding and removing another key.
+	otherPath := writeKeyFile(t, filepath.Join(t.TempDir(), "other.okproxy"), file(t, k, k.Client("other", "o.example.com")), 0o600)
+	must(t, a.addIdentity(otherPath))
+	must(t, a.removeIdentity(a.state().Identities[0].ID))
+
+	legacyPos := writeKeyFile(t, filepath.Join(dir, "identity.okproxy"), aBytes, 0o600)
+	must(t, a.addIdentity(legacyPos))
+	must(t, a.removeIdentity(a.state().Identities[0].ID))
+
+	_, err := a.importIdentity(bBytes)
+	must(t, err)
+
+	// A at <state>/identity.okproxy MUST stay byte-for-byte untouched!
+	gotA, err := os.ReadFile(legacyPos)
+	must(t, err)
+	if !bytes.Equal(gotA, aBytes) {
+		t.Fatal("B1 regression: importing B overwrote untracked identity.okproxy")
+	}
+	entries := a.state().Identities
+	if len(entries) != 1 || !entries[0].Managed || filepath.Dir(entries[0].Path) != filepath.Join(dir, "identities") {
+		t.Fatalf("imported copy not placed exclusively under identities/: %+v", entries)
+	}
+	// settings.json must store only the filename for managed copies, not an absolute path.
+	rawSettings, err := os.ReadFile(filepath.Join(dir, "settings.json"))
+	must(t, err)
+	if strings.Contains(string(rawSettings), filepath.Join(dir, "identities")) {
+		t.Fatalf("settings.json persisted an absolute path for a managed copy: %s", rawSettings)
+	}
+}
+
+func TestB2SettingsSaveRejectsStaleIdentityID(t *testing.T) {
+	k := pkitest.New(t)
+	k.ServerAddr = "edge.example.com:9443"
+	keyDir := t.TempDir()
+	pA := writeKeyFile(t, filepath.Join(keyDir, "a.okproxy"), file(t, k, k.Client("alice", "a.example.com")), 0o600)
+	pB := writeKeyFile(t, filepath.Join(keyDir, "b.okproxy"), file(t, k, k.Client("bob", "b.example.com")), 0o600)
+
+	s, f := page(t)
+	must(t, s.app.addIdentity(pA))
+	must(t, s.app.addIdentity(pB))
+	st := s.app.state()
+	idA, idB := st.Identities[0].ID, st.Identities[1].ID
+
+	// Configure A=1111 and B=2222, then start A.
+	must(t, s.app.updateSettings([]byte(`{"identityId":"`+idA+`","target":"localhost:1111"}`)))
+	must(t, s.app.useIdentity(idB, "localhost:2222"))
+	must(t, s.app.useIdentity(idA, ""))
+	must(t, s.app.start())
+
+	// Switch to B (simulating a menu bar switch while the web page holds A's draft).
+	must(t, s.app.useIdentity(idB, ""))
+	if f.last().cfg.Identity.Name != "bob" || f.last().cfg.Target != "localhost:2222" {
+		t.Fatalf("expected bob at 2222: %+v", f.last().cfg)
+	}
+
+	// Stale settings save made for A must be rejected with 409 and leave B untouched.
+	w := call(s, "POST", "/api/settings", `{"identityId":"`+idA+`","target":"localhost:1111","parallelSockets":2}`, nil)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict for stale identityId, got %d: %s", w.Code, w.Body)
+	}
+	if cur := s.app.state(); cur.Settings.Target != "localhost:2222" || cur.Identities[1].Target != "localhost:2222" || f.last().cfg.Target != "localhost:2222" {
+		t.Fatalf("B2 regression: stale draft modified B: settings=%+v entries=%+v cfg=%+v", cur.Settings, cur.Identities, f.last().cfg)
+	}
+
+	// Saving with the current active ID succeeds.
+	w = call(s, "POST", "/api/settings", `{"identityId":"`+idB+`","target":"localhost:2222","parallelSockets":2}`, nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("save with matching identityId failed: %d %s", w.Code, w.Body)
+	}
+
+	// Removing B and submitting a draft for B must also be rejected with 409.
+	must(t, s.app.stop())
+	must(t, s.app.removeIdentity(idB))
+	w = call(s, "POST", "/api/settings", `{"identityId":"`+idB+`","target":"localhost:2222"}`, nil)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict after active key removed, got %d: %s", w.Code, w.Body)
+	}
+}
+
+func TestB3PathSwapDifferentClientRefused(t *testing.T) {
+	k := pkitest.New(t)
+	k.ServerAddr = "edge.example.com:9443"
+	otherCA := pkitest.New(t)
+	otherCA.ServerAddr = "edge.example.com:9443"
+
+	keyDir := t.TempDir()
+	aData := file(t, k, k.Client("alice", "a.example.com"))
+	bData := file(t, k, k.Client("bob", "b.example.com"))
+	aOtherCAData := file(t, otherCA, otherCA.Client("alice", "a.example.com"))
+	aPath := writeKeyFile(t, filepath.Join(keyDir, "alice.okproxy"), aData, 0o600)
+
+	a, f := open(t, t.TempDir())
+	must(t, a.addIdentity(aPath))
+	idA := a.state().Identities[0].ID
+	must(t, a.updateSettings([]byte(`{"identityId":"`+idA+`","target":"localhost:1111"}`)))
+	must(t, a.start())
+	runA := f.last()
+
+	// Replace alice's file on disk with bob from the SAME CA while alice is running.
+	writeKeyFile(t, aPath, bData, 0o600)
+
+	// Live runner stays up serving alice; state distinguishes live alice from invalid file on disk.
+	st := a.state()
+	if !st.Running || st.Identity == nil || st.Identity.Name != "alice" {
+		t.Fatalf("B3 regression: live state changed to wrong client: running=%v id=%+v", st.Running, st.Identity)
+	}
+	if st.Identities[0].State != keyStateInvalid || st.Identities[0].Name != "alice" || !strings.Contains(st.Identities[0].Error, `"bob"`) || !strings.Contains(st.Identities[0].Error, `"alice"`) {
+		t.Fatalf("B3 regression: mismatch not flagged clearly: %+v", st.Identities[0])
+	}
+	select {
+	case <-runA.stopped:
+		t.Fatal("live runner was stopped when file on disk changed")
+	default:
+	}
+
+	// Saving tunnel settings while live must refuse rather than running bob at 1111.
+	if err := a.updateSettings([]byte(`{"identityId":"` + idA + `","parallelSockets":2}`)); err == nil || !strings.Contains(err.Error(), `"bob"`) {
+		t.Fatalf("expected mismatch refusal on live settings save, got: %v", err)
+	}
+	select {
+	case <-runA.stopped:
+		t.Fatal("refused live settings save stopped alice")
+	default:
+	}
+
+	// Stop and attempt start -> MUST refuse (never start bob at localhost:1111!).
+	must(t, a.stop())
+	if err := a.start(); err == nil || !strings.Contains(err.Error(), `"bob"`) {
+		t.Fatalf("B3 regression: start accepted swapped client: %v", err)
+	}
+	if f.count() != 1 {
+		t.Fatalf("bob runner should never have started: count=%d", f.count())
+	}
+
+	// Replace with "alice" from a DIFFERENT CA -> MUST also be refused!
+	writeKeyFile(t, aPath, aOtherCAData, 0o600)
+	if err := a.start(); err == nil || !strings.Contains(err.Error(), "different certificate authority") {
+		t.Fatalf("B3 regression: different CA with same name accepted: %v", err)
+	}
+
+	// Replace with a renewed cert for "alice" from the SAME CA -> succeeds!
+	renewed := k.Replace("alice", "a.example.com")
+	writeKeyFile(t, aPath, file(t, k, renewed), 0o600)
+	must(t, a.start())
+	if f.count() != 2 || f.last().cfg.Identity.Serial != renewed.Serial || f.last().cfg.Target != "localhost:1111" {
+		t.Fatalf("same-client renewal failed: count=%d cfg=%+v", f.count(), f.last().cfg)
+	}
+}
+
+func TestB4NoTopLevelRoutingCopyInSettings(t *testing.T) {
+	dir := t.TempDir()
+	k := pkitest.New(t)
+	k.ServerAddr = "edge.example.com:9443"
+	a, _ := open(t, dir)
+
+	_, err := a.importIdentity(file(t, k, k.Client("alice", "a.example.com")))
+	must(t, err)
+	idA := a.state().Identities[0].ID
+	must(t, a.updateSettings([]byte(`{"identityId":"`+idA+`","target":"localhost:1111","server":"s1.example.com:9443","domains":["a.example.com"],"autostart":true}`)))
+
+	pB := writeKeyFile(t, filepath.Join(t.TempDir(), "b.okproxy"), file(t, k, k.Client("bob", "b.example.com")), 0o600)
+	must(t, a.addIdentity(pB))
+	idB := a.state().Identities[1].ID
+	must(t, a.useIdentity(idB, "localhost:2222"))
+
+	// Raw settings.json must NOT contain top-level server, target or domains.
+	raw, err := os.ReadFile(filepath.Join(dir, "settings.json"))
+	must(t, err)
+	var top map[string]any
+	must(t, json.Unmarshal(raw, &top))
+	for _, forbidden := range []string{"server", "target", "domains"} {
+		if _, exists := top[forbidden]; exists {
+			t.Fatalf("B4 regression: top-level %q still present in settings.json: %s", forbidden, raw)
+		}
+	}
+	// Reading into legacy Settings shape must see empty target/server/domains.
+	var oldShape Settings
+	must(t, json.Unmarshal(raw, &oldShape))
+	if oldShape.Target != "" || oldShape.Server != "" || len(oldShape.Domains) != 0 {
+		t.Fatalf("B4 regression: legacy Settings read got routing fields: %+v", oldShape)
+	}
+}
+
+func TestM1CopiedStateDirNeverModifiesOriginal(t *testing.T) {
+	k := pkitest.New(t)
+	k.ServerAddr = "edge.example.com:9443"
+	dir1 := t.TempDir()
+	origData := file(t, k, k.Client("alice", "a.example.com"))
+
+	a1, _ := open(t, dir1)
+	_, err := a1.importIdentity(origData)
+	must(t, err)
+	origEntry := a1.state().Identities[0]
+	origKeyPath := origEntry.Path
+
+	// Copy dir1 (including settings.json and identities/) into dir2.
+	dir2 := t.TempDir()
+	copyFile := func(src, dst string) {
+		t.Helper()
+		b, err := os.ReadFile(src)
+		must(t, err)
+		writeKeyFile(t, dst, b, 0o600)
+	}
+	copyFile(filepath.Join(dir1, "settings.json"), filepath.Join(dir2, "settings.json"))
+	copyFile(origKeyPath, filepath.Join(dir2, "identities", filepath.Base(origKeyPath)))
+
+	// Open dir2 and import a same-CA/name renewal.
+	a2, _ := open(t, dir2)
+	renewed := k.Replace("alice", "a.example.com")
+	renewedData := file(t, k, renewed)
+	_, err = a2.importIdentity(renewedData)
+	must(t, err)
+
+	// dir1's file MUST be completely unchanged!
+	gotOrig, err := os.ReadFile(origKeyPath)
+	must(t, err)
+	if !bytes.Equal(gotOrig, origData) {
+		t.Fatal("M1 regression: renewing in copied state dir modified original state dir")
+	}
+	// dir2's entry must point inside dir2/identities/ and have the renewed serial.
+	e2 := a2.state().Identities[0]
+	if e2.Serial != renewed.Serial || filepath.Dir(e2.Path) != filepath.Join(dir2, "identities") {
+		t.Fatalf("dir2 entry unexpected: %+v", e2)
+	}
+
+	// Legacy 47423f1 settings.json with absolute path pointing at dir1/identities/...
+	// must rebase cleanly into dir3 and never touch dir1!
+	dir3 := t.TempDir()
+	copyFile(origKeyPath, filepath.Join(dir3, "identities", filepath.Base(origKeyPath)))
+	legacyJSON := fmt.Sprintf(`{"activeIdentity":"old1","identities":[{"id":"old1","path":%q,"managed":true}]}`, origKeyPath)
+	writeKeyFile(t, filepath.Join(dir3, "settings.json"), []byte(legacyJSON), 0o600)
+	a3, _ := open(t, dir3)
+	if e3 := a3.state().Identities[0]; e3.State != keyStateOK || filepath.Dir(e3.Path) != filepath.Join(dir3, "identities") {
+		t.Fatalf("M1 rebase failed: %+v", e3)
+	}
+	_, err = a3.importIdentity(renewedData)
+	must(t, err)
+	gotOrigAfter3, err := os.ReadFile(origKeyPath)
+	must(t, err)
+	if !bytes.Equal(gotOrigAfter3, origData) {
+		t.Fatal("M1 regression: rebased legacy state dir modified original dir1")
+	}
+
+	// Ambiguous external path marked managed=true must be refused and never deleted!
+	dir4 := t.TempDir()
+	extPath := writeKeyFile(t, filepath.Join(t.TempDir(), "external.okproxy"), origData, 0o600)
+	ambigJSON := fmt.Sprintf(`{"activeIdentity":"amb1","identities":[{"id":"amb1","path":%q,"managed":true}]}`, extPath)
+	writeKeyFile(t, filepath.Join(dir4, "settings.json"), []byte(ambigJSON), 0o600)
+	a4, _ := open(t, dir4)
+	if e4 := a4.state().Identities[0]; e4.State != keyStateInvalid {
+		t.Fatalf("ambiguous external managed path should be invalid: %+v", e4)
+	}
+	must(t, a4.removeIdentity("amb1"))
+	if _, err := os.Stat(extPath); err != nil {
+		t.Fatalf("ambiguous external path was deleted by removeIdentity: %v", err)
+	}
+}
+
+func TestM2ManagedRenewalChecksBeforeWriteAndPreservesOnSaveFail(t *testing.T) {
+	k := pkitest.New(t)
+	k.ServerAddr = "edge.example.com:9443"
+	dir := t.TempDir()
+	a, f := open(t, dir)
+
+	origData := file(t, k, k.Client("alice", "a1.example.com", "a2.example.com"))
+	_, err := a.importIdentity(origData)
+	must(t, err)
+	idA := a.state().Identities[0].ID
+	origPath := a.state().Identities[0].Path
+	must(t, a.updateSettings([]byte(`{"identityId":"`+idA+`","target":"localhost:3001","domains":["a1.example.com"]}`)))
+	must(t, a.start())
+	run1 := f.last()
+
+	// 1. Replacement omitting the active domain override while live MUST fail BEFORE
+	// writing or stopping the live tunnel.
+	badRenewal := file(t, k, k.Replace("alice", "a2.example.com"))
+	if _, err := a.importIdentity(badRenewal); err == nil || !strings.Contains(err.Error(), "a1.example.com") {
+		t.Fatalf("M2 regression: incompatible live renewal accepted: %v", err)
+	}
+	if f.count() != 1 || !a.state().Running {
+		t.Fatalf("M2 regression: failed renewal disturbed live tunnel: count=%d state=%+v", f.count(), a.state())
+	}
+	select {
+	case <-run1.stopped:
+		t.Fatal("M2 regression: live runner stopped on incompatible renewal")
+	default:
+	}
+	gotOrig, err := os.ReadFile(origPath)
+	must(t, err)
+	if !bytes.Equal(gotOrig, origData) {
+		t.Fatal("M2 regression: original managed file changed on refused renewal")
+	}
+
+	// 2. Force settings.json rename to fail by placing a non-empty directory at settings.json.
+	goodRenewal := file(t, k, k.Replace("alice", "a1.example.com", "a2.example.com"))
+	settingsPath := filepath.Join(dir, "settings.json")
+	savedSettingsBytes, err := os.ReadFile(settingsPath)
+	must(t, err)
+	must(t, os.Remove(settingsPath))
+	must(t, os.Mkdir(settingsPath, 0o700))
+	must(t, os.WriteFile(filepath.Join(settingsPath, "blocker"), []byte("x"), 0o600))
+
+	if _, err := a.importIdentity(goodRenewal); err == nil {
+		t.Fatal("M2 regression: importIdentity succeeded despite settings.json write failure")
+	}
+	// Restore settings.json and verify old managed file is untouched and staged file was cleaned up!
+	must(t, os.RemoveAll(settingsPath))
+	must(t, os.WriteFile(settingsPath, savedSettingsBytes, 0o600))
+
+	gotOrig, err = os.ReadFile(origPath)
+	must(t, err)
+	if !bytes.Equal(gotOrig, origData) {
+		t.Fatal("M2 regression: old managed file overwritten when settings save failed")
+	}
+	entries, err := os.ReadDir(filepath.Join(dir, "identities"))
+	must(t, err)
+	if len(entries) != 1 || entries[0].Name() != filepath.Base(origPath) {
+		t.Fatalf("M2 regression: staged file leaked on settings save failure: %v", entries)
+	}
+	select {
+	case <-run1.stopped:
+		t.Fatal("M2 regression: live runner stopped when settings save failed")
+	default:
+	}
+
+	// 3. Sibling check: clearing target while live via updateSettings must fail before saving!
+	if err := a.updateSettings([]byte(`{"identityId":"` + idA + `","target":""}`)); err == nil || !strings.Contains(err.Error(), "local target") {
+		t.Fatalf("clearing target while live should be refused: %v", err)
+	}
+	if !a.state().Running || a.state().Settings.Target != "localhost:3001" {
+		t.Fatalf("clearing target while live disturbed running tunnel: %+v", a.state())
+	}
+}
+
+func TestM3RemoveManagedCopyFailureTrackedAndRetriable(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 0500 does not prevent root from unlinking files")
+	}
+	k := pkitest.New(t)
+	k.ServerAddr = "edge.example.com:9443"
+	dir := t.TempDir()
+	s, _ := page(t)
+	s.app.logs.close()
+	s.app, _ = open(t, dir)
+
+	_, err := s.app.importIdentity(file(t, k, k.Client("alice", "a.example.com")))
+	must(t, err)
+	_, err = s.app.importIdentity(file(t, k, k.Client("bob", "b.example.com")))
+	must(t, err)
+	st := s.app.state()
+	idB, pathB := st.Identities[1].ID, st.Identities[1].Path
+
+	identitiesDir := filepath.Join(dir, "identities")
+	must(t, os.Chmod(identitiesDir, 0o500))
+	t.Cleanup(func() { _ = os.Chmod(identitiesDir, 0o700) })
+
+	// Removing bob while identities/ is read-only MUST return an error naming pathB
+	// and record pendingDeletes durably.
+	err = s.app.removeIdentity(idB)
+	if err == nil || !strings.Contains(err.Error(), pathB) {
+		t.Fatalf("M3 regression: removeIdentity did not report unlink failure with path: %v", err)
+	}
+	if _, statErr := os.Stat(pathB); statErr != nil {
+		t.Fatalf("expected file to still exist while dir is 0500: %v", statErr)
+	}
+	after := s.app.state()
+	if len(after.Identities) != 1 || !slices.Equal(after.PendingDeletes, []string{pathB}) || !strings.Contains(after.Warning, pathB) {
+		t.Fatalf("M3 regression: pending delete not surfaced: identities=%d pending=%v warning=%q", len(after.Identities), after.PendingDeletes, after.Warning)
+	}
+
+	// Reopening while still 0500 preserves the pending deletion record!
+	reopened, _ := open(t, dir)
+	if !slices.Equal(reopened.state().PendingDeletes, []string{pathB}) {
+		t.Fatalf("pendingDeletes lost across restart: %+v", reopened.state().PendingDeletes)
+	}
+
+	// Restoring directory permissions allows HTTP cleanup retry to remove the file.
+	must(t, os.Chmod(identitiesDir, 0o700))
+	w := call(s, "POST", "/api/identities/cleanup", `{}`, nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("cleanup endpoint failed: %d %s", w.Code, w.Body)
+	}
+	if _, statErr := os.Stat(pathB); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("cleanup did not delete pending file: %v", statErr)
+	}
+	if len(s.app.state().PendingDeletes) != 0 {
+		t.Fatalf("pendingDeletes not cleared: %+v", s.app.state().PendingDeletes)
+	}
+}
+
+func TestM6LiveSwitchUsesCheckedSnapshotWithoutSecondRead(t *testing.T) {
+	k := pkitest.New(t)
+	k.ServerAddr = "edge.example.com:9443"
+	keyDir := t.TempDir()
+	aData := file(t, k, k.Client("alice", "a.example.com"))
+	bData := file(t, k, k.Client("bob", "b.example.com"))
+	pA := writeKeyFile(t, filepath.Join(keyDir, "a.okproxy"), aData, 0o600)
+	pB := writeKeyFile(t, filepath.Join(keyDir, "b.okproxy"), bData, 0o600)
+
+	var failNextBob atomic.Bool
+	var bobParses atomic.Int32
+	o, f := options(t, t.TempDir())
+	o.ParseIdentity = func(data []byte) (*pki.Identity, error) {
+		if bytes.Equal(data, bData) {
+			n := bobParses.Add(1)
+			if failNextBob.Load() && n > 2 {
+				return nil, errors.New("simulated mid-write truncated file on second read")
+			}
+		}
+		return pki.ParseIdentity(data)
+	}
+	a, err := newApp(o)
+	must(t, err)
+	t.Cleanup(func() { a.stop(); a.logs.close() })
+
+	must(t, a.addIdentity(pA))
+	must(t, a.addIdentity(pB)) // parse #1 of B
+	st := a.state()
+	idA, idB := st.Identities[0].ID, st.Identities[1].ID
+	must(t, a.updateSettings([]byte(`{"identityId":"`+idA+`","target":"localhost:1111"}`)))
+	must(t, a.start())
+
+	// Allow parse #2 of B (the preflight read in useIdentity), fail any subsequent read!
+	failNextBob.Store(true)
+	must(t, a.useIdentity(idB, "localhost:2222"))
+
+	if f.count() != 2 || f.last().cfg.Identity.Name != "bob" || f.last().cfg.Target != "localhost:2222" {
+		t.Fatalf("M6 regression: switch did not start from checked snapshot: count=%d cfg=%+v", f.count(), f.last().cfg)
+	}
+	if bobParses.Load() != 2 {
+		t.Fatalf("M6 regression: useIdentity parsed bob %d times (expected 2 total: 1 on add + 1 on preflight)", bobParses.Load())
+	}
+}
+
+func TestM7StateSnapshotNeverMixesTwoActiveKeys(t *testing.T) {
+	k := pkitest.New(t)
+	k.ServerAddr = "edge.example.com:9443"
+	keyDir := t.TempDir()
+	aData := file(t, k, k.Client("alice", "a.example.com"))
+	aData2 := file(t, k, k.Replace("alice", "a.example.com"))
+	bData := file(t, k, k.Client("bob", "b.example.com"))
+	pA := writeKeyFile(t, filepath.Join(keyDir, "a.okproxy"), aData, 0o600)
+	pB := writeKeyFile(t, filepath.Join(keyDir, "b.okproxy"), bData, 0o600)
+
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var pauseOnAlice2 atomic.Bool
+
+	o, _ := options(t, t.TempDir())
+	o.ParseIdentity = func(data []byte) (*pki.Identity, error) {
+		if pauseOnAlice2.Load() && bytes.Equal(data, aData2) {
+			pauseOnAlice2.Store(false)
+			entered <- struct{}{}
+			<-release
+		}
+		return pki.ParseIdentity(data)
+	}
+	a, err := newApp(o)
+	must(t, err)
+	t.Cleanup(func() { a.stop(); a.logs.close() })
+
+	must(t, a.addIdentity(pA))
+	must(t, a.addIdentity(pB))
+	st := a.state()
+	idA, idB := st.Identities[0].ID, st.Identities[1].ID
+	must(t, a.updateSettings([]byte(`{"identityId":"`+idA+`","target":"localhost:1111"}`)))
+	must(t, a.useIdentity(idB, "localhost:2222"))
+	must(t, a.useIdentity(idA, ""))
+
+	// Replace alice's file with renewed alice so state() must re-parse it, and pause inside parser.
+	writeKeyFile(t, pA, aData2, 0o600)
+	pauseOnAlice2.Store(true)
+
+	gotCh := make(chan State, 1)
+	go func() { gotCh <- a.state() }()
+
+	<-entered
+	// Complete switching to Bob while state() is paused on Alice's probe.
+	must(t, a.useIdentity(idB, ""))
+	close(release)
+
+	got := <-gotCh
+	if got.Identity == nil || got.Identity.Name != "bob" || got.Settings.Target != "localhost:2222" {
+		t.Fatalf("M7 regression: active identity/settings mismatch: id=%+v settings=%+v", got.Identity, got.Settings)
+	}
+	if len(got.Identities) != 2 || got.Identities[0].Active || !got.Identities[1].Active {
+		t.Fatalf("M7 regression: mixed active entries with new active identity: %+v", got.Identities)
+	}
+}
+
+func TestM9MaxRegisteredIdentitiesLimitAndStatusSize(t *testing.T) {
+	k := pkitest.New(t)
+	k.ServerAddr = "edge.example.com:9443"
+	keyDir := t.TempDir()
+	a, _ := open(t, t.TempDir())
+
+	// Register 1 managed key + 63 by-path keys = 64 total.
+	managed0Data := file(t, k, k.Client("client-00", "c00.example.com"))
+	_, err := a.importIdentity(managed0Data)
+	must(t, err)
+	for i := 1; i < maxRegisteredIdentities; i++ {
+		name := fmt.Sprintf("client-%02d", i)
+		p := writeKeyFile(t, filepath.Join(keyDir, name+".okproxy"), file(t, k, k.Client(name, name+".example.com")), 0o600)
+		must(t, a.addIdentity(p))
+	}
+	st := a.state()
+	if len(st.Identities) != maxRegisteredIdentities {
+		t.Fatalf("expected %d identities, got %d", maxRegisteredIdentities, len(st.Identities))
+	}
+
+	// 65th addIdentity is refused with a plain message.
+	extraPath := writeKeyFile(t, filepath.Join(keyDir, "client-64.okproxy"), file(t, k, k.Client("client-64", "c64.example.com")), 0o600)
+	if err := a.addIdentity(extraPath); err == nil || !strings.Contains(err.Error(), "at most 64") {
+		t.Fatalf("M9 regression: 65th addIdentity should fail with plain limit message, got: %v", err)
+	}
+
+	// 65th new importIdentity is ALSO refused with a plain message.
+	extraData := file(t, k, k.Client("client-65", "c65.example.com"))
+	if _, err := a.importIdentity(extraData); err == nil || !strings.Contains(err.Error(), "at most 64") {
+		t.Fatalf("M9 regression: 65th importIdentity should fail with plain limit message, got: %v", err)
+	}
+
+	// Replacing an existing managed copy when already at 64 still succeeds!
+	renewed0 := file(t, k, k.Replace("client-00", "c00.example.com"))
+	if _, err := a.importIdentity(renewed0); err != nil {
+		t.Fatalf("replacing existing managed copy at limit should succeed: %v", err)
+	}
+
+	// Check serialized menuStatus size for 64 registered keys.
+	line, err := json.Marshal(menuStatus{Status: st.Status, Autostart: st.Autostart, Identities: st.Identities})
+	must(t, err)
+	t.Logf("64-key menuStatus JSON size: %d bytes", len(line))
+	if len(line) > 2<<20 {
+		t.Fatalf("64-key status line exceeded 2 MiB budget: %d bytes", len(line))
 	}
 }
