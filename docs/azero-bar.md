@@ -1,12 +1,12 @@
 # OkProxy Menu Bar App for Azero OS (sway + waybar)
 
-This directory (`linux/azero-bar/`) provides a native Azero OS menu bar module and GTK 3 control panel for the Go `okproxy` client, paired with a systemd user service so reloading sway or waybar never drops the tunnel.
+`linux/azero-bar/` provides a native Azero OS menu bar module and GTK 3 control panel for the Go `okproxy` client, paired with a systemd user service so reloading sway or waybar never drops the tunnel.
 
 ## Components
 
 - `linux/azero-bar/azero-okproxy`: Python 3 + GTK 3 / GLib program modeled on `/usr/local/bin/azero-net` and `/usr/local/bin/azero-level`:
-  - `azero-okproxy --bar [--dev]`: waybar custom module emitting one JSON line per state change (one Symbols Nerd Font shield icon + Pango-escaped tooltip + CSS class). Reconnects automatically when the backend restarts.
-  - `azero-okproxy [--dev] [--toggle]`: top-right floating GTK 3 control panel showing tunnel status, server, domains, local target, Start/Stop, Start automatically, registered key files (name, path, expiry, state, Use, Add key file… via native file chooser), and Open settings (opens the local web UI in the browser). With `--toggle`, a second click closes the panel and opening it closes sibling Azero bar panels (`azero-net`, `azero-volume`, `azero-light`). Placed at top-right at runtime via `swaymsg`, so no `~/.config/sway/config` edit is needed.
+  - `azero-okproxy --bar [--dev] [--socket PATH]`: waybar custom module emitting one JSON line per state change (one Symbols Nerd Font shield icon + Pango-escaped tooltip + CSS class). Reconnects automatically when the backend restarts.
+  - `azero-okproxy [--dev] [--socket PATH] [--toggle]`: top-right floating GTK 3 control panel showing tunnel status, server, domains, local target, Start/Stop, Start automatically, registered key files (name, path, local target, expiry, state, Use, Add key file… via native file chooser; offers **Open settings** in the banner when **Use** is refused for a missing local target), and Open settings (opens the local web UI in the browser). With `--toggle`, a second click closes the panel and opening it closes sibling Azero bar panels (`azero-net`, `azero-volume`, `azero-light`, and the other `azero-okproxy` instance). Placed at top-right at runtime via `swaymsg`, so no `~/.config/sway/config` edit is needed.
 - `linux/azero-bar/okproxy-app.service` and `linux/azero-bar/okproxy-app-dev.service`: systemd user units running `okproxy app --menu-socket %t/okproxy-go/menu.sock` (or `--dev` and `%t/okproxy-go-dev/menu.sock`) under `default.target`.
 - `scripts/deploy/azero-bar.sh`: per-user installer (`install`, `status`, `uninstall`, `--dev`, `--dry-run`, `--binary PATH`) requiring no `sudo`.
 

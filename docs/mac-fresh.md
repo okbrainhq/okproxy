@@ -47,25 +47,15 @@ The embedded `okproxy` binary is built with `CGO_ENABLED=0` and version-stamped,
 
 ## 2. Dry Run First
 
-Always preview the install with `--dry-run`. It runs every validation check (bundle structure, bundle ID, `AppImportLegacy=false`, code signature, target/domain syntax, and `okproxy ca inspect` on any `--identity` file) without modifying any files or processes:
+Always preview the install with `--dry-run`. It runs every validation check (bundle structure, bundle ID, `AppImportLegacy=false`, code signature, and any optional flags) without modifying any files or processes:
 
 ```bash
-# Minimal fresh install (configure identity and target in the web UI after launch)
 scripts/deploy/mac-fresh.sh install --dry-run
-
-# Or pre-seed a fresh client identity and local target
-scripts/deploy/mac-fresh.sh install \
-  --identity ~/mac-new.okproxy \
-  --target localhost:3000 \
-  --multipath \
-  --autostart \
-  --dry-run
 ```
 
 Confirm in the dry-run output that:
 - `App` points to `~/Applications/OkProxy Go.app`
 - `State dir` is `~/.okproxy-go` (never `~/.okproxy`)
-- `Identity` shows the **new** server address (`server=...`)
 
 ## 3. Install and Launch
 
@@ -75,22 +65,14 @@ Run the same command without `--dry-run`:
 scripts/deploy/mac-fresh.sh install
 ```
 
-Or with pre-seeded identity/settings:
-
-```bash
-scripts/deploy/mac-fresh.sh install \
-  --identity ~/mac-new.okproxy \
-  --target localhost:3000 \
-  --multipath \
-  --autostart
-```
-
-Use `--no-launch` if you want to install the bundle and state without opening it yet.
+Use `--no-launch` if you want to install the bundle and state directory without opening the app yet.
 
 After launching:
-1. Click the **shield-bolt** icon in the menu bar (`OkProxy Go`) -> **Add Key File…** to register a `.okproxy` client key file in place by path, switch keys from the **Client Key** submenu, or choose **Open OkProxy Go** (or visit `http://127.0.0.1:4781/`).
-2. Set your local target (`host:port`) for the active key and start the tunnel.
+1. Click the **shield-bolt** icon in the menu bar (`OkProxy Go`) -> **Add Key File…** to register a `.okproxy` client key file in place by path (recommended location: `~/.okproxy-keys/`), switch keys from the **Client Key** submenu, or choose **Open OkProxy Go** (or visit `http://127.0.0.1:4781/`).
+2. Set your local target (`host:port`) for the active key in the web UI and start the tunnel.
 3. Optionally add `~/Applications/OkProxy Go.app` under **System Settings -> General -> Login Items** so it starts after a Mac reboot, and enable **Start Automatically** in the menu bar or web UI.
+
+> Note: `mac-fresh.sh` still accepts legacy `--identity` / `--target` / `--domain` / `--autostart` pre-seeding flags, which write `~/.okproxy-go/identity.okproxy` and top-level fields in `settings.json`. Current `okproxy app` does not auto-migrate `identity.okproxy` and ignores top-level `target` and `domains` in `settings.json` (each registered key stores its own routing settings). Any file placed at `~/.okproxy-go/identity.okproxy` appears in the web UI's **Found** list so you can register it in one click and set its local target there.
 
 ## Where to Store `.okproxy` Key Files
 
@@ -104,7 +86,7 @@ chmod 600 ~/.okproxy-keys/laptop.okproxy
 ```
 
 - **Avoid keeping key files in `~/Downloads`, `~/Desktop`, or `~/Documents`:** macOS protects those folders with TCC folder permissions, so referencing a key file stored there makes macOS ask for folder access permission again later (for example after an app rebuild or update) and can block automatic reconnects.
-- **No unsolicited prompts:** OkProxy Go never scans `~/Downloads`, `~/Desktop`, or `~/Documents`. In the web UI, automatic discovery only checks `~/` and `~/.okproxy-keys/`, and **Add Key File…** opens the native file picker directly in `~/.okproxy-keys/` when that folder exists.
+- **No unsolicited prompts:** OkProxy Go never scans `~/Downloads`, `~/Desktop`, or `~/Documents`. In the web UI, automatic discovery only checks `~/`, `~/.okproxy-keys/`, and any unregistered `identity.okproxy` in the state directory, and **Add Key File…** opens the native file picker directly in `~/.okproxy-keys/` when that folder exists.
 - **Used in place:** Key files added by path are never copied, modified, or deleted by OkProxy Go, and are re-read on tunnel start so replacing a file with a renewed key takes effect on restart.
 
 ## 4. Check Status
@@ -113,11 +95,11 @@ chmod 600 ~/.okproxy-keys/laptop.okproxy
 scripts/deploy/mac-fresh.sh status
 ```
 
-Shows the installed bundle version and ID, whether `OkProxyGo` / `okproxy` processes from that bundle are running, whether `~/.okproxy-go/identity.okproxy` and `settings.json` exist, and whether `http://127.0.0.1:4781/` is responding.
+Shows the installed bundle version and ID, whether `OkProxyGo` / `okproxy` processes from that bundle are running, whether `settings.json` (and any legacy `~/.okproxy-go/identity.okproxy`) exist, and whether `http://127.0.0.1:4781/` is responding.
 
 ## 5. Updating OkProxy Go
 
-Rebuild and re-run `install` with `--restart` (stops **only** `~/Applications/OkProxy Go.app` cleanly via `SIGTERM`, keeps your existing `~/.okproxy-go/identity.okproxy` and `settings.json`, swaps the bundle, and relaunches):
+Rebuild and re-run `install` with `--restart` (stops **only** `~/Applications/OkProxy Go.app` cleanly via `SIGTERM`, keeps your existing `~/.okproxy-go/` state — `settings.json`, registered keys, and any imported copies under `identities/` — swaps the bundle, and relaunches):
 
 ```bash
 macos/scripts/build.sh --prod
