@@ -88,10 +88,24 @@ scripts/deploy/mac-fresh.sh install \
 Use `--no-launch` if you want to install the bundle and state without opening it yet.
 
 After launching:
-1. Click the **shield-bolt** icon in the menu bar (`OkProxy Go`) -> **Open OkProxy Go** (or visit `http://127.0.0.1:4781/`).
-2. If you did not pass `--identity`, drag and drop your new `.okproxy` identity file onto the setup page.
-3. Set your local target (`host:port`) and start the tunnel.
-4. Optionally add `~/Applications/OkProxy Go.app` under **System Settings -> General -> Login Items** so it starts after a Mac reboot, and enable **Start Automatically** in the menu bar or web UI.
+1. Click the **shield-bolt** icon in the menu bar (`OkProxy Go`) -> **Add Key File…** to register a `.okproxy` client key file in place by path, switch keys from the **Client Key** submenu, or choose **Open OkProxy Go** (or visit `http://127.0.0.1:4781/`).
+2. Set your local target (`host:port`) for the active key and start the tunnel.
+3. Optionally add `~/Applications/OkProxy Go.app` under **System Settings -> General -> Login Items** so it starts after a Mac reboot, and enable **Start Automatically** in the menu bar or web UI.
+
+## Where to Store `.okproxy` Key Files
+
+**`~/.okproxy-keys/` is the best place to store client key files on macOS** (with `0700` on the folder and `0600` on each `.okproxy` file):
+
+```bash
+mkdir -p ~/.okproxy-keys
+chmod 700 ~/.okproxy-keys
+mv /path/to/laptop.okproxy ~/.okproxy-keys/
+chmod 600 ~/.okproxy-keys/laptop.okproxy
+```
+
+- **Avoid keeping key files in `~/Downloads`, `~/Desktop`, or `~/Documents`:** macOS protects those folders with TCC folder permissions, so referencing a key file stored there makes macOS ask for folder access permission again later (for example after an app rebuild or update) and can block automatic reconnects.
+- **No unsolicited prompts:** OkProxy Go never scans `~/Downloads`, `~/Desktop`, or `~/Documents`. In the web UI, automatic discovery only checks `~/` and `~/.okproxy-keys/`, and **Add Key File…** opens the native file picker directly in `~/.okproxy-keys/` when that folder exists.
+- **Used in place:** Key files added by path are never copied, modified, or deleted by OkProxy Go, and are re-read on tunnel start so replacing a file with a renewed key takes effect on restart.
 
 ## 4. Check Status
 

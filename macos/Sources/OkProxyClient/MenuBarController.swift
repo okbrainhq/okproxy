@@ -15,6 +15,9 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private let openMenuItem = NSMenuItem(title: "Open OkProxy Go", action: nil, keyEquivalent: "o")
     private let toggleMenuItem = NSMenuItem(title: "Start", action: nil, keyEquivalent: "")
     private let autostartMenuItem = NSMenuItem(title: "Start Automatically", action: nil, keyEquivalent: "")
+    private let clientKeyMenuItem = NSMenuItem(title: "Client Key", action: nil, keyEquivalent: "")
+    private let clientKeySubmenu = NSMenu(title: "Client Key")
+    private let addKeyFileMenuItem = NSMenuItem(title: "Add Key File…", action: nil, keyEquivalent: "")
     private let quitMenuItem = NSMenuItem(title: "Quit OkProxy Go", action: nil, keyEquivalent: "q")
 
     private let getSnapshot: () -> ShellSnapshot
@@ -22,8 +25,12 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private let onRetry: () -> Void
     private let onToggleTunnel: (Bool) -> Void
     private let onToggleAutostart: (Bool) -> Void
+    private let onAddKeyFile: () -> Void
+    private let onSelectClientKey: (ClientKeyMenuItem) -> Void
 
     private var lastPresentation: MenuPresentation?
+    private var lastClientKeyItems: [ClientKeyMenuItem]?
+    private var lastClientKeyEmptyTitle: String?
 
     init(
         appName: String,
@@ -32,7 +39,9 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         onOpen: @escaping () -> Void,
         onRetry: @escaping () -> Void,
         onToggleTunnel: @escaping (Bool) -> Void,
-        onToggleAutostart: @escaping (Bool) -> Void
+        onToggleAutostart: @escaping (Bool) -> Void,
+        onAddKeyFile: @escaping () -> Void,
+        onSelectClientKey: @escaping (ClientKeyMenuItem) -> Void
     ) {
         self.appName = appName
         self.isDev = isDev
@@ -41,10 +50,13 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         self.onRetry = onRetry
         self.onToggleTunnel = onToggleTunnel
         self.onToggleAutostart = onToggleAutostart
+        self.onAddKeyFile = onAddKeyFile
+        self.onSelectClientKey = onSelectClientKey
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         menu = NSMenu(title: appName)
         menu.autoenablesItems = false
+        clientKeySubmenu.autoenablesItems = false
 
         super.init()
         configureMenu()
@@ -68,6 +80,11 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         autostartMenuItem.target = self
         autostartMenuItem.action = #selector(handleToggleAutostart)
 
+        clientKeyMenuItem.submenu = clientKeySubmenu
+
+        addKeyFileMenuItem.target = self
+        addKeyFileMenuItem.action = #selector(handleAddKeyFile)
+
         quitMenuItem.target = self
         quitMenuItem.action = #selector(handleQuit)
 
@@ -78,6 +95,9 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         menu.addItem(openMenuItem)
         menu.addItem(toggleMenuItem)
         menu.addItem(autostartMenuItem)
+        menu.addItem(.separator())
+        menu.addItem(clientKeyMenuItem)
+        menu.addItem(addKeyFileMenuItem)
         menu.addItem(.separator())
         menu.addItem(quitMenuItem)
 
@@ -108,9 +128,44 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         autostartMenuItem.state = presentation.autostartChecked ? .on : .off
         autostartMenuItem.isEnabled = presentation.canToggleAutostart
 
+        clientKeyMenuItem.isEnabled = presentation.canOpenClientKeyMenu
+        addKeyFileMenuItem.isEnabled = presentation.canAddKeyFile
+        refreshClientKeySubmenu(presentation: presentation)
+
         quitMenuItem.title = presentation.quitTitle
 
         updateStatusButton(presentation: presentation)
+    }
+
+    private func refreshClientKeySubmenu(presentation: MenuPresentation) {
+        if lastClientKeyItems == presentation.clientKeyItems
+            && lastClientKeyEmptyTitle == presentation.clientKeyEmptyTitle {
+            return
+        }
+        lastClientKeyItems = presentation.clientKeyItems
+        lastClientKeyEmptyTitle = presentation.clientKeyEmptyTitle
+
+        clientKeySubmenu.removeAllItems()
+        if presentation.clientKeyItems.isEmpty {
+            let emptyItem = NSMenuItem(title: presentation.clientKeyEmptyTitle, action: nil, keyEquivalent: "")
+            emptyItem.isEnabled = false
+            clientKeySubmenu.addItem(emptyItem)
+            return
+        }
+
+        for keyItem in presentation.clientKeyItems {
+            let item = NSMenuItem(
+                title: keyItem.title,
+                action: keyItem.isEnabled ? #selector(handleSelectClientKey(_:)) : nil,
+                keyEquivalent: ""
+            )
+            item.target = keyItem.isEnabled ? self : nil
+            item.isEnabled = keyItem.isEnabled
+            item.state = keyItem.isChecked ? .on : .off
+            item.representedObject = keyItem
+            item.toolTip = keyItem.toolTip
+            clientKeySubmenu.addItem(item)
+        }
     }
 
     func menuWillOpen(_ menu: NSMenu) {
@@ -273,6 +328,25 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             return
         }
         onToggleAutostart(!presentation.autostartChecked)
+    }
+
+    @objc private func handleAddKeyFile() {
+        guard let presentation = lastPresentation, presentation.canAddKeyFile else {
+            NSSound.beep()
+            return
+        }
+        onAddKeyFile()
+    }
+
+    @objc private func handleSelectClientKey(_ sender: NSMenuItem) {
+        guard let item = sender.representedObject as? ClientKeyMenuItem, item.isEnabled else {
+            NSSound.beep()
+            return
+        }
+        if item.isActive {
+            return
+        }
+        onSelectClientKey(item)
     }
 
     @objc private func handleQuit() {

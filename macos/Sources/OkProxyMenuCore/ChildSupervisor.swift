@@ -38,19 +38,22 @@ public struct ChildConfiguration: Equatable, Sendable {
     public var environment: [String: String]?
     public var legacySettings: LegacyImportSettings?
     public var restartPolicy: RestartPolicy
+    public var maxStatusLineBytes: Int
 
     public init(
         executableURL: URL,
         arguments: [String],
         environment: [String: String]? = nil,
         legacySettings: LegacyImportSettings? = nil,
-        restartPolicy: RestartPolicy = RestartPolicy()
+        restartPolicy: RestartPolicy = RestartPolicy(),
+        maxStatusLineBytes: Int = MenuProtocol.maxStatusLineBytes
     ) {
         self.executableURL = executableURL
         self.arguments = arguments
         self.environment = environment
         self.legacySettings = legacySettings
         self.restartPolicy = restartPolicy
+        self.maxStatusLineBytes = maxStatusLineBytes
     }
 }
 
@@ -67,6 +70,7 @@ public final class ChildSupervisor {
     public private(set) var snapshot = ShellSnapshot()
     public var onSnapshotChange: ((ShellSnapshot) -> Void)?
     public var onReadyURL: ((URL) -> Void)?
+    public var onBackendError: ((String) -> Void)?
 
     private let config: ChildConfiguration
     private var process: Process?
@@ -106,6 +110,7 @@ public final class ChildSupervisor {
         restartTask = nil
         consecutiveRestarts = 0
         snapshot.errorMessage = nil
+        snapshot.protocolError = nil
         snapshot.lockedByAnotherInstance = false
         snapshot.restartLimitReached = false
         emitSnapshot()
@@ -117,13 +122,23 @@ public final class ChildSupervisor {
     /// Sends a JSON-line command to the running child.
     @discardableResult
     public func send(_ command: MenuCommand) -> Bool {
-        guard let handle = stdinHandle, !isStopping else { return false }
+        if case .success = sendCommand(command) {
+            return true
+        }
+        return false
+    }
+
+    /// Sends a JSON-line command to the running child, returning the failure reason.
+    public func sendCommand(_ command: MenuCommand) -> Result<Void, Error> {
+        guard let handle = stdinHandle, !isStopping else {
+            return .failure(MenuProtocolError.backendNotRunning)
+        }
         do {
             let payload = try MenuProtocol.encodeCommand(command)
             try handle.write(contentsOf: payload)
-            return true
+            return .success(())
         } catch {
-            return false
+            return .failure(error)
         }
     }
 
@@ -223,13 +238,16 @@ public final class ChildSupervisor {
         snapshot.isRestarting = false
         snapshot.url = nil
         snapshot.status = nil
+        snapshot.identities = []
         snapshot.lockedByAnotherInstance = false
         snapshot.restartLimitReached = false
         snapshot.errorMessage = nil
+        snapshot.protocolError = nil
         emitSnapshot()
 
         let stdoutReader = stdoutPipe.fileHandleForReading
         let stderrReader = stderrPipe.fileHandleForReading
+        let maxLineBytes = config.maxStatusLineBytes
 
         // Drain stderr on a GCD thread (never blocking Swift's cooperative pool)
         // using raw POSIX read(2) so bytes arrive without Foundation's upToCount buffering.
@@ -264,26 +282,23 @@ public final class ChildSupervisor {
 
         readTask = Task { [weak self] in
             // Read newline-delimited JSON lines using POSIX read(2) on a GCD
-            // thread so each short JSON line is delivered immediately.
-            let lineStream = AsyncStream<Data> { continuation in
+            // thread so each line is delivered immediately and lines up to
+            // maxLineBytes (default 2 MiB) are framed in O(N) time.
+            let lineStream = AsyncStream<FramedLine> { continuation in
                 DispatchQueue.global(qos: .userInitiated).async {
                     defer {
                         try? stdoutReader.close()
                         continuation.finish()
                     }
                     let fd = stdoutReader.fileDescriptor
-                    var buffer = Data()
-                    var chunk = [UInt8](repeating: 0, count: 8192)
+                    var framer = LineFramer(maxLineBytes: maxLineBytes)
+                    var chunk = [UInt8](repeating: 0, count: 65536)
                     while true {
                         let n = Darwin.read(fd, &chunk, chunk.count)
                         if n > 0 {
-                            buffer.append(contentsOf: chunk[0..<n])
-                            while let nl = buffer.firstIndex(of: 0x0A) {
-                                let line = buffer.prefix(upTo: nl)
-                                buffer.removeSubrange(...nl)
-                                if !line.isEmpty {
-                                    continuation.yield(Data(line))
-                                }
+                            let frames = framer.append(Data(chunk[0..<n]))
+                            for frame in frames {
+                                continuation.yield(frame)
                             }
                         } else if n == 0 {
                             break
@@ -293,8 +308,8 @@ public final class ChildSupervisor {
                             break
                         }
                     }
-                    if !buffer.isEmpty {
-                        continuation.yield(buffer)
+                    for frame in framer.finish() {
+                        continuation.yield(frame)
                     }
                 }
             }
@@ -302,9 +317,14 @@ public final class ChildSupervisor {
             var receivedURL = false
             var lastJSONError: String?
 
-            for await line in lineStream {
+            for await framed in lineStream {
                 guard let self, self.process === proc else { break }
-                self.handleLine(line, receivedURL: &receivedURL, lastJSONError: &lastJSONError)
+                switch framed {
+                case .line(let line):
+                    self.handleLine(line, receivedURL: &receivedURL, lastJSONError: &lastJSONError)
+                case .tooLarge(let limit):
+                    self.handleOversizedLine(limit: limit)
+                }
             }
 
             // Reap the child on a GCD thread so Swift's cooperative pool never blocks.
@@ -328,6 +348,14 @@ public final class ChildSupervisor {
         }
     }
 
+    private func handleOversizedLine(limit: Int) {
+        guard !isStopping else { return }
+        let message = MenuProtocol.oversizedStatusMessage(limitBytes: limit)
+        snapshot.protocolError = message
+        snapshot.errorMessage = message
+        emitSnapshot()
+    }
+
     private func handleLine(_ line: Data, receivedURL: inout Bool, lastJSONError: inout String?) {
         guard !isStopping else { return }
         guard let event = try? MenuProtocol.decodeEvent(from: line) else {
@@ -335,6 +363,7 @@ public final class ChildSupervisor {
         }
 
         var changed = false
+        var backendError: String?
 
         if let rawURL = event.url, let validURL = MenuProtocol.validatedLoopbackURL(rawURL) {
             receivedURL = true
@@ -357,6 +386,8 @@ public final class ChildSupervisor {
             if let autostart = event.autostart {
                 snapshot.autostart = autostart
             }
+            snapshot.identities = event.identities ?? []
+            snapshot.protocolError = nil
             // Fresh status replaces any prior transient command error; failed
             // tunnel errors live on status.error itself.
             snapshot.errorMessage = nil
@@ -366,11 +397,15 @@ public final class ChildSupervisor {
         if let error = event.error, !error.isEmpty {
             lastJSONError = error
             snapshot.errorMessage = error
+            backendError = error
             changed = true
         }
 
         if changed {
             emitSnapshot()
+        }
+        if let backendError {
+            onBackendError?(backendError)
         }
     }
 
@@ -387,6 +422,8 @@ public final class ChildSupervisor {
         readTask = nil
         snapshot.isBackendRunning = false
         snapshot.url = nil
+        snapshot.identities = []
+        snapshot.protocolError = nil
 
         if isStopping {
             snapshot.isRestarting = false

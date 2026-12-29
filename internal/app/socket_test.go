@@ -25,6 +25,18 @@ type socketMessage struct {
 	Identities []IdentityEntry `json:"identities"`
 }
 
+func shortSocketTempDir(t *testing.T) string {
+	t.Helper()
+	// macOS sockaddr_un.sun_path is limited to 104 bytes, whereas t.TempDir()
+	// under /var/folders/.../<long test name> already approaches that limit.
+	dir, err := os.MkdirTemp("/tmp", "okp-sock-*")
+	if err != nil {
+		return t.TempDir()
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	return dir
+}
+
 func dialMenuSocket(t *testing.T, sockPath string) (net.Conn, chan socketMessage, func(string)) {
 	t.Helper()
 	conn, err := net.Dial("unix", sockPath)
@@ -82,7 +94,7 @@ func TestMenuSocketMultiClientAndCommands(t *testing.T) {
 
 	stateDir := t.TempDir()
 	// Parent directory does not exist yet: app must create it with 0700 and socket with 0600.
-	sockDir := filepath.Join(t.TempDir(), "okproxy-go")
+	sockDir := filepath.Join(shortSocketTempDir(t), "okproxy-go")
 	sockPath := filepath.Join(sockDir, "menu.sock")
 
 	o, fl := options(t, stateDir)
@@ -184,7 +196,7 @@ func TestMenuSocketStuckClientDropped(t *testing.T) {
 	t.Cleanup(func() { menuWriteTimeout = origTimeout })
 
 	stateDir := t.TempDir()
-	sockPath := filepath.Join(t.TempDir(), "okproxy-go", "menu.sock")
+	sockPath := filepath.Join(shortSocketTempDir(t), "okproxy-go", "menu.sock")
 	o, _ := options(t, stateDir)
 	o.MenuSocket = sockPath
 	_, quit, done := start(t, o)
@@ -219,7 +231,7 @@ func TestMenuSocketStuckClientDropped(t *testing.T) {
 
 func TestMenuSocketStaleAndPermissions(t *testing.T) {
 	// 1. Stale socket is removed and replaced.
-	sockDir := filepath.Join(t.TempDir(), "okproxy-go")
+	sockDir := filepath.Join(shortSocketTempDir(t), "okproxy-go")
 	must(t, os.MkdirAll(sockDir, 0o700))
 	sockPath := filepath.Join(sockDir, "menu.sock")
 	staleLn, err := net.ListenUnix("unix", &net.UnixAddr{Name: sockPath, Net: "unix"})
@@ -253,7 +265,7 @@ func TestMenuSocketStaleAndPermissions(t *testing.T) {
 	}
 
 	// 3. Parent directory with bad permissions (0755) is refused.
-	badDir := filepath.Join(t.TempDir(), "open-dir")
+	badDir := filepath.Join(shortSocketTempDir(t), "open-dir")
 	must(t, os.MkdirAll(badDir, 0o755))
 	must(t, os.Chmod(badDir, 0o755))
 	o3, _ := options(t, t.TempDir())
@@ -272,7 +284,7 @@ func TestMenuSocketStaleAndPermissions(t *testing.T) {
 }
 
 func TestM8MenuSocketRefusesLiveSocketFromSecondStateDir(t *testing.T) {
-	sockDir := filepath.Join(t.TempDir(), "okproxy-go")
+	sockDir := filepath.Join(shortSocketTempDir(t), "okproxy-go")
 	sockPath := filepath.Join(sockDir, "menu.sock")
 
 	// 1. Start first app with stateDir1 on sockPath.

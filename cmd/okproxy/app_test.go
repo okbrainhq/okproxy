@@ -89,7 +89,14 @@ func TestAppProgram(t *testing.T) {
 func TestAppMenuSocketProgram(t *testing.T) {
 	home, bin := t.TempDir(), program(t)
 	stateDir := filepath.Join(home, "state")
-	sockDir := filepath.Join(home, "run", "okproxy-go")
+	// Use /tmp for the Unix socket path so it stays within macOS's 104-byte sun_path limit.
+	sockBase, err := os.MkdirTemp("/tmp", "okp-sock-*")
+	if err != nil {
+		sockBase = t.TempDir()
+	} else {
+		t.Cleanup(func() { os.RemoveAll(sockBase) })
+	}
+	sockDir := filepath.Join(sockBase, "okproxy-go")
 	sockPath := filepath.Join(sockDir, "menu.sock")
 	port := freePort(t)
 

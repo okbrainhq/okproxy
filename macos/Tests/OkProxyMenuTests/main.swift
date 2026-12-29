@@ -803,6 +803,343 @@ func testChildExitsOnParentSIGKILL() async throws {
                "grandchild did not observe stdin-eof on parent SIGKILL")
 }
 
+// MARK: - Client Key Protocol, Submenu Presentation, Error Alerts & Large Lines
+
+@MainActor
+func testEncodeAndDecodeClientKeyProtocol() async throws {
+    try expectEqual(
+        String(decoding: try MenuProtocol.encodeCommand(.addIdentity(path: "/Users/me/.okproxy-keys/app1.okproxy")), as: UTF8.self),
+        "{\"cmd\":\"add-identity\",\"path\":\"\\/Users\\/me\\/.okproxy-keys\\/app1.okproxy\"}\n"
+    )
+    try expectEqual(
+        String(decoding: try MenuProtocol.encodeCommand(.useIdentity(id: "k1")), as: UTF8.self),
+        "{\"cmd\":\"use-identity\",\"id\":\"k1\"}\n"
+    )
+    try expectEqual(
+        String(decoding: try MenuProtocol.encodeCommand(.useIdentity(id: "k2", target: "localhost:4000")), as: UTF8.self),
+        "{\"cmd\":\"use-identity\",\"id\":\"k2\",\"target\":\"localhost:4000\"}\n"
+    )
+    try expectEqual(
+        String(decoding: try MenuProtocol.encodeCommand(.removeIdentity(id: "k3")), as: UTF8.self),
+        "{\"cmd\":\"remove-identity\",\"id\":\"k3\"}\n"
+    )
+
+    // Status line WITHOUT `identities` must decode cleanly with nil identities.
+    let withoutIdentities = try MenuProtocol.decodeEvent(from: Data("""
+    {"status":{"v":1,"state":"stopped","name":"legacy"},"autostart":false}
+    """.utf8))
+    try expectNil(withoutIdentities.identities)
+    try expectEqual(withoutIdentities.status?.name, "legacy")
+
+    // Status line with `identities: null` must also decode cleanly.
+    let nullIdentities = try MenuProtocol.decodeEvent(from: Data("""
+    {"status":{"v":1,"state":"stopped","name":""},"autostart":false,"identities":null}
+    """.utf8))
+    try expectNil(nullIdentities.identities)
+
+    // Full identities entry including `target` and partial/missing optional fields.
+    let withIdentities = try MenuProtocol.decodeEvent(from: Data("""
+    {"status":{"v":1,"state":"connected","name":"alpha","target":"localhost:3000"},"autostart":true,"identities":[{"id":"k1","path":"/Users/me/.okproxy-keys/alpha.okproxy","managed":false,"active":true,"state":"ok","error":"","name":"alpha","server":"t.example.com:9443","target":"localhost:3000","domains":["alpha.example.com"],"expires":"2027-12-28T00:00:00Z","serial":"0001","keys":[{"algorithm":"ML-DSA-87","fingerprint":"aaaa"}],"serverState":"accepted"},{"id":"k2","name":"minimal"}]}
+    """.utf8))
+    let ids = try expectNotNil(withIdentities.identities)
+    try expectEqual(ids.count, 2)
+    try expectEqual(ids[0].id, "k1")
+    try expectEqual(ids[0].target, "localhost:3000")
+    try expectEqual(ids[0].active, true)
+    try expectEqual(ids[0].keys.count, 1)
+    try expectEqual(ids[0].serverState, "accepted")
+    try expectEqual(ids[1].id, "k2")
+    try expectEqual(ids[1].name, "minimal")
+    try expectEqual(ids[1].state, "ok")
+    try expectEqual(ids[1].target, "")
+    try expectEqual(ids[1].hasTarget, false)
+    try expectEqual(ids[1].isUsable, true)
+}
+
+@MainActor
+func testClientKeySubmenuPresentationAndDisabledReasons() async throws {
+    let url = URL(string: "http://127.0.0.1:4781/")!
+
+    // Empty list when running.
+    let emptyPres = MenuPresentation.from(
+        ShellSnapshot(isBackendRunning: true, url: url, status: TunnelStatus(state: "stopped", name: ""), identities: []),
+        appName: "OkProxy Go"
+    )
+    try expect(emptyPres.canAddKeyFile)
+    try expect(emptyPres.canOpenClientKeyMenu)
+    try expectEqual(emptyPres.clientKeyItems, [])
+    try expectEqual(emptyPres.clientKeyEmptyTitle, "No key files registered")
+
+    // Offline disables key actions.
+    let offlinePres = MenuPresentation.from(ShellSnapshot(isBackendRunning: false), appName: "OkProxy Go")
+    try expect(!offlinePres.canAddKeyFile)
+    try expect(!offlinePres.canOpenClientKeyMenu)
+
+    // Mixed usable, active, no-target, duplicate-name, and unusable keys.
+    let entries: [IdentityEntry] = [
+        IdentityEntry(id: "id-1", path: "/Users/me/.okproxy-keys/app.okproxy", managed: false, active: true, state: "ok", name: "app", target: "localhost:3000"),
+        IdentityEntry(id: "id-2", path: "/Users/me/.okproxy-go/identities/a.okproxy", managed: true, active: false, state: "ok", name: "app", target: ""),
+        IdentityEntry(id: "id-3", path: "/Users/me/.okproxy-keys/gone.okproxy", state: "missing", error: "File not found at /Users/me/.okproxy-keys/gone.okproxy.", name: "gone"),
+        IdentityEntry(id: "id-4", path: "/Users/me/.okproxy-keys/open.okproxy", state: "insecure", error: "readable by group or others (mode 0644). Restrict it with: chmod 600", name: "open"),
+        IdentityEntry(id: "id-5", path: "/Users/me/.okproxy-keys/link.okproxy", state: "insecure", error: "is a symbolic link. Use the real path", name: "link"),
+        IdentityEntry(id: "id-6", path: "/Users/me/.okproxy-keys/old.okproxy", state: "expired", error: "This identity expired at 2025-01-01", name: "old"),
+        IdentityEntry(id: "id-7", path: "/Users/me/.okproxy-keys/srv.okproxy", state: "invalid", error: "This is a server identity file, not a client key file.", name: "srv"),
+        IdentityEntry(id: "id-8", path: "/Users/me/.okproxy-keys/bad.okproxy", state: "invalid", error: "corrupt file", name: ""),
+    ]
+
+    let pres = MenuPresentation.from(
+        ShellSnapshot(isBackendRunning: true, url: url, status: TunnelStatus(state: "connected", target: "localhost:3000", name: "app"), identities: entries),
+        appName: "OkProxy Go"
+    )
+    try expectEqual(pres.clientKeyItems.count, 8)
+
+    // Active key has checkmark and shows target; duplicate name disambiguated.
+    try expectEqual(pres.clientKeyItems[0].isChecked, true)
+    try expectEqual(pres.clientKeyItems[0].isActive, true)
+    try expectEqual(pres.clientKeyItems[0].isEnabled, true)
+    try expectEqual(pres.clientKeyItems[0].hasTarget, true)
+    try expect(pres.clientKeyItems[0].title.contains("localhost:3000"))
+
+    // Usable key without local target stays enabled so clicking sends use-identity.
+    try expectEqual(pres.clientKeyItems[1].isChecked, false)
+    try expectEqual(pres.clientKeyItems[1].isEnabled, true)
+    try expectEqual(pres.clientKeyItems[1].hasTarget, false)
+    try expect(pres.clientKeyItems[1].title.contains("(imported)"))
+
+    // Unusable keys are disabled with short plain-words reasons.
+    try expectEqual(pres.clientKeyItems[2].isEnabled, false)
+    try expectEqual(pres.clientKeyItems[2].title, "gone — file not found")
+
+    try expectEqual(pres.clientKeyItems[3].isEnabled, false)
+    try expectEqual(pres.clientKeyItems[3].title, "open — permissions too open")
+
+    try expectEqual(pres.clientKeyItems[4].isEnabled, false)
+    try expectEqual(pres.clientKeyItems[4].title, "link — symlink not allowed")
+
+    try expectEqual(pres.clientKeyItems[5].isEnabled, false)
+    try expectEqual(pres.clientKeyItems[5].title, "old — expired")
+
+    try expectEqual(pres.clientKeyItems[6].isEnabled, false)
+    try expectEqual(pres.clientKeyItems[6].title, "srv — server key, not client")
+
+    try expectEqual(pres.clientKeyItems[7].isEnabled, false)
+    try expectEqual(pres.clientKeyItems[7].title, "bad.okproxy — invalid file")
+}
+
+@MainActor
+func testKeyActionTrackerAlertsAndTargetRefusal() async throws {
+    var tracker = KeyActionTracker()
+
+    // Add identity error produces plain-words alert without settings button.
+    tracker.beginAddIdentity(path: "/Users/me/.okproxy-keys/open.okproxy")
+    // Unrelated status update before error arrives must NOT clear pending add.
+    tracker.handleStatusUpdate(identities: [
+        IdentityEntry(id: "k1", path: "/Users/me/.okproxy-keys/existing.okproxy", active: true)
+    ])
+    _ = try expectNotNil(tracker.pending, "unrelated status update should keep pending add-identity")
+
+    let addAlert = try expectNotNil(tracker.handleBackendError(
+        "/Users/me/.okproxy-keys/open.okproxy is readable by group or others (mode 0644). Restrict it with: chmod 600 /Users/me/.okproxy-keys/open.okproxy",
+        hasSettingsURL: true
+    ))
+    try expectEqual(addAlert.title, "Could not add key file")
+    try expectEqual(addAlert.offerOpenSettings, false)
+    try expect(addAlert.message.contains("chmod 600"))
+    try expectNil(tracker.pending)
+
+    // Switch refused because key has no local target -> offer Open Settings.
+    tracker.beginUseIdentity(id: "k2", hadNoTarget: true)
+    let targetAlert = try expectNotNil(tracker.handleBackendError(
+        "Set the local target for beta first: open settings and choose Use there.",
+        hasSettingsURL: true
+    ))
+    try expectEqual(targetAlert.title, "Set a local target first")
+    try expectEqual(targetAlert.offerOpenSettings, true)
+    try expect(targetAlert.message.contains("local target"))
+
+    // Same refusal when URL is unavailable must not offer Open Settings.
+    tracker.beginUseIdentity(id: "k2", hadNoTarget: true)
+    let noURLAlert = try expectNotNil(tracker.handleBackendError(
+        "Set the local target for beta first: open settings and choose Use there.",
+        hasSettingsURL: false
+    ))
+    try expectEqual(noURLAlert.offerOpenSettings, false)
+
+    // Switch refused for another reason (missing file) -> plain-words alert, no Open Settings.
+    tracker.beginUseIdentity(id: "k3", hadNoTarget: false)
+    let otherAlert = try expectNotNil(tracker.handleBackendError(
+        "Cannot switch to this key: File not found at /Users/me/.okproxy-keys/gone.okproxy.",
+        hasSettingsURL: true
+    ))
+    try expectEqual(otherAlert.title, "Could not switch client key")
+    try expectEqual(otherAlert.offerOpenSettings, false)
+
+    // Successful switch clears pending so unrelated errors later do not trigger key alerts.
+    tracker.beginUseIdentity(id: "k2", hadNoTarget: false)
+    tracker.handleStatusUpdate(identities: [
+        IdentityEntry(id: "k1", active: false),
+        IdentityEntry(id: "k2", active: true),
+    ])
+    try expectNil(tracker.pending)
+    try expectNil(tracker.handleBackendError("Some unrelated error", hasSettingsURL: true))
+}
+
+@MainActor
+func testDefaultKeyPickerDirectoryPrefersOkProxyKeys() async throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    // Without ~/.okproxy-keys, falls back to HOME.
+    try expectEqual(MenuProtocol.defaultKeyPickerDirectory(homeDirectory: dir).path, dir.path)
+
+    // Once ~/.okproxy-keys exists as a directory, chooses it directly.
+    let keysDir = dir.appendingPathComponent(".okproxy-keys", isDirectory: true)
+    try FileManager.default.createDirectory(at: keysDir, withIntermediateDirectories: true)
+    try expectEqual(MenuProtocol.defaultKeyPickerDirectory(homeDirectory: dir).path, keysDir.path)
+}
+
+@MainActor
+func testLineFramerHandlesTwoMiBAndOversizedRecovery() async throws {
+    // 1. Exact 2 MiB payload split into 8 KiB chunks must pass intact.
+    var framer = LineFramer(maxLineBytes: MenuProtocol.maxStatusLineBytes)
+    let exactPayload = Data(repeating: 0x41, count: MenuProtocol.maxStatusLineBytes)
+    var full = exactPayload
+    full.append(0x0A)
+    var frames: [FramedLine] = []
+    var offset = 0
+    while offset < full.count {
+        let end = min(offset + 8192, full.count)
+        frames.append(contentsOf: framer.append(full[offset..<end]))
+        offset = end
+    }
+    try expectEqual(frames.count, 1)
+    if case .line(let received) = frames[0] {
+        try expectEqual(received.count, MenuProtocol.maxStatusLineBytes)
+    } else {
+        throw TestFailure(message: "expected .line for exact 2 MiB payload", file: #filePath, line: #line)
+    }
+
+    // 2. Over-limit line emits .tooLarge once, discards until newline, and recovers on next line.
+    var smallFramer = LineFramer(maxLineBytes: 64)
+    let overlong = Data(repeating: 0x7A, count: 200) + Data([0x0A]) + Data("{\"ok\":true}\n".utf8)
+    let split1 = smallFramer.append(overlong[0..<50])
+    let split2 = smallFramer.append(overlong[50..<120])
+    let split3 = smallFramer.append(overlong[120...])
+    let combined = split1 + split2 + split3
+    try expectEqual(combined.count, 2)
+    try expectEqual(combined[0], .tooLarge(limit: 64))
+    try expectEqual(combined[1], .line(Data("{\"ok\":true}".utf8)))
+}
+
+@MainActor
+func testSupervisorClientKeyFlowsAndNoIdentitiesFallback() async throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let fake = try fakeBackendURL()
+
+    // 1. Line without `identities` still works cleanly.
+    let noIdsSup = ChildSupervisor(
+        config: ChildConfiguration(
+            executableURL: fake,
+            arguments: ["app", "--menu", "--dev", "--script-mode", "no-identities-field"]
+        )
+    )
+    noIdsSup.start()
+    try expect(await waitUntil { noIdsSup.snapshot.status != nil })
+    try expectEqual(noIdsSup.snapshot.identities, [])
+    try expectEqual(noIdsSup.snapshot.status?.name, "macbook")
+    await noIdsSup.stop()
+
+    // 2. Client key list, add-identity, use-identity refusal (no target while running),
+    //    and use-identity with target.
+    let sup = ChildSupervisor(
+        config: ChildConfiguration(
+            executableURL: fake,
+            arguments: ["app", "--menu", "--dev", "--script-mode", "keys-demo"]
+        )
+    )
+    var receivedErrors: [String] = []
+    sup.onBackendError = { receivedErrors.append($0) }
+    sup.start()
+
+    try expect(await waitUntil { sup.snapshot.identities.count == 3 })
+    try expectEqual(sup.snapshot.identities.first(where: { $0.active })?.id, "k1")
+
+    // Start tunnel on k1 (which has target localhost:3000).
+    try expect(sup.send(.start))
+    try expect(await waitUntil { sup.snapshot.status?.tunnelState == .connected })
+
+    // Switching to k2 (no target) while running must be refused with a settings message.
+    var tracker = KeyActionTracker()
+    tracker.beginUseIdentity(id: "k2", hadNoTarget: true)
+    try expect(sup.send(.useIdentity(id: "k2")))
+    try expect(await waitUntil { !receivedErrors.isEmpty })
+    let refusalAlert = try expectNotNil(tracker.handleBackendError(receivedErrors[0], hasSettingsURL: sup.snapshot.url != nil))
+    try expectEqual(refusalAlert.offerOpenSettings, true)
+    try expect(refusalAlert.message.contains("local target"))
+    try expectEqual(sup.snapshot.identities.first(where: { $0.active })?.id, "k1")
+
+    // Switching to k2 WITH target succeeds.
+    try expect(sup.send(.useIdentity(id: "k2", target: "localhost:4100")))
+    try expect(await waitUntil { sup.snapshot.identities.first(where: { $0.active })?.id == "k2" })
+    try expectEqual(sup.snapshot.identities.first(where: { $0.id == "k2" })?.target, "localhost:4100")
+
+    // Add a new key by path.
+    try expect(sup.send(.addIdentity(path: "/Users/tester/.okproxy-keys/gamma.okproxy")))
+    try expect(await waitUntil { sup.snapshot.identities.count == 4 })
+    try expect(sup.snapshot.identities.contains { $0.name == "gamma" })
+
+    // Add with bad permissions reports error via onBackendError.
+    receivedErrors.removeAll()
+    try expect(sup.send(.addIdentity(path: "/Users/tester/.okproxy-keys/bad-perms.okproxy")))
+    try expect(await waitUntil { !receivedErrors.isEmpty })
+    try expect(receivedErrors[0].contains("chmod 600"))
+
+    await sup.stop()
+}
+
+@MainActor
+func testSupervisorLarge64KeysStatusAndOversizedRecovery() async throws {
+    let fake = try fakeBackendURL()
+
+    // 1. 64-key status line (~1.6 MiB) decodes cleanly end-to-end.
+    let largeSup = ChildSupervisor(
+        config: ChildConfiguration(
+            executableURL: fake,
+            arguments: ["app", "--menu", "--dev", "--script-mode", "large-64-keys"]
+        )
+    )
+    largeSup.start()
+    try expect(await waitUntil(timeout: 8.0) { largeSup.snapshot.identities.count == 64 },
+               "supervisor did not decode 64-key large status line")
+    try expectNil(largeSup.snapshot.protocolError)
+    try expectEqual(largeSup.snapshot.identities.first?.name, "client-00")
+    try expectEqual(largeSup.snapshot.identities.last?.name, "client-63")
+    await largeSup.stop()
+
+    // 2. Oversized (> 2 MiB) status line surfaces protocolError and recovers on next valid status.
+    let overSup = ChildSupervisor(
+        config: ChildConfiguration(
+            executableURL: fake,
+            arguments: ["app", "--menu", "--dev", "--script-mode", "oversized-then-recover"]
+        )
+    )
+    overSup.start()
+    try expect(await waitUntil(timeout: 5.0) { overSup.snapshot.protocolError != nil },
+               "expected protocolError on > 2 MiB status line")
+    let overPres = MenuPresentation.from(overSup.snapshot, appName: "OkProxy Go")
+    try expectEqual(overPres.statusLine, "Status update too large")
+    try expectEqual(overPres.canOpen, true)
+    try expectEqual(overPres.canAddKeyFile, false)
+
+    // Sending stop triggers a normal status line, clearing protocolError.
+    try expect(overSup.send(.stop))
+    try expect(await waitUntil(timeout: 5.0) {
+        overSup.snapshot.protocolError == nil && overSup.snapshot.status != nil
+    }, "supervisor did not recover after oversized line")
+    await overSup.stop()
+}
+
 // MARK: - Entry Point
 
 @main
@@ -848,6 +1185,13 @@ struct TestRunner {
             ("testLockConflictAndBadArgsDoNotRestart", testLockConflictAndBadArgsDoNotRestart),
             ("testHungChildIsForceKilledAfterGracePeriod", testHungChildIsForceKilledAfterGracePeriod),
             ("testChildExitsOnParentSIGKILL", testChildExitsOnParentSIGKILL),
+            ("testEncodeAndDecodeClientKeyProtocol", testEncodeAndDecodeClientKeyProtocol),
+            ("testClientKeySubmenuPresentationAndDisabledReasons", testClientKeySubmenuPresentationAndDisabledReasons),
+            ("testKeyActionTrackerAlertsAndTargetRefusal", testKeyActionTrackerAlertsAndTargetRefusal),
+            ("testDefaultKeyPickerDirectoryPrefersOkProxyKeys", testDefaultKeyPickerDirectoryPrefersOkProxyKeys),
+            ("testLineFramerHandlesTwoMiBAndOversizedRecovery", testLineFramerHandlesTwoMiBAndOversizedRecovery),
+            ("testSupervisorClientKeyFlowsAndNoIdentitiesFallback", testSupervisorClientKeyFlowsAndNoIdentitiesFallback),
+            ("testSupervisorLarge64KeysStatusAndOversizedRecovery", testSupervisorLarge64KeysStatusAndOversizedRecovery),
         ]
 
         var passed = 0
