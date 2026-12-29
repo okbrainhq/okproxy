@@ -17,7 +17,9 @@ import (
 	"github.com/okbrainhq/okproxy/internal/client"
 )
 
-// Settings is what the user can change. It is stored as settings.json.
+// Settings is what the user can change. Per-key fields (Server, Target,
+// Domains) are stored strictly inside each registered key in settings.json and
+// projected here for the active key only.
 type Settings struct {
 	Server            string   `json:"server"` // empty: use the address in the identity
 	Target            string   `json:"target"`
@@ -122,15 +124,23 @@ func (s Settings) apply(c *client.Config) {
 	c.TargetKeepAlive = time.Duration(s.TargetKeepaliveMs) * time.Millisecond
 }
 
+// settingsForIdentity returns a copy of the global options combined strictly
+// with item's own per-key Server, Target, and Domains.
+func (s Settings) forIdentity(item storedIdentity) Settings {
+	out := s
+	out.Server = item.Server
+	out.Target = item.Target
+	out.Domains = slices.Clone(item.Domains)
+	if out.Domains == nil {
+		out.Domains = []string{}
+	}
+	return out
+}
+
 // storedSettingsFile is the on-disk shape of settings.json.
-// Once a key list exists (len(Identities) > 0), Server, Target and Domains are
-// stored ONLY inside each key entry and omitted at the top level. Top-level
-// Server, Target and Domains are still read once for migration from older files
-// without an identities list.
+// Server, Target and Domains live ONLY inside each registered key entry and are
+// never stored or read at the top level.
 type storedSettingsFile struct {
-	Server            string            `json:"server,omitempty"`
-	Target            string            `json:"target,omitempty"`
-	Domains           []string          `json:"domains,omitempty"`
 	PreserveHost      bool              `json:"preserveHost"`
 	Multipath         bool              `json:"multipath"`
 	ParallelSockets   int               `json:"parallelSockets"`
@@ -139,18 +149,11 @@ type storedSettingsFile struct {
 	Autostart         bool              `json:"autostart"`
 	ActiveIdentity    string            `json:"activeIdentity,omitempty"`
 	Identities        *[]storedIdentity `json:"identities,omitempty"`
-	PendingDeletes    []string          `json:"pendingDeletes,omitempty"`
 }
 
-func (f storedSettingsFile) toSettings() Settings {
-	domains := slices.Clone(f.Domains)
-	if domains == nil {
-		domains = []string{}
-	}
+func (f storedSettingsFile) toGlobalSettings() Settings {
 	return Settings{
-		Server:            f.Server,
-		Target:            f.Target,
-		Domains:           domains,
+		Domains:           []string{},
 		PreserveHost:      f.PreserveHost,
 		Multipath:         f.Multipath,
 		ParallelSockets:   f.ParallelSockets,
@@ -160,13 +163,15 @@ func (f storedSettingsFile) toSettings() Settings {
 	}
 }
 
-// loadStoredSettings reads settings.json including any registered client keys
-// and pending managed-copy deletions. A damaged file must not stop the app from
-// opening: it is moved aside, the defaults apply and the warning says so.
-func loadStoredSettings(stateDir, path string, normalizeDomain func(string) (string, error)) (s Settings, activeID string, identities []storedIdentity, pendingDeletes []string, hasIdentities, exists bool, warning string) {
+// loadStoredSettings reads settings.json including any registered client keys.
+// Top-level server/target/domains from older shapes are never carried over:
+// routing settings come strictly from the active registration. A damaged file
+// must not stop the app from opening: it is moved aside, the defaults apply and
+// the warning says so.
+func loadStoredSettings(stateDir, path string, normalizeDomain func(string) (string, error)) (s Settings, activeID string, identities []storedIdentity, exists bool, warning string) {
 	data, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
-		return defaultSettings(), "", nil, nil, false, false, ""
+		return defaultSettings(), "", []storedIdentity{}, false, ""
 	}
 	def := defaultSettings()
 	raw := storedSettingsFile{
@@ -181,7 +186,7 @@ func loadStoredSettings(stateDir, path string, normalizeDomain func(string) (str
 		err = json.Unmarshal(data, &raw)
 	}
 	if err == nil {
-		s = raw.toSettings()
+		s = raw.toGlobalSettings()
 		err = s.normalize(normalizeDomain)
 	}
 	if err != nil {
@@ -189,14 +194,13 @@ func loadStoredSettings(stateDir, path string, normalizeDomain func(string) (str
 		if os.Rename(path, kept) != nil {
 			kept = path
 		}
-		return defaultSettings(), "", nil, nil, false, true, fmt.Sprintf("The saved settings could not be read, so the defaults are used. The old file is %s.", kept)
+		return defaultSettings(), "", []storedIdentity{}, true, fmt.Sprintf("The saved settings could not be read, so the defaults are used. The old file is %s.", kept)
 	}
 
 	if raw.Identities == nil {
-		return s, "", nil, nil, false, true, ""
+		return s, "", []storedIdentity{}, true, ""
 	}
 
-	hasIdentities = true
 	seenID := map[string]bool{}
 	seenResolved := map[string]bool{}
 	identities = make([]storedIdentity, 0, len(*raw.Identities))
@@ -207,6 +211,10 @@ func loadStoredSettings(stateDir, path string, normalizeDomain func(string) (str
 		item.ClientName = strings.TrimSpace(item.ClientName)
 		item.CAPQ = strings.TrimSpace(item.CAPQ)
 		item.CAClassic = strings.TrimSpace(item.CAClassic)
+		item.ContentSHA256 = strings.ToLower(strings.TrimSpace(item.ContentSHA256))
+		if !isValidSHA256Hex(item.ContentSHA256) {
+			item.ContentSHA256 = ""
+		}
 		if item.ID == "" || seenID[item.ID] {
 			continue
 		}
@@ -217,6 +225,7 @@ func loadStoredSettings(stateDir, path string, normalizeDomain func(string) (str
 			}
 		} else {
 			item.File = ""
+			item.ContentSHA256 = ""
 			if item.Path == "" {
 				continue
 			}
@@ -233,39 +242,19 @@ func loadStoredSettings(stateDir, path string, normalizeDomain func(string) (str
 		identities = append(identities, item)
 	}
 
-	// Once a key list exists, routing overrides live strictly inside each key.
-	if len(identities) > 0 {
-		s.Server = ""
-		s.Target = ""
-		s.Domains = []string{}
-		for _, item := range identities {
-			if item.ID == raw.ActiveIdentity {
-				activeID = item.ID
-				s.Server = item.Server
-				s.Target = item.Target
-				s.Domains = slices.Clone(item.Domains)
-				if s.Domains == nil {
-					s.Domains = []string{}
-				}
-				break
-			}
+	for _, item := range identities {
+		if item.ID == raw.ActiveIdentity {
+			activeID = item.ID
+			s = s.forIdentity(item)
+			break
 		}
 	}
-
-	seenDel := map[string]bool{}
-	for _, name := range raw.PendingDeletes {
-		name = strings.TrimPrefix(strings.TrimSpace(name), "identities/")
-		if isValidManagedName(name) && !seenDel[name] {
-			seenDel[name] = true
-			pendingDeletes = append(pendingDeletes, name)
-		}
-	}
-	return s, activeID, identities, pendingDeletes, hasIdentities, true, ""
+	return s, activeID, identities, true, ""
 }
 
 // normalizeManagedLocation keeps managed keys anchored to the owning state
-// directory by relative filename. Known older layouts (<any>/identity.okproxy
-// or <any>/identities/<name>.okproxy) are rebased to their filename; ambiguous
+// directory's identities/ folder by relative filename. Known older shapes
+// (<any>/identities/<name>.okproxy) are rebased to their filename; ambiguous
 // external paths are NOT rebased so they can never be written to or deleted.
 func normalizeManagedLocation(item *storedIdentity) {
 	if item.File != "" {
@@ -284,12 +273,7 @@ func normalizeManagedLocation(item *storedIdentity) {
 	clean := filepath.Clean(item.Path)
 	base := filepath.Base(clean)
 	parent := filepath.Base(filepath.Dir(clean))
-	if base == legacyManagedFile {
-		item.File = legacyManagedFile
-		item.Path = ""
-		return
-	}
-	if parent == "identities" && isValidManagedName(base) && base != legacyManagedFile {
+	if parent == "identities" && isValidManagedName(base) {
 		item.File = base
 		item.Path = ""
 		return
@@ -322,17 +306,11 @@ func normalizeStoredIdentity(item *storedIdentity, normalizeDomain func(string) 
 	item.Domains = domains
 }
 
-func saveStoredSettings(path string, s Settings, activeID string, identities []storedIdentity, pendingDeletes []string) error {
+func saveStoredSettings(path string, s Settings, activeID string, identities []storedIdentity) error {
 	list := cloneStoredIdentities(identities)
 	for i := range list {
 		if list[i].Managed && list[i].File != "" {
 			list[i].Path = ""
-		}
-	}
-	var pending []string
-	for _, name := range pendingDeletes {
-		if isValidManagedName(name) && !slices.Contains(pending, name) {
-			pending = append(pending, name)
 		}
 	}
 	raw := storedSettingsFile{
@@ -344,17 +322,6 @@ func saveStoredSettings(path string, s Settings, activeID string, identities []s
 		Autostart:         s.Autostart,
 		ActiveIdentity:    activeID,
 		Identities:        &list,
-		PendingDeletes:    pending,
-	}
-	// Once any key exists, server/target/domains live only inside each key.
-	// Before the first key is registered (e.g. legacy import), keep them at the
-	// top level until the first key adopts them.
-	if len(list) == 0 {
-		raw.Server = s.Server
-		raw.Target = s.Target
-		if len(s.Domains) > 0 {
-			raw.Domains = slices.Clone(s.Domains)
-		}
 	}
 	data, err := json.Marshal(raw, jsontext.WithIndent("  "))
 	if err != nil {

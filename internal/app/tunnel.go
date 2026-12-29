@@ -76,8 +76,9 @@ func (t *tunnel) start(identityID, serial string, id *pki.Identity, cfg client.C
 	run := &running{r, cancel, make(chan struct{}), identityID, serial, id}
 	t.run = run
 	t.mu.Unlock()
-	t.report(identityID, serial, r.Status())
-	go t.watch(run)
+	initial := r.Status()
+	t.report(identityID, serial, initial)
+	go t.watch(run, initial)
 	go t.supervise(ctx, run)
 	t.changed()
 	return nil
@@ -100,24 +101,29 @@ func (t *tunnel) supervise(ctx context.Context, run *running) {
 	t.changed()
 }
 
-func (t *tunnel) watch(run *running) {
+func (t *tunnel) watch(run *running, last client.Status) {
 	tick := time.NewTicker(statusPoll)
 	defer tick.Stop()
-	last := run.Status()
-	t.report(run.identityID, run.serial, last)
+	reportLive := func(st client.Status) {
+		t.mu.Lock()
+		current := t.run == run
+		t.mu.Unlock()
+		if current {
+			t.report(run.identityID, run.serial, st)
+			t.changed()
+		}
+	}
 	for {
 		select {
 		case <-run.done:
 			return
 		case <-run.Changed():
 			last = run.Status()
-			t.report(run.identityID, run.serial, last)
-			t.changed()
+			reportLive(last)
 		case <-tick.C:
 			if s := run.Status(); !reflect.DeepEqual(s, last) {
 				last = s
-				t.report(run.identityID, run.serial, last)
-				t.changed()
+				reportLive(last)
 			}
 		}
 	}

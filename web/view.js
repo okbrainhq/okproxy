@@ -145,14 +145,17 @@ export function settingsDraftConflict(draftName, activeEntry) {
   return `The active key (${from}) was removed while you were editing its settings. Your unsaved draft is still shown below. Discard changes or add a key first.`;
 }
 
-/** Plain-word message when one or more old imported private key copies could not be unlinked. */
-export function pendingDeletesText(paths) {
-  const items = Array.isArray(paths) ? paths.filter(Boolean) : [];
-  if (items.length === 0) return "";
-  if (items.length === 1) {
-    return `An old imported private key copy could not be deleted and is still on disk: ${items[0]}. Fix directory permissions and choose Retry delete, or remove the file manually.`;
+/** Keeps setup target value, dirty flag and key id bound together on active key changes. */
+export function syncSetupTargetDraft(draft, activeId, settingsTarget) {
+  const currentId = activeId ?? "";
+  const nextValue = settingsTarget ?? "";
+  if (currentId !== draft.identityId) {
+    return { identityId: currentId, dirty: false, value: nextValue, reset: true };
   }
-  return `Old imported private key copies could not be deleted and are still on disk: ${items.join(", ")}. Fix directory permissions and choose Retry delete, or remove them manually.`;
+  if (!draft.dirty && draft.value !== nextValue) {
+    return { identityId: currentId, dirty: false, value: nextValue, reset: false };
+  }
+  return { ...draft, reset: false };
 }
 
 /** Plain-word explanation when switching to a key that has no local target yet. */

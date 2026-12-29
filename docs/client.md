@@ -96,37 +96,46 @@ In the **Client keys** section of the web UI (or via the menu commands
 - **By path (used in place):** add an absolute path or a path starting with
   `~/`. The file is never copied, deleted or modified, and is re-read on every
   tunnel start so replacing the file with a renewed certificate for the same
-  client takes effect on restart. OkProxy remembers the client name and CA for
-  each registered path: replacing the file with a different client (or a key
-  from a different CA) is refused with a clear message and leaves any running
-  tunnel alone. It must be a regular file (not a symlink or FIFO) owned by your
-  user with no group/other permissions (`chmod 600 FILE`). The UI also lists
-  unregistered `*.okproxy` files found directly in `~/` and `~/.okproxy-keys/`.
+  client takes effect on restart. OkProxy records the client name and CA for
+  each key when it is registered and refuses to route without them: replacing
+  the file with a different client (or a key from a different CA) is refused
+  with a clear message and leaves any running tunnel alone. It must be a regular
+  file (not a symlink or FIFO) owned by your user with no group/other
+  permissions (`chmod 600 FILE`). The UI also lists unregistered `*.okproxy`
+  files found directly in `~/` and `~/.okproxy-keys/`, plus any older
+  `identity.okproxy` sitting in the state directory so you can add it in one
+  click and set its local target yourself (it is never auto-migrated or
+  auto-started, and old top-level targets are never carried over).
 - **Import a copy:** choose or drag-and-drop a `*.okproxy` file to copy it into
   a newly created file under `identities/` in the state directory (marked as an
-  imported copy and referenced by filename only, so OkProxy never overwrites an
-  existing file or touches another state directory when copied). An existing
-  `identity.okproxy` from an older version is migrated automatically.
+  imported copy and referenced by filename and content digest only, so OkProxy
+  never overwrites an existing file or follows a symlinked `identities/`
+  directory).
 
 At most **64** client keys can be registered at once. Only one registered key is
-active at a time. Once any key is registered, `server`, `target` and `domains`
-overrides are stored only inside each registered key in `settings.json` (and
-each key's `target` is shown in the list and exposed on `identities` entries) so
-switching keys never sends one key's domains to another key's local target.
-Every settings save from the web UI carries `identityId` for the key it was
-prepared for; the backend rejects saves with HTTP 409 if another key became
-active first, and the page keeps the draft visible while explaining what
-changed. Before switching, renewing, or restarting while a tunnel is running,
-OkProxy checks the candidate key file, local target and domain overrides once
-and starts from that exact checked configuration; if any check or save fails,
-the old file, settings and running tunnel remain untouched. When the tunnel is
-stopped, switching to a key without a target remains allowed so you can
-configure it next. Both `POST /api/identities/use` and the menu command
-`use-identity` accept an optional `target` field, which is validated and stored
-for that key in the same write; in the web UI, choosing **Use** on a key without
-a target asks for its local target in place before switching. Removing a by-path
-key only unregisters it; removing an imported copy deletes OkProxy's copy after
-confirmation (and tracks failed deletions for retry until the file is gone).
+active at a time. `server`, `target` and `domains` overrides are stored only
+inside each registered key in `settings.json` (and each key's `target` is shown
+in the list and exposed on `identities` entries) so switching keys never sends
+one key's domains to another key's local target. Every settings save from the
+web UI (both setup and connection settings) carries `identityId` for the key it
+was prepared for; the backend rejects saves with HTTP 409 if another key became
+active first, and setup and settings forms keep their values, dirty state and
+bound key ID synchronized on active-key changes. Before switching, renewing, or
+restarting while a tunnel is running, OkProxy checks the candidate key file,
+local target and domain overrides once and starts from that exact checked
+configuration; if any check or save fails, the old file, settings and running
+tunnel remain untouched. When the tunnel is stopped, switching to a key without
+a target remains allowed so you can configure it next. Both
+`POST /api/identities/use` and the menu command `use-identity` accept an
+optional `target` field, which is validated and stored for that key in the same
+write; in the web UI, choosing **Use** on a key without a target asks for its
+local target in place before switching. Removing a by-path key only unregisters
+it. Removing or renewing an imported copy deletes the old copy only inside that
+operation and only when `identities/` is a real directory inside the state
+directory, the file is a regular non-symlink file whose contents still match
+the SHA-256 digest recorded when it was copied, and no other registration uses
+it; otherwise OkProxy leaves the file untouched, finishes the operation, and
+tells you the exact path that was left.
 
 ### Unix menu socket (`--menu-socket`)
 

@@ -131,8 +131,15 @@ func eventually(t *testing.T, what string, ok func() bool) {
 }
 
 func TestSettings(t *testing.T) {
+	k := pkitest.New(t)
 	dir := t.TempDir()
 	a, _ := open(t, dir)
+	// Per-key routing settings cannot be saved before a client key is registered.
+	if err := a.updateSettings([]byte(`{"target":"localhost:3000"}`)); err == nil {
+		t.Fatal("target was accepted before any key was registered")
+	}
+	_, err := a.importIdentity(file(t, k, k.Client("laptop", "a.example.com")))
+	must(t, err)
 	must(t, a.updateSettings([]byte(`{"target":" localhost:3000 ","domains":["A.Example.com.","a.example.com",""],"targetTimeoutMs":-7}`)))
 	must(t, a.updateSettings([]byte(`{"multipath":true}`))) // other fields stay
 	want := defaultSettings()
@@ -147,7 +154,6 @@ func TestSettings(t *testing.T) {
 		"parallelSockets":   {`{"parallelSockets":0}`, `{"parallelSockets":33}`},
 		"targetTimeoutMs":   {`{"targetTimeoutMs":0}`, `{"targetTimeoutMs":604800001}`},
 		"targetKeepaliveMs": {`{"targetKeepaliveMs":0}`},
-		"autostart":         {`{"autostart":true}`}, // no identity yet
 		"":                  {`{"unknown":1}`, `null`, `[]`, ``, `{}{}`, `{"target":5}`, `{"target":"a:1","target":"b:1"}`},
 	} {
 		for _, body := range bad {
@@ -156,6 +162,12 @@ func TestSettings(t *testing.T) {
 				t.Errorf("%s: %v", body, err)
 			}
 		}
+	}
+	// Autostart still cannot be switched on without an identity.
+	emptyApp, _ := open(t, t.TempDir())
+	var u *userError
+	if err := emptyApp.updateSettings([]byte(`{"autostart":true}`)); !errors.As(err, &u) || u.field != "autostart" {
+		t.Fatalf("autostart without identity: %v", err)
 	}
 	if !a.settings.equal(want) {
 		t.Fatalf("a refused change was applied: %+v", a.settings)
@@ -176,8 +188,9 @@ func TestSettings(t *testing.T) {
 	if kept, _ := os.ReadFile(path + ".damaged"); string(kept) != `{"target":` {
 		t.Fatal("the damaged file was lost")
 	}
-	must(t, os.WriteFile(path, []byte(`{"target":"h:1","fromTheFuture":true}`), 0o600))
-	if later, _ := open(t, dir); later.settings.Target != "h:1" || later.settings.ParallelSockets != 1 {
+	// Unknown future fields and top-level target are ignored; global settings still load.
+	must(t, os.WriteFile(path, []byte(`{"target":"h:1","multipath":true,"fromTheFuture":true}`), 0o600))
+	if later, _ := open(t, dir); later.settings.Target != "" || !later.settings.Multipath || later.settings.ParallelSockets != 1 {
 		t.Fatalf("%+v", later.settings)
 	}
 }
@@ -343,9 +356,11 @@ func TestImportLegacy(t *testing.T) {
 	k := pkitest.New(t)
 	dir := t.TempDir()
 	a, f := open(t, dir)
-	must(t, a.importLegacy(legacySettings{Server: "old.example.com:9443", Target: "devbox:3000", Domains: []string{"not a domain"}, Multipath: true, Autostart: true}))
+	must(t, a.importLegacy(legacySettings{Server: "old.example.com:9443", Target: "devbox:3000", Domains: []string{"a.example.com"}, PreserveHost: true, Multipath: true, Autostart: true}))
 	s := a.state()
-	if s.Settings.Server != "" || s.Settings.Target != "devbox:3000" || len(s.Settings.Domains) != 0 || !s.Settings.Multipath {
+	// Legacy server, target and domains are never carried over to unspecified future keys;
+	// only global preferences are imported.
+	if s.Settings.Server != "" || s.Settings.Target != "" || len(s.Settings.Domains) != 0 || !s.Settings.Multipath || !s.Settings.PreserveHost {
 		t.Fatalf("%+v", s.Settings)
 	}
 	if s.Autostart || s.Settings.Autostart {
@@ -355,30 +370,34 @@ func TestImportLegacy(t *testing.T) {
 	if f.count() != 0 {
 		t.Fatal("started without an identity")
 	}
-	must(t, a.importLegacy(legacySettings{Target: "other:1"}))
-	if a.settings.Target != "devbox:3000" {
+	must(t, a.importLegacy(legacySettings{Multipath: false}))
+	if !a.settings.Multipath {
 		t.Fatal("a second import changed the settings")
 	}
 	_, err := a.importIdentity(file(t, k, k.Client("laptop", "a.example.com")))
 	must(t, err)
+	if a.state().Settings.Target != "" {
+		t.Fatalf("importing an identity must not inherit a legacy target: %+v", a.state().Settings)
+	}
 	if !a.state().Autostart {
-		t.Fatal("the old choice was forgotten")
+		t.Fatal("the old autostart choice was forgotten")
 	}
 	if got := a.state().Status.Server; got != k.ServerAddr {
 		t.Fatalf("status server = %q, want identity server %q", got, k.ServerAddr)
 	}
+	must(t, a.updateSettings([]byte(`{"target":"devbox:3000"}`)))
 	b, g := open(t, dir)
 	b.autostart()
-	if g.count() != 1 || !b.state().Running || g.last().cfg.Server != "" {
-		t.Fatal("autostart did not work or overrode identity server after the import")
+	if g.count() != 1 || !b.state().Running || g.last().cfg.Server != "" || g.last().cfg.Target != "devbox:3000" {
+		t.Fatal("autostart did not work or overrode identity server after setting target")
 	}
 	fresh, _ := open(t, t.TempDir())
 	if fresh.settings.Server != "" || fresh.saved {
 		t.Fatalf("fresh app should not require legacy state or preset server: %+v saved=%v", fresh.settings, fresh.saved)
 	}
 	must(t, fresh.importLegacy(legacySettings{Server: "localhost:9443", Target: "localhost:3000"}))
-	if fresh.settings.Server != "" {
-		t.Fatal("legacy server overrode the identity")
+	if fresh.settings.Server != "" || fresh.settings.Target != "" {
+		t.Fatal("legacy server or target overrode fresh state")
 	}
 }
 
@@ -664,8 +683,11 @@ func waitEvent(t *testing.T, events chan event, name, part string) event {
 func TestEventsAndLock(t *testing.T) {
 	dir := t.TempDir()
 	k := pkitest.New(t)
-	must(t, os.WriteFile(filepath.Join(dir, "identity.okproxy"), file(t, k, k.Client("laptop", "a.example.com")), 0o600))
-	must(t, os.WriteFile(filepath.Join(dir, "settings.json"), []byte(`{"target":"localhost:3000","autostart":true}`), 0o600))
+	setup, _ := open(t, dir)
+	_, err := setup.importIdentity(file(t, k, k.Client("laptop", "a.example.com")))
+	must(t, err)
+	must(t, setup.updateSettings([]byte(`{"target":"localhost:3000","autostart":true}`)))
+	setup.logs.close()
 	o, f := options(t, dir)
 	url, quit, done := start(t, o)
 	if !strings.HasPrefix(url, "http://127.0.0.1:") {
@@ -703,7 +725,8 @@ func TestEventsAndLock(t *testing.T) {
 func TestMenuPipe(t *testing.T) {
 	dir := t.TempDir()
 	k := pkitest.New(t)
-	must(t, os.WriteFile(filepath.Join(dir, "identity.okproxy"), file(t, k, k.Client("laptop", "a.example.com")), 0o600))
+	keyPath := filepath.Join(t.TempDir(), "laptop.okproxy")
+	must(t, os.WriteFile(keyPath, file(t, k, k.Client("laptop", "a.example.com")), 0o600))
 	o, f := options(t, dir)
 	in, commands := io.Pipe()
 	out, answers := io.Pipe()
@@ -726,14 +749,14 @@ func TestMenuPipe(t *testing.T) {
 			messages <- m
 		}
 	}()
-	wait := func(what string, ok func(message) bool) {
+	wait := func(what string, ok func(message) bool) message {
 		t.Helper()
 		timeout := time.After(20 * time.Second)
 		for {
 			select {
 			case m := <-messages:
 				if ok(m) {
-					return
+					return m
 				}
 			case <-timeout:
 				t.Fatal("no message: " + what)
@@ -748,9 +771,15 @@ func TestMenuPipe(t *testing.T) {
 		t.Fatalf("the first line is %+v", m)
 	}
 	wait("status", func(m message) bool { return m.Status != nil && m.Status.State == "stopped" && !*m.Autostart })
+	say(`{"cmd":"import-legacy","settings":{"target":"localhost:3000","server":"t.example.com:9443","domains":[],"preserveHost":true,"multipath":false,"autostart":false}}`)
+	addCmd, _ := json.Marshal(map[string]string{"cmd": "add-identity", "path": keyPath})
+	say(string(addCmd))
+	added := wait("added", func(m message) bool { return len(m.Identities) == 1 && m.Identities[0].Active })
+	keyID := added.Identities[0].ID
 	say(`{"cmd":"start"}`)
 	wait("no target", func(m message) bool { return strings.Contains(m.Error, "target") })
-	say(`{"cmd":"import-legacy","settings":{"target":"localhost:3000","server":"t.example.com:9443","domains":[],"preserveHost":true,"multipath":false,"autostart":false}}`)
+	useCmd, _ := json.Marshal(map[string]string{"cmd": "use-identity", "id": keyID, "target": "localhost:3000"})
+	say(string(useCmd))
 	wait("target", func(m message) bool { return m.Status != nil && m.Status.Target == "localhost:3000" })
 	say(`{"cmd":"start"}`)
 	wait("connected", func(m message) bool { return m.Status != nil && m.Status.State == "connected" })

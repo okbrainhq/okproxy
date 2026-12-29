@@ -133,10 +133,6 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			s.reply(w, s.app.removeIdentity(req.ID))
 		}
-	case "/api/identities/cleanup":
-		if _, ok := body(w, r, settingsMax); ok {
-			s.reply(w, s.app.cleanupPendingDeletes())
-		}
 	case "/api/start":
 		if _, ok := body(w, r, settingsMax); ok {
 			s.reply(w, s.app.start())

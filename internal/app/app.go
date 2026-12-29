@@ -69,18 +69,17 @@ type App struct {
 	op     sync.Mutex // serialises everything that changes something; may be held for seconds
 	closed bool       // guarded by op
 
-	mu             sync.Mutex // guards the fields below, never held for long
-	stateVer       uint64     // incremented on every mutation to settings/identities/activeID/pendingDeletes
-	settings       Settings
-	identities     []storedIdentity
-	activeID       string
-	identity       *pki.Identity
-	identityError  string
-	cache          map[string]cachedIdentity
-	serverStates   map[string]serverVerdict
-	pendingDeletes []string
-	warning        string
-	saved          bool // settings.json exists
+	mu            sync.Mutex // guards the fields below, never held for long
+	stateVer      uint64     // incremented on every mutation to settings/identities/activeID
+	settings      Settings
+	identities    []storedIdentity
+	activeID      string
+	identity      *pki.Identity
+	identityError string
+	cache         map[string]cachedIdentity
+	serverStates  map[string]serverVerdict
+	warning       string
+	saved         bool // settings.json exists
 }
 
 // Run serves until ctx ends or, with a menu pipe, until its input ends.
@@ -181,85 +180,23 @@ func newApp(o Options) (*App, error) {
 		ended:     client.Status{State: client.StateStopped, Since: time.Now()},
 	}
 
-	var hasIdentities bool
-	a.settings, a.activeID, a.identities, a.pendingDeletes, hasIdentities, a.saved, a.warning = loadStoredSettings(o.Dir, a.settingsPath(), o.NormalizeDomain)
+	a.settings, a.activeID, a.identities, a.saved, a.warning = loadStoredSettings(o.Dir, a.settingsPath(), o.NormalizeDomain)
 	if a.warning != "" {
 		a.log.Warn(a.warning)
 	}
-	migrated := false
-	if !hasIdentities {
-		a.identities = []storedIdentity{}
-		// Migrate an existing identity.okproxy from an older version without losing it.
-		if _, statErr := os.Lstat(a.identityPath()); statErr == nil {
-			item := storedIdentity{
-				ID:      legacyManagedID,
-				File:    legacyManagedFile,
-				Managed: true,
-				Server:  a.settings.Server,
-				Target:  a.settings.Target,
-				Domains: slices.Clone(a.settings.Domains),
-			}
-			if item.Domains == nil {
-				item.Domains = []string{}
-			}
-			a.identities = []storedIdentity{item}
-			a.activeID = item.ID
-			migrated = true
-		}
-	}
-
-	// Retry any pending managed-copy deletions left by an earlier failure or crash.
-	if len(a.pendingDeletes) > 0 {
-		remaining := make([]string, 0, len(a.pendingDeletes))
-		changed := false
-		for _, name := range a.pendingDeletes {
-			fullPath, perr := managedFilePath(o.Dir, name)
-			if perr != nil {
-				changed = true
-				continue
-			}
-			if rerr := os.Remove(fullPath); rerr == nil || errors.Is(rerr, fs.ErrNotExist) {
-				changed = true
-			} else {
-				a.log.Warn("pending managed key delete failed on startup", "path", fullPath, "error", rerr)
-				remaining = append(remaining, name)
-			}
-		}
-		if changed {
-			a.pendingDeletes = remaining
-			if a.saved {
-				if err := saveStoredSettings(a.settingsPath(), a.settings, a.activeID, a.identities, a.pendingDeletes); err != nil {
-					a.log.Warn("cannot save updated pending deletes", "error", err)
-				}
-			}
-		}
-	}
-
-	// Probe all registered identities and backfill persisted clientName/CA for
-	// migrated or pre-B3 registrations so later client swaps are detected.
-	backfilled := a.probeAndBackfillOnStartup()
-	if (migrated || backfilled) && a.saved {
-		if err := saveStoredSettings(a.settingsPath(), a.settings, a.activeID, a.identities, a.pendingDeletes); err != nil {
-			a.log.Warn("cannot save migrated settings", "error", err)
-		}
-	}
+	a.probeOnStartup()
 	if a.identityError != "" {
 		a.log.Error("cannot load the active identity", "error", a.identityError)
 	}
 	return a, nil
 }
 
-func (a *App) probeAndBackfillOnStartup() bool {
+func (a *App) probeOnStartup() {
 	now := time.Now()
-	backfilled := false
-	for i := range a.identities {
-		item := &a.identities[i]
-		id, meta, st, errMsg := a.probeStoredIdentity(*item, nil, false, now)
+	for _, item := range a.identities {
+		id, meta, st, errMsg := a.probeStoredIdentity(item, nil, false, now)
 		if id != nil {
 			a.cache[item.ID] = cachedIdentity{meta: meta, id: id}
-			if item.ClientName == "" && recordClientIdentity(item, id) {
-				backfilled = true
-			}
 		}
 		if item.ID == a.activeID {
 			if st == keyStateOK || st == keyStateExpired {
@@ -270,11 +207,9 @@ func (a *App) probeAndBackfillOnStartup() bool {
 			a.identityError = errMsg
 		}
 	}
-	return backfilled
 }
 
 func (a *App) settingsPath() string { return filepath.Join(a.opts.Dir, "settings.json") }
-func (a *App) identityPath() string { return filepath.Join(a.opts.Dir, legacyManagedFile) }
 
 // userError is a problem the user can solve. Its text is shown on the page.
 type userError struct {
@@ -303,14 +238,23 @@ func (a *App) observeTunnelStatus(identityID, serial string, st client.Status) {
 }
 
 // probeStoredIdentity resolves item's path inside the owning state directory
-// (for managed copies) or on disk (for by-path entries), validates the file
-// descriptor and contents, and verifies the logical client (name + CA) matches.
+// (for managed copies, through a non-following os.Root handle) or on disk (for
+// by-path entries), validates the file descriptor and contents, and verifies
+// the recorded logical client (name + CA) is present and matches.
 func (a *App) probeStoredIdentity(item storedIdentity, cache *cachedIdentity, forceRead bool, now time.Time) (id *pki.Identity, meta fileMeta, state, errMsg string) {
 	resolved, err := resolveStoredIdentityPath(a.opts.Dir, item)
 	if err != nil {
 		return nil, fileMeta{}, keyStateInvalid, err.Error()
 	}
-	id, meta, state, errMsg = probeIdentityFile(resolved, a.opts.ParseIdentity, cache, forceRead, now)
+	if !hasClientBinding(item) {
+		_, msg := matchesExpectedClient(item, resolved, nil)
+		return nil, fileMeta{}, keyStateInvalid, msg
+	}
+	if item.Managed {
+		id, meta, state, errMsg = probeManagedIdentityFile(a.opts.Dir, item.File, a.opts.ParseIdentity, cache, forceRead, now)
+	} else {
+		id, meta, state, errMsg = probeIdentityFile(resolved, a.opts.ParseIdentity, cache, forceRead, now)
+	}
 	if id != nil {
 		if ok, mismatch := matchesExpectedClient(item, resolved, id); !ok {
 			return nil, fileMeta{}, keyStateInvalid, mismatch
@@ -319,13 +263,12 @@ func (a *App) probeStoredIdentity(item storedIdentity, cache *cachedIdentity, fo
 	return id, meta, state, errMsg
 }
 
-// reloadActive re-reads the active identity file from disk without caching.
-// A key added by path is read again on every start so renewals take effect.
-func (a *App) reloadActive() (activeID string, id *pki.Identity, err error) {
+// reloadActive re-reads the active identity file from disk without caching and
+// returns the active registration together with the parsed identity.
+func (a *App) reloadActive() (activeItem storedIdentity, id *pki.Identity, err error) {
 	a.mu.Lock()
 	ver := a.stateVer
-	activeID = a.activeID
-	var activeItem storedIdentity
+	activeID := a.activeID
 	found := false
 	for _, item := range a.identities {
 		if item.ID == activeID {
@@ -336,7 +279,7 @@ func (a *App) reloadActive() (activeID string, id *pki.Identity, err error) {
 	}
 	a.mu.Unlock()
 	if !found {
-		return "", nil, &userError{message: "Import or add a client key file first.", field: "identity"}
+		return storedIdentity{}, nil, &userError{message: "Import or add a client key file first.", field: "identity"}
 	}
 
 	parsed, meta, st, errMsg := a.probeStoredIdentity(activeItem, nil, true, time.Now())
@@ -357,9 +300,9 @@ func (a *App) reloadActive() (activeID string, id *pki.Identity, err error) {
 	a.mu.Unlock()
 	if st != keyStateOK {
 		a.hub.notify()
-		return activeID, nil, &userError{message: errMsg, field: "identity"}
+		return activeItem, nil, &userError{message: errMsg, field: "identity"}
 	}
-	return activeID, parsed, nil
+	return activeItem, parsed, nil
 }
 
 func (a *App) buildClientConfig(id *pki.Identity, s Settings) client.Config {
@@ -369,16 +312,16 @@ func (a *App) buildClientConfig(id *pki.Identity, s Settings) client.Config {
 	return c
 }
 
-// config re-reads the active key file, checks that the tunnel can start, and
-// returns its configuration together with the active identity id, identity and serial.
+// config re-reads the active key file, checks that the tunnel can start using
+// strictly that registration's own target/server/domains, and returns its
+// configuration together with the active identity id, identity and serial.
 func (a *App) config() (activeID, serial string, id *pki.Identity, cfg client.Config, err error) {
-	activeID, id, err = a.reloadActive()
+	activeItem, id, err := a.reloadActive()
 	if err != nil {
 		return "", "", nil, client.Config{}, err
 	}
 	a.mu.Lock()
-	s := a.settings
-	s.Domains = slices.Clone(a.settings.Domains)
+	s := a.settings.forIdentity(activeItem)
 	a.mu.Unlock()
 	if s.Target == "" {
 		return "", "", nil, client.Config{}, &userError{message: "Set the local target first.", field: "target"}
@@ -386,7 +329,7 @@ func (a *App) config() (activeID, serial string, id *pki.Identity, cfg client.Co
 	if err := checkDomains(s, id); err != nil {
 		return "", "", nil, client.Config{}, err
 	}
-	return activeID, id.Serial, id, a.buildClientConfig(id, s), nil
+	return activeItem.ID, id.Serial, id, a.buildClientConfig(id, s), nil
 }
 
 func checkDomains(s Settings, id *pki.Identity) error {
@@ -459,7 +402,6 @@ func (a *App) changeLocked(expectedID *string, edit func(*Settings) error) error
 	old.Domains = slices.Clone(a.settings.Domains)
 	activeID := a.activeID
 	identities := cloneStoredIdentities(a.identities)
-	pendingDeletes := slices.Clone(a.pendingDeletes)
 	a.mu.Unlock()
 
 	if expectedID != nil && *expectedID != activeID {
@@ -467,6 +409,15 @@ func (a *App) changeLocked(expectedID *string, edit func(*Settings) error) error
 			message: "The active client key changed before these settings were saved. Your draft was not applied; review the active key or discard your changes.",
 			status:  http.StatusConflict,
 		}
+	}
+
+	var activeItem storedIdentity
+	activeIdx := slices.IndexFunc(identities, func(item storedIdentity) bool { return item.ID == activeID })
+	if activeIdx >= 0 {
+		activeItem = identities[activeIdx]
+		old = old.forIdentity(activeItem)
+	} else {
+		old.Server, old.Target, old.Domains = "", "", []string{}
 	}
 
 	next := old
@@ -477,11 +428,11 @@ func (a *App) changeLocked(expectedID *string, edit func(*Settings) error) error
 	if err := next.normalize(a.opts.NormalizeDomain); err != nil {
 		return err
 	}
-
-	var activeItem storedIdentity
-	activeIdx := slices.IndexFunc(identities, func(item storedIdentity) bool { return item.ID == activeID })
-	if activeIdx >= 0 {
-		activeItem = identities[activeIdx]
+	if activeIdx < 0 && (next.Target != "" || next.Server != "" || len(next.Domains) > 0) {
+		return &userError{
+			message: "Import or add a client key file before setting local target, server or domains.",
+			field:   "identity",
+		}
 	}
 
 	tunnelChanged := !next.sameTunnel(old)
@@ -532,7 +483,7 @@ func (a *App) changeLocked(expectedID *string, edit func(*Settings) error) error
 		identities[activeIdx].Target = next.Target
 		identities[activeIdx].Domains = slices.Clone(next.Domains)
 	}
-	if err := saveStoredSettings(a.settingsPath(), next, activeID, identities, pendingDeletes); err != nil {
+	if err := saveStoredSettings(a.settingsPath(), next, activeID, identities); err != nil {
 		return fmt.Errorf("cannot save the settings: %w", err)
 	}
 
@@ -633,25 +584,13 @@ func (a *App) importLegacy(l legacySettings) error {
 		return nil
 	}
 	return a.changeLocked(&activeID, func(s *Settings) error {
-		keep := func(name string, set func(*Settings)) {
-			try := *s
-			set(&try)
-			if err := try.normalize(a.opts.NormalizeDomain); err != nil {
-				a.log.Warn("skipped a setting of the old app", "setting", name, "reason", err)
-				return
-			}
-			*s = try
+		// Never copy legacy server, target or domains: each registered key
+		// carries its own routing settings set explicitly by the user.
+		if strings.TrimSpace(l.Server) != "" || strings.TrimSpace(l.Target) != "" || len(l.Domains) > 0 {
+			a.log.Info("ignored legacy server, target and domains so each registered key sets its own")
 		}
-		// Never copy a legacy server host: the fresh .okproxy identity supplies
-		// the server address, so importing old preferences cannot silently
-		// redirect the client back to an old server.
-		if strings.TrimSpace(l.Server) != "" {
-			a.log.Info("ignored legacy server host so the identity file sets the server")
-		}
-		keep("target", func(s *Settings) { s.Target = l.Target })
-		keep("domains", func(s *Settings) { s.Domains = l.Domains })
 		s.PreserveHost, s.Multipath, s.Autostart = l.PreserveHost, l.Multipath, l.Autostart
-		a.log.Info("imported the settings of the old app")
+		a.log.Info("imported global settings of the old app")
 		return nil
 	})
 }
@@ -676,7 +615,6 @@ func (a *App) addIdentity(rawPath string) error {
 	activeID := a.activeID
 	nextSettings := a.settings
 	nextSettings.Domains = slices.Clone(a.settings.Domains)
-	pendingDeletes := slices.Clone(a.pendingDeletes)
 	a.mu.Unlock()
 
 	for _, existing := range identities {
@@ -697,19 +635,16 @@ func (a *App) addIdentity(rawPath string) error {
 		Managed: false,
 		Domains: []string{},
 	}
-	recordClientIdentity(&entry, id)
+	if !recordClientIdentity(&entry, id) {
+		return &userError{message: "This identity is missing a client name or certificate authority and cannot be registered.", field: "path"}
+	}
 	makeActive := len(identities) == 0
 	if makeActive {
-		entry.Server = nextSettings.Server
-		entry.Target = nextSettings.Target
-		entry.Domains = slices.Clone(nextSettings.Domains)
-		if entry.Domains == nil {
-			entry.Domains = []string{}
-		}
 		activeID = entry.ID
+		nextSettings = nextSettings.forIdentity(entry)
 	}
 	identities = append(identities, entry)
-	if err := saveStoredSettings(a.settingsPath(), nextSettings, activeID, identities, pendingDeletes); err != nil {
+	if err := saveStoredSettings(a.settingsPath(), nextSettings, activeID, identities); err != nil {
 		return fmt.Errorf("cannot save the settings: %w", err)
 	}
 
@@ -757,7 +692,6 @@ func (a *App) useIdentity(targetID, rawTarget string) error {
 	activeID := a.activeID
 	curSettings := a.settings
 	curSettings.Domains = slices.Clone(a.settings.Domains)
-	pendingDeletes := slices.Clone(a.pendingDeletes)
 	a.mu.Unlock()
 
 	idx := slices.IndexFunc(identities, func(item storedIdentity) bool { return item.ID == targetID })
@@ -789,23 +723,14 @@ func (a *App) useIdentity(targetID, rawTarget string) error {
 		return nil
 	}
 
-	nextSettings := curSettings
-	nextSettings.Server = target.Server
-	nextSettings.Target = target.Target
+	nextSettings := curSettings.forIdentity(target)
 	if newTarget != "" {
 		nextSettings.Target = newTarget
-	}
-	nextSettings.Domains = slices.Clone(target.Domains)
-	if nextSettings.Domains == nil {
-		nextSettings.Domains = []string{}
 	}
 	if err := nextSettings.normalize(a.opts.NormalizeDomain); err != nil {
 		return err
 	}
 	identities[idx].Target = nextSettings.Target
-	if identities[idx].ClientName == "" {
-		recordClientIdentity(&identities[idx], id)
-	}
 
 	_, live, wanted := a.tunnel.status()
 	var checkedCfg client.Config
@@ -840,7 +765,7 @@ func (a *App) useIdentity(targetID, rawTarget string) error {
 		}
 	}
 
-	if err := saveStoredSettings(a.settingsPath(), nextSettings, target.ID, identities, pendingDeletes); err != nil {
+	if err := saveStoredSettings(a.settingsPath(), nextSettings, target.ID, identities); err != nil {
 		return fmt.Errorf("cannot save the settings: %w", err)
 	}
 
@@ -866,9 +791,10 @@ func (a *App) useIdentity(targetID, rawTarget string) error {
 }
 
 // removeIdentity unregisters a key. Files added by path are never deleted or
-// changed. Managed copies inside the state directory are recorded in
-// pendingDeletes before unlinking so a crash or read-only directory never loses
-// track of an unremoved private key file.
+// changed. Managed copies are deleted only inside this call and only if
+// identities/ is a real non-symlink directory, the file is a regular file whose
+// contents still match the recorded digest, and no other registration uses it;
+// otherwise the file is left alone and the user is told its exact path.
 func (a *App) removeIdentity(targetID string) error {
 	targetID = strings.TrimSpace(targetID)
 	if targetID == "" {
@@ -884,7 +810,6 @@ func (a *App) removeIdentity(targetID string) error {
 	activeID := a.activeID
 	nextSettings := a.settings
 	nextSettings.Domains = slices.Clone(a.settings.Domains)
-	pendingDeletes := slices.Clone(a.pendingDeletes)
 	a.mu.Unlock()
 
 	idx := slices.IndexFunc(identities, func(item storedIdentity) bool { return item.ID == targetID })
@@ -907,19 +832,7 @@ func (a *App) removeIdentity(targetID string) error {
 		nextSettings.Domains = []string{}
 	}
 
-	var managedPath string
-	var managedName string
-	if target.Managed && target.File != "" {
-		if p, err := managedFilePath(a.opts.Dir, target.File); err == nil {
-			managedPath = p
-			managedName = target.File
-			if !slices.Contains(pendingDeletes, managedName) {
-				pendingDeletes = append(pendingDeletes, managedName)
-			}
-		}
-	}
-
-	if err := saveStoredSettings(a.settingsPath(), nextSettings, activeID, identities, pendingDeletes); err != nil {
+	if err := saveStoredSettings(a.settingsPath(), nextSettings, activeID, identities); err != nil {
 		return fmt.Errorf("cannot save the settings: %w", err)
 	}
 
@@ -927,7 +840,6 @@ func (a *App) removeIdentity(targetID string) error {
 	a.identities = identities
 	a.activeID = activeID
 	a.settings = nextSettings
-	a.pendingDeletes = slices.Clone(pendingDeletes)
 	a.saved = true
 	delete(a.cache, target.ID)
 	delete(a.serverStates, target.ID)
@@ -942,85 +854,30 @@ func (a *App) removeIdentity(targetID string) error {
 		_ = a.tunnel.stop()
 	}
 
-	var unlinkErr error
-	if managedPath != "" {
-		if err := os.Remove(managedPath); err == nil || errors.Is(err, fs.ErrNotExist) {
-			pendingDeletes = slices.DeleteFunc(pendingDeletes, func(n string) bool { return n == managedName })
-			if serr := saveStoredSettings(a.settingsPath(), nextSettings, activeID, identities, pendingDeletes); serr != nil {
-				a.log.Warn("cannot clear pending delete after removing managed copy", "path", managedPath, "error", serr)
-			} else {
-				a.mu.Lock()
-				a.pendingDeletes = slices.Clone(pendingDeletes)
-				a.stateVer++
-				a.mu.Unlock()
-			}
-		} else {
-			unlinkErr = err
-			a.log.Warn("cannot remove managed identity copy", "path", managedPath, "error", err)
+	var leftPath, leftReason string
+	if target.Managed {
+		if target.File != "" {
+			leftPath, leftReason = deleteManagedCopy(a.opts.Dir, target.File, target.ContentSHA256, identities)
+		} else if target.Path != "" {
+			leftPath = target.Path
+			leftReason = "it points outside the state directory's identities folder"
 		}
+	}
+
+	var leftMsg string
+	if leftPath != "" {
+		leftMsg = fmt.Sprintf("The key was unregistered, but OkProxy left %s untouched (%s). Remove it manually if you no longer need it.", leftPath, leftReason)
+		a.log.Warn("left managed identity file untouched on remove", "path", leftPath, "reason", leftReason)
+		a.mu.Lock()
+		a.warning = leftMsg
+		a.stateVer++
+		a.mu.Unlock()
 	}
 
 	a.log.Info("identity removed", "id", target.ID, "managed", target.Managed, "path", displayStoredPath(a.opts.Dir, target))
 	a.hub.notify()
-	if unlinkErr != nil {
-		return &userError{
-			message: fmt.Sprintf("The key was unregistered, but OkProxy could not delete its copied private key file at %s: %v. Fix permissions on that directory and retry delete, or remove the file manually.", managedPath, unlinkErr),
-			field:   "identity",
-		}
-	}
-	return nil
-}
-
-// cleanupPendingDeletes retries deleting any managed key copies whose earlier
-// unlink failed or was interrupted by a crash.
-func (a *App) cleanupPendingDeletes() error {
-	if err := a.begin(); err != nil {
-		return err
-	}
-	defer a.op.Unlock()
-
-	a.mu.Lock()
-	pending := slices.Clone(a.pendingDeletes)
-	settings := a.settings
-	settings.Domains = slices.Clone(a.settings.Domains)
-	activeID := a.activeID
-	identities := cloneStoredIdentities(a.identities)
-	a.mu.Unlock()
-
-	if len(pending) == 0 {
-		return nil
-	}
-	remaining := make([]string, 0, len(pending))
-	var failedPaths []string
-	var lastErr error
-	for _, name := range pending {
-		fullPath, perr := managedFilePath(a.opts.Dir, name)
-		if perr != nil {
-			continue
-		}
-		if err := os.Remove(fullPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			remaining = append(remaining, name)
-			failedPaths = append(failedPaths, fullPath)
-			lastErr = err
-		}
-	}
-
-	if !slices.Equal(remaining, pending) {
-		if err := saveStoredSettings(a.settingsPath(), settings, activeID, identities, remaining); err != nil {
-			return fmt.Errorf("cannot save the settings: %w", err)
-		}
-		a.mu.Lock()
-		a.pendingDeletes = remaining
-		a.stateVer++
-		a.mu.Unlock()
-		a.hub.notify()
-	}
-
-	if len(failedPaths) > 0 {
-		return &userError{
-			message: fmt.Sprintf("Could not delete %s: %v. Fix permissions on that directory and retry, or remove the file manually.", strings.Join(failedPaths, ", "), lastErr),
-			field:   "identity",
-		}
+	if leftMsg != "" {
+		return &userError{message: leftMsg, field: "identity"}
 	}
 	return nil
 }
@@ -1029,9 +886,9 @@ func (a *App) cleanupPendingDeletes() error {
 // directory under identities/<random>.okproxy using O_EXCL so it never
 // overwrites any file it did not create. Replacing an existing managed copy
 // validates compatibility with any live tunnel before writing, stages a fresh
-// managed file, commits settings.json atomically, cleans up the prior copy
-// (recording it in pendingDeletes on failure), and restarts from the checked
-// config snapshot.
+// managed file, commits settings.json atomically, guards deletion of the prior
+// copy (leaving it alone and telling the user its exact path if anything does
+// not match), and restarts from the checked config snapshot.
 func (a *App) importIdentity(data []byte) (*identityView, error) {
 	id, err := a.opts.ParseIdentity(data)
 	if err != nil {
@@ -1053,11 +910,6 @@ func (a *App) importIdentity(data []byte) (*identityView, error) {
 	activeID := a.activeID
 	nextSettings := a.settings
 	nextSettings.Domains = slices.Clone(a.settings.Domains)
-	pendingDeletes := slices.Clone(a.pendingDeletes)
-	cacheSnap := make(map[string]cachedIdentity, len(a.cache))
-	for k, v := range a.cache {
-		cacheSnap[k] = v
-	}
 	a.mu.Unlock()
 
 	// Check if this replaces an existing managed identity with the same (CA, name).
@@ -1066,13 +918,7 @@ func (a *App) importIdentity(data []byte) (*identityView, error) {
 		if !item.Managed {
 			continue
 		}
-		existing := cacheSnap[item.ID].id
-		if existing == nil && item.ClientName == "" && item.File != "" {
-			if p, perr := managedFilePath(a.opts.Dir, item.File); perr == nil {
-				existing, _, _, _ = probeIdentityFile(p, a.opts.ParseIdentity, nil, false, time.Now())
-			}
-		}
-		if storedMatchesIdentity(item, existing, id) {
+		if storedMatchesIdentity(item, id) {
 			replaceIdx = i
 			break
 		}
@@ -1085,7 +931,7 @@ func (a *App) importIdentity(data []byte) (*identityView, error) {
 		}
 	}
 
-	var entryID, oldFile, oldFullPath string
+	var entryID, oldFile, oldDigest string
 	var isActive bool
 	_, live, wanted := a.tunnel.status()
 	var checkedCfg client.Config
@@ -1100,22 +946,29 @@ func (a *App) importIdentity(data []byte) (*identityView, error) {
 		}
 		entryID = identities[replaceIdx].ID
 		oldFile = identities[replaceIdx].File
-		oldFullPath, _ = managedFilePath(a.opts.Dir, oldFile)
+		oldDigest = identities[replaceIdx].ContentSHA256
 		isActive = entryID == activeID
 
 		if isActive && (live || wanted) {
-			if err := checkDomains(nextSettings, id); err != nil {
+			regSettings := nextSettings.forIdentity(identities[replaceIdx])
+			if err := checkDomains(regSettings, id); err != nil {
 				if live {
 					return nil, err
 				}
-			} else if nextSettings.Target != "" {
-				checkedCfg = a.buildClientConfig(id, nextSettings)
+			} else if regSettings.Target != "" {
+				checkedCfg = a.buildClientConfig(id, regSettings)
 				startChecked = true
 			}
 		}
 	}
 
-	newFile, newFullPath, meta, err := writeNewManagedFile(a.opts.Dir, data)
+	var checkEntry storedIdentity
+	if !recordClientIdentity(&checkEntry, id) {
+		return nil, &userError{message: "This identity is missing a client name or certificate authority and cannot be imported.", field: "identity"}
+	}
+
+	origIdentities := cloneStoredIdentities(identities)
+	newFile, _, newDigest, meta, err := writeNewManagedFile(a.opts.Dir, data)
 	if err != nil {
 		return nil, fmt.Errorf("cannot save the identity: %w", err)
 	}
@@ -1123,47 +976,36 @@ func (a *App) importIdentity(data []byte) (*identityView, error) {
 	if replaceIdx >= 0 {
 		identities[replaceIdx].File = newFile
 		identities[replaceIdx].Path = ""
+		identities[replaceIdx].ContentSHA256 = newDigest
 		recordClientIdentity(&identities[replaceIdx], id)
-		if oldFile != "" && oldFile != newFile && !slices.Contains(pendingDeletes, oldFile) {
-			pendingDeletes = append(pendingDeletes, oldFile)
-		}
 	} else {
 		entryID = newIdentityID()
 		entry := storedIdentity{
-			ID:      entryID,
-			File:    newFile,
-			Managed: true,
-			Domains: []string{},
+			ID:            entryID,
+			File:          newFile,
+			Managed:       true,
+			ContentSHA256: newDigest,
+			Domains:       []string{},
 		}
 		recordClientIdentity(&entry, id)
 		if len(identities) == 0 {
 			isActive = true
 			activeID = entryID
-			entry.Server = nextSettings.Server
-			entry.Target = nextSettings.Target
-			entry.Domains = slices.Clone(nextSettings.Domains)
-			if entry.Domains == nil {
-				entry.Domains = []string{}
-			}
+			nextSettings = nextSettings.forIdentity(entry)
 		}
 		identities = append(identities, entry)
 	}
 
-	if err := saveStoredSettings(a.settingsPath(), nextSettings, activeID, identities, pendingDeletes); err != nil {
-		_ = os.Remove(newFullPath)
+	if err := saveStoredSettings(a.settingsPath(), nextSettings, activeID, identities); err != nil {
+		_, _ = deleteManagedCopy(a.opts.Dir, newFile, newDigest, origIdentities)
 		return nil, fmt.Errorf("cannot save the settings: %w", err)
 	}
 
-	// Best-effort cleanup of the replaced managed file; if it fails, it stays in
-	// pendingDeletes so the user can retry or it cleans up on restart.
-	if oldFullPath != "" && oldFile != newFile {
-		if rerr := os.Remove(oldFullPath); rerr == nil || errors.Is(rerr, fs.ErrNotExist) {
-			pendingDeletes = slices.DeleteFunc(pendingDeletes, func(n string) bool { return n == oldFile })
-			if serr := saveStoredSettings(a.settingsPath(), nextSettings, activeID, identities, pendingDeletes); serr != nil {
-				a.log.Warn("cannot clear pending delete after replacing managed copy", "path", oldFullPath, "error", serr)
-			}
-		} else {
-			a.log.Warn("cannot remove replaced managed identity copy", "path", oldFullPath, "error", rerr)
+	var leftMsg string
+	if oldFile != "" && oldFile != newFile {
+		if leftPath, leftReason := deleteManagedCopy(a.opts.Dir, oldFile, oldDigest, identities); leftPath != "" {
+			leftMsg = fmt.Sprintf("The replacement key was imported, but OkProxy left %s untouched (%s). Remove it manually if you no longer need it.", leftPath, leftReason)
+			a.log.Warn("left replaced managed identity file untouched", "path", leftPath, "reason", leftReason)
 		}
 	}
 
@@ -1171,12 +1013,14 @@ func (a *App) importIdentity(data []byte) (*identityView, error) {
 	a.identities = identities
 	a.activeID = activeID
 	a.settings = nextSettings
-	a.pendingDeletes = slices.Clone(pendingDeletes)
 	a.saved = true
 	a.cache[entryID] = cachedIdentity{meta: meta, id: id}
 	if isActive {
 		a.identity = id
 		a.identityError = ""
+	}
+	if leftMsg != "" {
+		a.warning = leftMsg
 	}
 	a.stateVer++
 	a.mu.Unlock()
@@ -1186,7 +1030,9 @@ func (a *App) importIdentity(data []byte) (*identityView, error) {
 		a.tunnel.start(entryID, id.Serial, id, checkedCfg)
 	}
 	a.hub.notify()
-	return viewIdentity(id), nil
+	view := viewIdentity(id)
+	view.Warning = leftMsg
+	return view, nil
 }
 
 // identityView has only public data.
@@ -1197,6 +1043,7 @@ type identityView struct {
 	Server         string       `json:"server"`
 	Expires        time.Time    `json:"expires"`
 	CAFingerprints fingerprints `json:"caFingerprints"`
+	Warning        string       `json:"warning,omitempty"`
 }
 
 type fingerprints struct { // SHA-256 of the CA certificates, hex
@@ -1226,15 +1073,14 @@ type State struct {
 		LogFile string `json:"logFile"`
 		Launch  int64  `json:"launch"` // differs after a restart: the page must reload for a new token
 	} `json:"app"`
-	Status         client.Status   `json:"status"`
-	Running        bool            `json:"running"` // false after a failure
-	Autostart      bool            `json:"autostart"`
-	Settings       Settings        `json:"settings"`
-	Identity       *identityView   `json:"identity"`
-	IdentityError  string          `json:"identityError,omitempty"`
-	Identities     []IdentityEntry `json:"identities"`
-	PendingDeletes []string        `json:"pendingDeletes,omitempty"`
-	Warning        string          `json:"warning,omitempty"`
+	Status        client.Status   `json:"status"`
+	Running       bool            `json:"running"` // false after a failure
+	Autostart     bool            `json:"autostart"`
+	Settings      Settings        `json:"settings"`
+	Identity      *identityView   `json:"identity"`
+	IdentityError string          `json:"identityError,omitempty"`
+	Identities    []IdentityEntry `json:"identities"`
+	Warning       string          `json:"warning,omitempty"`
 }
 
 // state builds a single self-consistent snapshot of all entries, active
@@ -1338,24 +1184,7 @@ func (a *App) state() State {
 		s.Autostart = a.settings.Autostart && viewID != nil
 		s.Settings.Autostart = s.Autostart
 		s.IdentityError = a.identityError
-
-		var pendingPaths []string
-		for _, name := range a.pendingDeletes {
-			if p, err := managedFilePath(a.opts.Dir, name); err == nil {
-				pendingPaths = append(pendingPaths, p)
-			}
-		}
-		if len(pendingPaths) > 0 {
-			s.PendingDeletes = pendingPaths
-		}
-		warningParts := make([]string, 0, 2)
-		if a.warning != "" {
-			warningParts = append(warningParts, a.warning)
-		}
-		if len(pendingPaths) > 0 {
-			warningParts = append(warningParts, fmt.Sprintf("Old imported private key copy could not be deleted and is still on disk: %s. Fix directory permissions and retry delete, or remove the file manually.", strings.Join(pendingPaths, ", ")))
-		}
-		s.Warning = strings.Join(warningParts, " ")
+		s.Warning = a.warning
 
 		if !s.Running { // describe what a start would use
 			st := &s.Status
