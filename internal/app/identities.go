@@ -2,6 +2,7 @@ package app
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -28,7 +29,9 @@ const (
 	serverStateRefused   = "refused"
 	serverStateUnchecked = "unchecked"
 
-	legacyManagedID = "managed-default"
+	legacyManagedID         = "managed-default"
+	legacyManagedFile       = "identity.okproxy"
+	maxRegisteredIdentities = 64
 
 	maxDiscoverPerDir = 256
 	maxDiscoverTotal  = 32
@@ -75,13 +78,19 @@ type FoundIdentity struct {
 }
 
 // storedIdentity is the persisted registration and per-key overrides in settings.json.
+// By-path registrations persist Path; managed copies persist File (a filename
+// relative to the owning state directory, never an absolute path).
 type storedIdentity struct {
-	ID      string   `json:"id"`
-	Path    string   `json:"path"`
-	Managed bool     `json:"managed"`
-	Server  string   `json:"server,omitempty"`
-	Target  string   `json:"target,omitempty"`
-	Domains []string `json:"domains,omitempty"`
+	ID         string   `json:"id"`
+	Path       string   `json:"path,omitempty"`
+	File       string   `json:"file,omitempty"`
+	Managed    bool     `json:"managed"`
+	ClientName string   `json:"clientName,omitempty"`
+	CAPQ       string   `json:"caPq,omitempty"`
+	CAClassic  string   `json:"caClassic,omitempty"`
+	Server     string   `json:"server,omitempty"`
+	Target     string   `json:"target,omitempty"`
+	Domains    []string `json:"domains,omitempty"`
 }
 
 func (s storedIdentity) clone() storedIdentity {
@@ -125,23 +134,120 @@ func newIdentityID() string {
 	return hex.EncodeToString(b[:])
 }
 
+// isValidManagedName reports whether name is a safe managed filename (no path
+// separators, no leading dot, ending in .okproxy).
+func isValidManagedName(name string) bool {
+	if len(name) <= len(".okproxy") || !strings.HasSuffix(name, ".okproxy") {
+		return false
+	}
+	if strings.HasPrefix(name, ".") || strings.ContainsAny(name, "/\\\x00") || name == "." || name == ".." {
+		return false
+	}
+	return filepath.Base(name) == name
+}
+
+// managedFilePath resolves a managed copy name strictly inside stateDir.
+// Only "identity.okproxy" (legacy migration) and "<name>.okproxy" inside
+// "<stateDir>/identities/" are valid.
+func managedFilePath(stateDir, name string) (string, error) {
+	if !isValidManagedName(name) {
+		return "", errors.New("invalid managed key filename")
+	}
+	if name == legacyManagedFile {
+		return filepath.Join(filepath.Clean(stateDir), legacyManagedFile), nil
+	}
+	return filepath.Join(filepath.Clean(stateDir), "identities", name), nil
+}
+
+// resolveStoredIdentityPath resolves the filesystem path for a stored registration.
+// For managed entries it never follows or trusts an external absolute path.
+func resolveStoredIdentityPath(stateDir string, item storedIdentity) (string, error) {
+	if item.Managed {
+		if item.File == "" {
+			return "", errors.New("this managed key points outside the state directory and cannot be used; remove it and import or add the key again")
+		}
+		return managedFilePath(stateDir, item.File)
+	}
+	p := strings.TrimSpace(item.Path)
+	if p == "" || !filepath.IsAbs(p) {
+		return "", errors.New("invalid client key path")
+	}
+	return filepath.Clean(p), nil
+}
+
+func displayStoredPath(stateDir string, item storedIdentity) string {
+	if resolved, err := resolveStoredIdentityPath(stateDir, item); err == nil {
+		return resolved
+	}
+	if item.Path != "" {
+		return item.Path
+	}
+	return item.File
+}
+
+func caFingerprints(id *pki.Identity) (pq, classic string) {
+	if id == nil || id.Trust == nil || id.Trust.PQRoot == nil || id.Trust.ClassicRoot == nil {
+		return "", ""
+	}
+	pqSum := sha256.Sum256(id.Trust.PQRoot.Raw)
+	classicSum := sha256.Sum256(id.Trust.ClassicRoot.Raw)
+	return hex.EncodeToString(pqSum[:]), hex.EncodeToString(classicSum[:])
+}
+
+func recordClientIdentity(item *storedIdentity, id *pki.Identity) bool {
+	if id == nil || id.Name == "" {
+		return false
+	}
+	pq, classic := caFingerprints(id)
+	changed := item.ClientName != id.Name || item.CAPQ != pq || item.CAClassic != classic
+	item.ClientName = id.Name
+	item.CAPQ = pq
+	item.CAClassic = classic
+	return changed
+}
+
+// matchesExpectedClient verifies that a reloaded key file still belongs to the
+// same logical client (same client name and same CA roots). A renewed cert or
+// rotated keypair for the same client is allowed; a different client is refused.
+func matchesExpectedClient(item storedIdentity, displayPath string, id *pki.Identity) (bool, string) {
+	if id == nil || item.ClientName == "" {
+		return true, ""
+	}
+	if id.Name != item.ClientName {
+		return false, fmt.Sprintf(
+			"The file at %s now contains client %q instead of %q. Restore %q at this path, or remove this entry and add %q as a new key with its own local target.",
+			displayPath, id.Name, item.ClientName, item.ClientName, id.Name,
+		)
+	}
+	if item.CAPQ != "" || item.CAClassic != "" {
+		pq, classic := caFingerprints(id)
+		if pq != item.CAPQ || classic != item.CAClassic {
+			return false, fmt.Sprintf(
+				"The file at %s now contains %q from a different certificate authority. Restore the original client's key file, or remove this entry and add the new file with its own local target.",
+				displayPath, id.Name,
+			)
+		}
+	}
+	return true, ""
+}
+
 func expandIdentityPath(raw string) (string, error) {
 	p := strings.TrimSpace(raw)
 	if p == "" {
-		return "", &userError{"Enter the path to a client key file (for example ~/laptop.okproxy).", "path"}
+		return "", &userError{message: "Enter the path to a client key file (for example ~/laptop.okproxy).", field: "path"}
 	}
 	if strings.ContainsRune(p, 0) {
-		return "", &userError{"The path is not valid.", "path"}
+		return "", &userError{message: "The path is not valid.", field: "path"}
 	}
 	if p == "~" || strings.HasPrefix(p, "~/") {
 		home, err := os.UserHomeDir()
 		if err != nil {
-			return "", &userError{"Cannot find your home directory to expand ~/.", "path"}
+			return "", &userError{message: "Cannot find your home directory to expand ~/.", field: "path"}
 		}
 		p = filepath.Join(home, strings.TrimPrefix(p, "~"))
 	}
 	if !filepath.IsAbs(p) {
-		return "", &userError{"Use an absolute path or a path starting with ~/ (for example ~/laptop.okproxy).", "path"}
+		return "", &userError{message: "Use an absolute path or a path starting with ~/ (for example ~/laptop.okproxy).", field: "path"}
 	}
 	return filepath.Clean(p), nil
 }
@@ -239,14 +345,15 @@ func identityKeys(id *pki.Identity) []IdentityKey {
 	}
 }
 
-func makeIdentityEntry(stored storedIdentity, active bool, id *pki.Identity, state, errMsg string, verdict serverVerdict) IdentityEntry {
+func makeIdentityEntry(stored storedIdentity, displayPath string, active bool, id *pki.Identity, state, errMsg string, verdict serverVerdict) IdentityEntry {
 	e := IdentityEntry{
 		ID:          stored.ID,
-		Path:        stored.Path,
+		Path:        displayPath,
 		Managed:     stored.Managed,
 		Active:      active,
 		State:       state,
 		Error:       errMsg,
+		Name:        stored.ClientName,
 		Target:      stored.Target,
 		Domains:     []string{},
 		Keys:        []IdentityKey{},
@@ -274,11 +381,26 @@ func sameLogicalIdentity(a, b *pki.Identity) bool {
 	if a == nil || b == nil || a.Name != b.Name {
 		return false
 	}
-	if a.Trust == nil || b.Trust == nil || a.Trust.PQRoot == nil || b.Trust.PQRoot == nil ||
-		a.Trust.ClassicRoot == nil || b.Trust.ClassicRoot == nil {
+	apq, aclassic := caFingerprints(a)
+	bpq, bclassic := caFingerprints(b)
+	return apq == bpq && aclassic == bclassic
+}
+
+func storedMatchesIdentity(item storedIdentity, cached *pki.Identity, id *pki.Identity) bool {
+	if id == nil {
+		return false
+	}
+	if item.ClientName != "" {
+		if id.Name != item.ClientName {
+			return false
+		}
+		if item.CAPQ != "" || item.CAClassic != "" {
+			pq, classic := caFingerprints(id)
+			return pq == item.CAPQ && classic == item.CAClassic
+		}
 		return true
 	}
-	return a.Trust.PQRoot.Equal(b.Trust.PQRoot) && a.Trust.ClassicRoot.Equal(b.Trust.ClassicRoot)
+	return sameLogicalIdentity(cached, id)
 }
 
 func isServerRefusedIdentity(errText string) bool {
@@ -295,14 +417,6 @@ func isServerRefusedIdentity(errText string) bool {
 	return strings.Contains(low, "refused this identity") && strings.Contains(low, "unknown")
 }
 
-func isInsideDir(dir, target string) bool {
-	rel, err := filepath.Rel(filepath.Clean(dir), filepath.Clean(target))
-	if err != nil {
-		return false
-	}
-	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
-}
-
 // discoverIdentities scans ~/ and ~/.okproxy-keys/ (non-recursively, bounded)
 // for unregistered *.okproxy client key files. It never touches Downloads,
 // Desktop or Documents so macOS never raises a TCC prompt.
@@ -314,7 +428,9 @@ func (a *App) discoverIdentities() []FoundIdentity {
 	a.mu.Lock()
 	registered := make(map[string]bool, len(a.identities))
 	for _, item := range a.identities {
-		registered[filepath.Clean(item.Path)] = true
+		if resolved, err := resolveStoredIdentityPath(a.opts.Dir, item); err == nil {
+			registered[filepath.Clean(resolved)] = true
+		}
 	}
 	a.mu.Unlock()
 

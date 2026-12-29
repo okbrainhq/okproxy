@@ -69,6 +69,7 @@ class FakeMenuServer:
                 "error": "",
                 "name": "app1",
                 "server": "t.example.com:9443",
+                "target": "localhost:3000",
                 "domains": ["app1.example.com"],
                 "expires": "2027-12-28T00:00:00Z",
                 "serial": "0123456789abcdef0123456789abcdef",
@@ -221,6 +222,7 @@ class FakeMenuServer:
                     "error": "",
                     "name": os.path.splitext(os.path.basename(path))[0],
                     "server": "t2.example.com:9443",
+                    "target": "",
                     "domains": ["app2.example.com"],
                     "expires": "2028-01-01T00:00:00Z",
                     "serial": "fedcba9876543210fedcba9876543210",
@@ -231,6 +233,7 @@ class FakeMenuServer:
             self.broadcast_state()
         elif cmd == "use-identity":
             target_id = msg.get("id")
+            new_target = (msg.get("target") or "").strip()
             found = None
             for e in self.identities:
                 if e["id"] == target_id:
@@ -239,10 +242,23 @@ class FakeMenuServer:
             if not found:
                 self._send(conn, {"error": "unknown key id"})
                 return
+            eff_target = new_target or (found.get("target") or "").strip()
+            if self.status.get("state") in ("connected", "connecting", "reconnecting") and not eff_target:
+                self._send(
+                    conn,
+                    {
+                        "error": "Set the local target for %s first: open settings and choose Use there."
+                        % (found.get("name") or target_id)
+                    },
+                )
+                return
+            if new_target:
+                found["target"] = new_target
             for e in self.identities:
                 e["active"] = e["id"] == target_id
             self.status["name"] = found["name"]
             self.status["server"] = found["server"]
+            self.status["target"] = eff_target
             self.status["domains"] = found["domains"]
             self.broadcast_state()
         else:
@@ -365,6 +381,73 @@ class BarFormattingTests(unittest.TestCase):
         self.assertEqual(MOD.parse_menu_line("[1,2]")[0], "invalid")
         self.assertEqual(MOD.parse_menu_line('{"foo":1}')[0], "unknown")
 
+    def test_key_target_formatting_and_settings_offer(self):
+        self.assertEqual(MOD.format_key_target("127.0.0.1:3000"), ("Target: 127.0.0.1:3000", True))
+        self.assertEqual(MOD.format_key_target("  localhost:8080  "), ("Target: localhost:8080", True))
+        self.assertEqual(MOD.format_key_target(""), ("Target: not set", False))
+        self.assertEqual(MOD.format_key_target(None), ("Target: not set", False))
+
+        self.assertTrue(
+            MOD.error_needs_settings("Set the local target for beta first: open settings and choose Use there.")
+        )
+        self.assertTrue(MOD.error_needs_settings("Set the local target first."))
+        self.assertTrue(MOD.error_needs_settings("missing target", pending_use_no_target=True))
+        self.assertFalse(MOD.error_needs_settings("chmod 600 /home/me/beta.okproxy"))
+        self.assertFalse(MOD.error_needs_settings("Cannot switch to this key: File not found"))
+
+    def test_n3_key_meta_clarifies_file_ok_unchecked(self):
+        now = datetime(2026, 12, 29, 0, 0, 0, tzinfo=timezone.utc)
+        entry_unchecked = {
+            "state": "ok",
+            "serverState": "unchecked",
+            "expires": "2027-12-28T00:00:00Z",
+        }
+        text, is_err = MOD.format_key_meta(entry_unchecked, now=now)
+        self.assertFalse(is_err)
+        self.assertIn("File OK, not checked by the server yet", text)
+        self.assertNotIn(" · ok", text)
+        self.assertIn("Expires 2027-12-28", text)
+
+        entry_accepted = {
+            "state": "ok",
+            "serverState": "accepted",
+            "expires": "2027-12-28T00:00:00Z",
+        }
+        text, is_err = MOD.format_key_meta(entry_accepted, now=now)
+        self.assertFalse(is_err)
+        self.assertIn("File OK", text)
+        self.assertIn("server accepted", text)
+
+        entry_refused = {
+            "state": "ok",
+            "serverState": "refused",
+            "expires": "2027-12-28T00:00:00Z",
+        }
+        text, is_err = MOD.format_key_meta(entry_refused, now=now)
+        self.assertTrue(is_err)
+        self.assertIn("server refused", text)
+
+        entry_expired = {
+            "state": "expired",
+            "serverState": "unchecked",
+            "expires": "2026-12-01T00:00:00Z",
+        }
+        text, is_err = MOD.format_key_meta(entry_expired, now=now)
+        self.assertTrue(is_err)
+        self.assertIn("State: expired", text)
+
+    def test_m9_bar_state_protocol_error_not_offline(self):
+        icon, tip, cls = MOD.bar_state(
+            True,
+            None,
+            [],
+            protocol_error="Status update from OkProxy exceeds the menu limit; open settings.",
+        )
+        self.assertEqual(icon, MOD.ICON_FAILED)
+        self.assertEqual(cls, "failed")
+        self.assertNotIn("App not running", tip)
+        self.assertIn("exceeds the menu limit", tip)
+
 
 class ProtocolAndReconnectTests(unittest.TestCase):
     def setUp(self):
@@ -418,7 +501,14 @@ class ProtocolAndReconnectTests(unittest.TestCase):
             return False
 
         def step3():
+            # While connected, switching to a key without a target is refused without stopping.
             ok, err = client.send_cmd({"cmd": "use-identity", "id": "id-2"})
+            self.assertTrue(ok, err)
+            return False
+
+        def step4():
+            # Passing target in use-identity succeeds and updates the key's target.
+            ok, err = client.send_cmd({"cmd": "use-identity", "id": "id-2", "target": "127.0.0.1:4000"})
             self.assertTrue(ok, err)
             return False
 
@@ -429,7 +519,8 @@ class ProtocolAndReconnectTests(unittest.TestCase):
         GLib.timeout_add(120, step1)
         GLib.timeout_add(240, step2)
         GLib.timeout_add(360, step3)
-        GLib.timeout_add(520, finish)
+        GLib.timeout_add(480, step4)
+        GLib.timeout_add(640, finish)
         loop.run()
         client.close()
 
@@ -437,8 +528,15 @@ class ProtocolAndReconnectTests(unittest.TestCase):
         self.assertIn(("state", "stopped", False, 1, "app1"), events)
         self.assertIn(("state", "connected", False, 1, "app1"), events)
         self.assertIn(("state", "connected", True, 2, "app1"), events)
+        self.assertIn(
+            ("error", "Set the local target for app2 first: open settings and choose Use there."),
+            events,
+        )
         self.assertIn(("state", "connected", True, 2, "app2"), events)
         self.assertIn(("error", "chmod 600 /tmp/world.bad"), events)
+        self.assertEqual(client.status.get("target"), "127.0.0.1:4000")
+        id2 = next(k for k in client.identities if k["id"] == "id-2")
+        self.assertEqual(id2.get("target"), "127.0.0.1:4000")
 
     def test_bar_subprocess_states_and_reconnect(self):
         # Start --bar before server exists -> should report offline first.
@@ -492,6 +590,182 @@ class ProtocolAndReconnectTests(unittest.TestCase):
             self.assertEqual(fifth["class"], "failed")
             self.assertEqual(fifth["text"], MOD.ICON_FAILED)
             self.assertIn("bad &lt;key&gt; &amp; cert", fifth["tooltip"])
+        finally:
+            proc.terminate()
+            proc.wait(timeout=3)
+            proc.stdout.close()
+            proc.stderr.close()
+
+    def test_m9_large_registry_over_64kib_and_oversized_error(self):
+        # Build a registry of 200 keys (> 64 KiB JSON line)
+        many_keys = []
+        for i in range(200):
+            many_keys.append(
+                {
+                    "id": f"key-{i:04d}",
+                    "path": f"/home/azero/.okproxy-keys/client-service-{i:04d}.okproxy",
+                    "managed": False,
+                    "active": i == 0,
+                    "state": "ok",
+                    "error": "",
+                    "name": f"client-service-{i:04d}",
+                    "server": "tunnel.example.com:9443",
+                    "target": f"127.0.0.1:{8000 + i}",
+                    "domains": [f"svc-{i:04d}.example.com", f"api-{i:04d}.example.com"],
+                    "expires": "2027-12-28T00:00:00Z",
+                    "serial": f"{i:032x}",
+                    "keys": [],
+                    "serverState": "unchecked",
+                }
+            )
+        self.server.identities = many_keys
+        self.server.status["state"] = "connected"
+        line_len = len(self.server._state_line())
+        self.assertGreater(line_len, 64 * 1024, f"expected >64 KiB status line, got {line_len}")
+        self.server.start()
+
+        # 1. MenuSocketClient must accept >64 KiB status lines without dropping or disconnecting
+        states = []
+        proto_errors = []
+        disconnects = []
+        loop = GLib.MainLoop()
+
+        client = MOD.MenuSocketClient(
+            self.sock_path,
+            on_state=lambda st, auto, ids: (states.append((st["state"], len(ids))), loop.quit()),
+            on_protocol_error=lambda msg: proto_errors.append(msg),
+            on_disconnect=lambda: disconnects.append(True),
+        )
+        client.start()
+        GLib.timeout_add(2000, lambda: (loop.quit(), False)[1])
+        loop.run()
+        self.assertEqual(states, [("connected", 200)])
+        self.assertEqual(proto_errors, [])
+        self.assertEqual(disconnects, [])
+        self.assertTrue(client.connected)
+
+        # 2. A line exceeding MAX_STATUS_LINE_BYTES must surface a clear size error
+        # instead of disconnecting / showing "App not running", and recover when a smaller line arrives.
+        orig_max = MOD.MAX_STATUS_LINE_BYTES
+        try:
+            MOD.MAX_STATUS_LINE_BYTES = 16 * 1024
+            loop2 = GLib.MainLoop()
+            client.on_state = lambda st, auto, ids: states.append((st["state"], len(ids)))
+            client.on_protocol_error = lambda msg: (proto_errors.append(msg), loop2.quit())
+
+            # Trigger broadcast of the >64 KiB status line from a thread (as the real Go server does)
+            self.server.status["name"] = "trigger-oversize"
+            t2 = threading.Thread(target=self.server.broadcast_state, daemon=True)
+            t2.start()
+            GLib.timeout_add(2000, lambda: (loop2.quit(), False)[1])
+            loop2.run()
+            t2.join(timeout=2.0)
+
+            self.assertTrue(proto_errors, "expected on_protocol_error for oversized status line")
+            self.assertIn("too large", proto_errors[-1].lower())
+            self.assertEqual(disconnects, [], "oversized status line should not drop connection")
+            self.assertTrue(client.connected)
+            self.assertEqual(client.url, "http://127.0.0.1:4781/")
+
+            # Subsequent smaller status line must recover cleanly and clear protocol_error
+            loop3 = GLib.MainLoop()
+            client.on_state = lambda st, auto, ids: (states.append((st["state"], len(ids))), loop3.quit())
+            self.server.identities = many_keys[:1]
+            self.server.status["name"] = "recovered"
+            t3 = threading.Thread(target=self.server.broadcast_state, daemon=True)
+            t3.start()
+            GLib.timeout_add(2000, lambda: (loop3.quit(), False)[1])
+            loop3.run()
+            t3.join(timeout=2.0)
+
+            self.assertEqual(states[-1], ("connected", 1))
+            self.assertEqual(client.protocol_error, "")
+        finally:
+            MOD.MAX_STATUS_LINE_BYTES = orig_max
+            client.close()
+
+    def test_m9_bar_subprocess_large_and_oversized_status(self):
+        # 200 keys -> ~80 KiB status line (>64 KiB, well within 2 MiB limit)
+        many_keys = [
+            {
+                "id": f"key-{i:04d}",
+                "path": f"/home/azero/.okproxy-keys/client-service-{i:04d}.okproxy",
+                "managed": False,
+                "active": i == 0,
+                "state": "ok",
+                "error": "",
+                "name": f"client-service-{i:04d}",
+                "server": "tunnel.example.com:9443",
+                "target": f"127.0.0.1:{8000 + i}",
+                "domains": [f"svc-{i:04d}.example.com", f"api-{i:04d}.example.com"],
+                "expires": "2027-12-28T00:00:00Z",
+                "serial": f"{i:032x}",
+                "keys": [],
+                "serverState": "unchecked",
+            }
+            for i in range(200)
+        ]
+        self.server.identities = many_keys
+        self.server.status["state"] = "connected"
+        self.server.start()
+
+        proc = subprocess.Popen(
+            [sys.executable, SCRIPT, "--bar", "--socket", self.sock_path],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+        try:
+            def read_json(timeout=4.0):
+                deadline = time.time() + timeout
+                import select
+                while time.time() < deadline:
+                    r, _, _ = select.select([proc.stdout], [], [], 0.1)
+                    if r:
+                        line = proc.stdout.readline()
+                        if not line:
+                            raise AssertionError("bar process exited unexpectedly")
+                        return json.loads(line)
+                raise AssertionError("timed out waiting for bar JSON line")
+
+            first = read_json()
+            self.assertEqual(first["class"], "connected")
+            self.assertEqual(first["text"], MOD.ICON_CONNECTED)
+
+            # Send a line exceeding the real 2 MiB MAX_STATUS_LINE_BYTES limit
+            oversized = (
+                b'{"status":{"state":"connected","name":"huge","padding":"'
+                + (b"x" * (MOD.MAX_STATUS_LINE_BYTES + 4096))
+                + b'"},"autostart":false,"identities":[]}\n'
+            )
+
+            def send_raw(data):
+                with self.server.lock:
+                    for c in list(self.server.clients):
+                        c.settimeout(5.0)
+                        c.sendall(data)
+                        c.settimeout(0.2)
+
+            t = threading.Thread(target=send_raw, args=(oversized,), daemon=True)
+            t.start()
+            second = read_json(timeout=5.0)
+            t.join(timeout=5.0)
+            self.assertEqual(second["class"], "failed")
+            self.assertEqual(second["text"], MOD.ICON_FAILED)
+            self.assertNotIn("App not running", second["tooltip"])
+            self.assertIn("too large", second["tooltip"].lower())
+            self.assertIn("2 MiB", second["tooltip"])
+
+            # Recover cleanly when a normal-sized status update arrives
+            self.server.identities = many_keys[:1]
+            self.server.status["state"] = "stopped"
+            t2 = threading.Thread(target=self.server.broadcast_state, daemon=True)
+            t2.start()
+            third = read_json(timeout=4.0)
+            t2.join(timeout=4.0)
+            self.assertEqual(third["class"], "stopped")
+            self.assertEqual(third["text"], MOD.ICON_STOPPED)
         finally:
             proc.terminate()
             proc.wait(timeout=3)

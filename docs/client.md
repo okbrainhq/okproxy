@@ -95,27 +95,38 @@ In the **Client keys** section of the web UI (or via the menu commands
 
 - **By path (used in place):** add an absolute path or a path starting with
   `~/`. The file is never copied, deleted or modified, and is re-read on every
-  tunnel start so replacing the file with a renewed key takes effect on restart.
-  It must be a regular file (not a symlink or FIFO) owned by your user with no
-  group/other permissions (`chmod 600 FILE`). The UI also lists unregistered
-  `*.okproxy` files found directly in `~/` and `~/.okproxy-keys/`.
+  tunnel start so replacing the file with a renewed certificate for the same
+  client takes effect on restart. OkProxy remembers the client name and CA for
+  each registered path: replacing the file with a different client (or a key
+  from a different CA) is refused with a clear message and leaves any running
+  tunnel alone. It must be a regular file (not a symlink or FIFO) owned by your
+  user with no group/other permissions (`chmod 600 FILE`). The UI also lists
+  unregistered `*.okproxy` files found directly in `~/` and `~/.okproxy-keys/`.
 - **Import a copy:** choose or drag-and-drop a `*.okproxy` file to copy it into
-  the state directory (marked as an imported copy). An existing
+  a newly created file under `identities/` in the state directory (marked as an
+  imported copy and referenced by filename only, so OkProxy never overwrites an
+  existing file or touches another state directory when copied). An existing
   `identity.okproxy` from an older version is migrated automatically.
 
-Only one registered key is active at a time. `server`, `target` and `domains`
-overrides are stored per registered key (and each key's `target` is shown in the
-list and exposed on `identities` entries) so switching keys never sends one
-key's domains to another key's local target. Before switching while a tunnel is
-running, OkProxy checks the new key's file, local target and domain overrides;
-if any check fails, the switch is refused and the running tunnel stays up. When
-the tunnel is stopped, switching to a key without a target remains allowed so
-you can configure it next. Both `POST /api/identities/use` and the menu command
+At most **64** client keys can be registered at once. Only one registered key is
+active at a time. Once any key is registered, `server`, `target` and `domains`
+overrides are stored only inside each registered key in `settings.json` (and
+each key's `target` is shown in the list and exposed on `identities` entries) so
+switching keys never sends one key's domains to another key's local target.
+Every settings save from the web UI carries `identityId` for the key it was
+prepared for; the backend rejects saves with HTTP 409 if another key became
+active first, and the page keeps the draft visible while explaining what
+changed. Before switching, renewing, or restarting while a tunnel is running,
+OkProxy checks the candidate key file, local target and domain overrides once
+and starts from that exact checked configuration; if any check or save fails,
+the old file, settings and running tunnel remain untouched. When the tunnel is
+stopped, switching to a key without a target remains allowed so you can
+configure it next. Both `POST /api/identities/use` and the menu command
 `use-identity` accept an optional `target` field, which is validated and stored
 for that key in the same write; in the web UI, choosing **Use** on a key without
 a target asks for its local target in place before switching. Removing a by-path
 key only unregisters it; removing an imported copy deletes OkProxy's copy after
-confirmation.
+confirmation (and tracks failed deletions for retry until the file is gone).
 
 ### Unix menu socket (`--menu-socket`)
 
@@ -123,8 +134,10 @@ confirmation.
   if missing); the socket is created with mode `0600`.
 - Default paths used on Linux: `$XDG_RUNTIME_DIR/okproxy-go/menu.sock` (dev:
   `$XDG_RUNTIME_DIR/okproxy-go-dev/menu.sock`).
-- A stale socket is removed only while holding `app.lock` and only if the path
-  is a socket. Clean exit (`SIGTERM`/`SIGINT`) removes the socket.
+- Ownership is serialized by a companion lock file beside the socket path, and
+  an already-listening socket is refused even from another state directory. Only
+  a proven stale socket (`ECONNREFUSED`) is replaced, and clean exit
+  (`SIGTERM`/`SIGINT`) unlinks only the socket instance created by that process.
 - Each client receives `{"url":...}`, a full
   `{"status":...,"autostart":...,"identities":[...]}` line, and subsequent
   updates. Command `{"error":...}` lines go only to the client that sent the

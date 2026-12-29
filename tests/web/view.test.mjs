@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
 import test from "node:test";
-import { bytes, duration, expiry, explain, formatInstant, hero, identityExpiryBadge, isIdentityRevoked, keyStatus, keyTitle, list, logLine, needsReplacement, setupStep, shortFingerprint, toMs, toSeconds, useTargetPromptText } from "../../web/view.js";
+import { activeIdentityEntry, bytes, duration, expiry, explain, formatInstant, hero, identityExpiryBadge, isIdentityRevoked, keyStatus, keyTitle, list, logLine, needsReplacement, pendingDeletesText, settingsDraftConflict, setupStep, shortFingerprint, toMs, toSeconds, useTargetPromptText } from "../../web/view.js";
 
 const read = (name) => readFileSync(new URL(`../../web/${name}`, import.meta.url), "utf8");
 const NOW = Date.parse("2027-01-10T12:00:00Z");
@@ -115,10 +115,37 @@ test("client key fingerprints and status wording", () => {
   assert.equal(accepted.tone, "good");
   assert.equal(accepted.badge, "Accepted by server");
 
-  const refused = keyStatus({ state: "ok", serverState: "refused", expires: new Date(NOW + 90 * DAY).toISOString() }, NOW);
+  const refused = keyStatus({ state: "ok", serverState: "refused", managed: true, path: "/state/identities/a.okproxy", expires: new Date(NOW + 90 * DAY).toISOString() }, NOW);
   assert.equal(refused.tone, "error");
   assert.equal(refused.badge, "Refused by server");
   assert.match(refused.detail, /okproxy ca export/);
+  assert.match(refused.detail, /import it below/);
+
+  const refusedPath = keyStatus({ state: "ok", serverState: "refused", managed: false, path: "/home/me/app1.okproxy", expires: new Date(NOW + 90 * DAY).toISOString() }, NOW);
+  assert.equal(refusedPath.tone, "error");
+  assert.match(refusedPath.detail, /replace the file at \/home\/me\/app1\.okproxy/);
+  assert.match(refusedPath.detail, /Add then Use/);
+
+  // N2: hero action for revoked by-path vs managed key.
+  const revokedByPath = hero(state(
+    { state: "failed", error: "the server refused this identity: revoked" },
+    { identities: [{ id: "k1", path: "/home/me/app1.okproxy", managed: false, active: true }] },
+  ), NOW);
+  assert.equal(revokedByPath.action, "start");
+  assert.match(revokedByPath.next, /Replace the file at \/home\/me\/app1\.okproxy, then press Try again; for a different path, Add then Use/);
+
+  const revokedManaged = hero(state(
+    { state: "failed", error: "the server refused this identity: revoked" },
+    { identities: [{ id: "k2", path: "/state/identities/abc.okproxy", managed: true, active: true }] },
+  ), NOW);
+  assert.equal(revokedManaged.action, "import");
+
+  // B2 & M3 helper wording.
+  assert.equal(activeIdentityEntry({ identities: [{ id: "a", active: false }, { id: "b", active: true }] })?.id, "b");
+  assert.match(settingsDraftConflict("alice", { name: "bob", path: "/home/me/bob.okproxy" }), /Active key changed to “bob” while you were editing “alice”/);
+  assert.match(settingsDraftConflict("alice", null), /active key \(“alice”\) was removed/);
+  assert.match(pendingDeletesText(["/state/identities/old.okproxy"]), /\/state\/identities\/old\.okproxy.*Retry delete/);
+  assert.equal(pendingDeletesText([]), "");
 
   for (const [st, badge] of [
     ["missing", "Missing"],
@@ -152,6 +179,15 @@ test("the page follows its own content security policy", () => {
   assert.match(html, /<dt>Local target<\/dt><dd class="key-target"><\/dd>/);
   assert.match(html, /class="key-use-prompt fields"/);
   assert.doesNotMatch(html, /<dt>Valid until<\/dt>/);
+  assert.match(html, /OkProxy remembers paths\. Only imported copies are stored here\. Keep the original file for keys added by path\./);
+  assert.doesNotMatch(html, /Registered keys are stored in this app/);
+  assert.match(html, /id="settings-conflict"/);
+  assert.match(html, /id="pending-deletes"/);
+  assert.match(html, /id="retry-deletes"/);
+  assert.match(read("app.js"), /identityId:\s*draftIdentityId/);
+  assert.match(read("app.js"), /identityId:\s*setupTargetIdentityId/);
+  assert.match(read("app.js"), /drops\[1\]\?\.input\.focus\(\)/);
+  assert.doesNotMatch(read("app.js"), /import-replacement"[\s\S]{0,120}add-key-path/);
   assert.match(html, /<code class="cmd">okproxy ca issue-client<\/code>/);
   assert.match(read("app.css"), /code\.cmd\s*\{[^}]*display:\s*inline-block[^}]*white-space:\s*nowrap/);
   assert.match(html, /Current log: <span id="log-file"><\/span>.*rotated logs/);

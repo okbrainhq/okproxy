@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"net"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -47,12 +48,12 @@ func (s *Settings) normalize(normalizeDomain func(string) (string, error)) error
 	s.Server, s.Target = strings.TrimSpace(s.Server), strings.TrimSpace(s.Target)
 	if s.Server != "" {
 		if err := checkHostPort(s.Server); err != nil {
-			return &userError{"Server: " + err.Error(), "server"}
+			return &userError{message: "Server: " + err.Error(), field: "server"}
 		}
 	}
 	if s.Target != "" {
 		if err := checkHostPort(s.Target); err != nil {
-			return &userError{"Local target: " + err.Error(), "target"}
+			return &userError{message: "Local target: " + err.Error(), field: "target"}
 		}
 	}
 	domains := []string{}
@@ -62,18 +63,18 @@ func (s *Settings) normalize(normalizeDomain func(string) (string, error)) error
 		}
 		d, err := normalizeDomain(d)
 		if err != nil {
-			return &userError{"Domains: " + err.Error(), "domains"}
+			return &userError{message: "Domains: " + err.Error(), field: "domains"}
 		}
 		if !slices.Contains(domains, d) {
 			domains = append(domains, d)
 		}
 	}
 	if len(domains) > maxDomains {
-		return &userError{fmt.Sprintf("Domains: at most %d", maxDomains), "domains"}
+		return &userError{message: fmt.Sprintf("Domains: at most %d", maxDomains), field: "domains"}
 	}
 	s.Domains = domains
 	if s.ParallelSockets < 1 || s.ParallelSockets > 32 {
-		return &userError{"Parallel connections: choose 1 to 32", "parallelSockets"}
+		return &userError{message: "Parallel connections: choose 1 to 32", field: "parallelSockets"}
 	}
 	for _, t := range []struct {
 		field, label string
@@ -83,7 +84,7 @@ func (s *Settings) normalize(normalizeDomain func(string) (string, error)) error
 		{"targetKeepaliveMs", "Idle connections", &s.TargetKeepaliveMs},
 	} {
 		if *t.value == 0 || *t.value > maxTimeoutMs {
-			return &userError{t.label + ": choose a time up to 7 days, or no limit", t.field}
+			return &userError{message: t.label + ": choose a time up to 7 days, or no limit", field: t.field}
 		}
 		*t.value = max(*t.value, -1)
 	}
@@ -121,69 +122,180 @@ func (s Settings) apply(c *client.Config) {
 	c.TargetKeepAlive = time.Duration(s.TargetKeepaliveMs) * time.Millisecond
 }
 
-type storedSettings struct {
-	Settings
-	ActiveIdentity string            `json:"activeIdentity,omitempty"`
-	Identities     *[]storedIdentity `json:"identities,omitempty"`
+// storedSettingsFile is the on-disk shape of settings.json.
+// Once a key list exists (len(Identities) > 0), Server, Target and Domains are
+// stored ONLY inside each key entry and omitted at the top level. Top-level
+// Server, Target and Domains are still read once for migration from older files
+// without an identities list.
+type storedSettingsFile struct {
+	Server            string            `json:"server,omitempty"`
+	Target            string            `json:"target,omitempty"`
+	Domains           []string          `json:"domains,omitempty"`
+	PreserveHost      bool              `json:"preserveHost"`
+	Multipath         bool              `json:"multipath"`
+	ParallelSockets   int               `json:"parallelSockets"`
+	TargetTimeoutMs   int64             `json:"targetTimeoutMs"`
+	TargetKeepaliveMs int64             `json:"targetKeepaliveMs"`
+	Autostart         bool              `json:"autostart"`
+	ActiveIdentity    string            `json:"activeIdentity,omitempty"`
+	Identities        *[]storedIdentity `json:"identities,omitempty"`
+	PendingDeletes    []string          `json:"pendingDeletes,omitempty"`
 }
 
-// loadStoredSettings reads settings.json including any registered client keys.
-// A damaged file must not stop the app from opening: it is moved aside, the
-// defaults apply and the warning says so. Unknown fields are ignored, so that
-// going back to an older version works.
-func loadStoredSettings(path string, normalizeDomain func(string) (string, error)) (s Settings, activeID string, identities []storedIdentity, hasIdentities, exists bool, warning string) {
+func (f storedSettingsFile) toSettings() Settings {
+	domains := slices.Clone(f.Domains)
+	if domains == nil {
+		domains = []string{}
+	}
+	return Settings{
+		Server:            f.Server,
+		Target:            f.Target,
+		Domains:           domains,
+		PreserveHost:      f.PreserveHost,
+		Multipath:         f.Multipath,
+		ParallelSockets:   f.ParallelSockets,
+		TargetTimeoutMs:   f.TargetTimeoutMs,
+		TargetKeepaliveMs: f.TargetKeepaliveMs,
+		Autostart:         f.Autostart,
+	}
+}
+
+// loadStoredSettings reads settings.json including any registered client keys
+// and pending managed-copy deletions. A damaged file must not stop the app from
+// opening: it is moved aside, the defaults apply and the warning says so.
+func loadStoredSettings(stateDir, path string, normalizeDomain func(string) (string, error)) (s Settings, activeID string, identities []storedIdentity, pendingDeletes []string, hasIdentities, exists bool, warning string) {
 	data, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
-		return defaultSettings(), "", nil, false, false, ""
+		return defaultSettings(), "", nil, nil, false, false, ""
 	}
-	raw := storedSettings{Settings: defaultSettings()}
+	def := defaultSettings()
+	raw := storedSettingsFile{
+		PreserveHost:      def.PreserveHost,
+		Multipath:         def.Multipath,
+		ParallelSockets:   def.ParallelSockets,
+		TargetTimeoutMs:   def.TargetTimeoutMs,
+		TargetKeepaliveMs: def.TargetKeepaliveMs,
+		Autostart:         def.Autostart,
+	}
 	if err == nil {
 		err = json.Unmarshal(data, &raw)
 	}
 	if err == nil {
-		err = raw.Settings.normalize(normalizeDomain)
+		s = raw.toSettings()
+		err = s.normalize(normalizeDomain)
 	}
 	if err != nil {
 		kept := path + ".damaged"
 		if os.Rename(path, kept) != nil {
 			kept = path
 		}
-		return defaultSettings(), "", nil, false, true, fmt.Sprintf("The saved settings could not be read, so the defaults are used. The old file is %s.", kept)
+		return defaultSettings(), "", nil, nil, false, true, fmt.Sprintf("The saved settings could not be read, so the defaults are used. The old file is %s.", kept)
 	}
 
-	s = raw.Settings
 	if raw.Identities == nil {
-		return s, "", nil, false, true, ""
+		return s, "", nil, nil, false, true, ""
 	}
 
 	hasIdentities = true
 	seenID := map[string]bool{}
-	seenPath := map[string]bool{}
+	seenResolved := map[string]bool{}
 	identities = make([]storedIdentity, 0, len(*raw.Identities))
 	for _, item := range *raw.Identities {
 		item.ID = strings.TrimSpace(item.ID)
 		item.Path = strings.TrimSpace(item.Path)
-		if item.ID == "" || item.Path == "" || seenID[item.ID] || seenPath[item.Path] {
+		item.File = strings.TrimSpace(item.File)
+		item.ClientName = strings.TrimSpace(item.ClientName)
+		item.CAPQ = strings.TrimSpace(item.CAPQ)
+		item.CAClassic = strings.TrimSpace(item.CAClassic)
+		if item.ID == "" || seenID[item.ID] {
 			continue
 		}
+		if item.Managed {
+			normalizeManagedLocation(&item)
+			if item.File == "" && item.Path == "" {
+				continue
+			}
+		} else {
+			item.File = ""
+			if item.Path == "" {
+				continue
+			}
+			item.Path = filepath.Clean(item.Path)
+		}
+		if resolved, rerr := resolveStoredIdentityPath(stateDir, item); rerr == nil {
+			if seenResolved[resolved] {
+				continue
+			}
+			seenResolved[resolved] = true
+		}
 		seenID[item.ID] = true
-		seenPath[item.Path] = true
 		normalizeStoredIdentity(&item, normalizeDomain)
 		identities = append(identities, item)
 	}
-	for _, item := range identities {
-		if item.ID == raw.ActiveIdentity {
-			activeID = item.ID
-			s.Server = item.Server
-			s.Target = item.Target
-			s.Domains = slices.Clone(item.Domains)
-			if s.Domains == nil {
-				s.Domains = []string{}
+
+	// Once a key list exists, routing overrides live strictly inside each key.
+	if len(identities) > 0 {
+		s.Server = ""
+		s.Target = ""
+		s.Domains = []string{}
+		for _, item := range identities {
+			if item.ID == raw.ActiveIdentity {
+				activeID = item.ID
+				s.Server = item.Server
+				s.Target = item.Target
+				s.Domains = slices.Clone(item.Domains)
+				if s.Domains == nil {
+					s.Domains = []string{}
+				}
+				break
 			}
-			break
 		}
 	}
-	return s, activeID, identities, hasIdentities, true, ""
+
+	seenDel := map[string]bool{}
+	for _, name := range raw.PendingDeletes {
+		name = strings.TrimPrefix(strings.TrimSpace(name), "identities/")
+		if isValidManagedName(name) && !seenDel[name] {
+			seenDel[name] = true
+			pendingDeletes = append(pendingDeletes, name)
+		}
+	}
+	return s, activeID, identities, pendingDeletes, hasIdentities, true, ""
+}
+
+// normalizeManagedLocation keeps managed keys anchored to the owning state
+// directory by relative filename. Known older layouts (<any>/identity.okproxy
+// or <any>/identities/<name>.okproxy) are rebased to their filename; ambiguous
+// external paths are NOT rebased so they can never be written to or deleted.
+func normalizeManagedLocation(item *storedIdentity) {
+	if item.File != "" {
+		f := strings.TrimPrefix(item.File, "identities/")
+		if isValidManagedName(f) {
+			item.File = f
+			item.Path = ""
+			return
+		}
+		item.File = ""
+		return
+	}
+	if item.Path == "" {
+		return
+	}
+	clean := filepath.Clean(item.Path)
+	base := filepath.Base(clean)
+	parent := filepath.Base(filepath.Dir(clean))
+	if base == legacyManagedFile {
+		item.File = legacyManagedFile
+		item.Path = ""
+		return
+	}
+	if parent == "identities" && isValidManagedName(base) && base != legacyManagedFile {
+		item.File = base
+		item.Path = ""
+		return
+	}
+	// Ambiguous external path: leave File empty and retain Path for display only.
+	item.File = ""
 }
 
 func normalizeStoredIdentity(item *storedIdentity, normalizeDomain func(string) (string, error)) {
@@ -210,12 +322,39 @@ func normalizeStoredIdentity(item *storedIdentity, normalizeDomain func(string) 
 	item.Domains = domains
 }
 
-func saveStoredSettings(path string, s Settings, activeID string, identities []storedIdentity) error {
+func saveStoredSettings(path string, s Settings, activeID string, identities []storedIdentity, pendingDeletes []string) error {
 	list := cloneStoredIdentities(identities)
-	raw := storedSettings{
-		Settings:       s,
-		ActiveIdentity: activeID,
-		Identities:     &list,
+	for i := range list {
+		if list[i].Managed && list[i].File != "" {
+			list[i].Path = ""
+		}
+	}
+	var pending []string
+	for _, name := range pendingDeletes {
+		if isValidManagedName(name) && !slices.Contains(pending, name) {
+			pending = append(pending, name)
+		}
+	}
+	raw := storedSettingsFile{
+		PreserveHost:      s.PreserveHost,
+		Multipath:         s.Multipath,
+		ParallelSockets:   s.ParallelSockets,
+		TargetTimeoutMs:   s.TargetTimeoutMs,
+		TargetKeepaliveMs: s.TargetKeepaliveMs,
+		Autostart:         s.Autostart,
+		ActiveIdentity:    activeID,
+		Identities:        &list,
+		PendingDeletes:    pending,
+	}
+	// Once any key exists, server/target/domains live only inside each key.
+	// Before the first key is registered (e.g. legacy import), keep them at the
+	// top level until the first key adopts them.
+	if len(list) == 0 {
+		raw.Server = s.Server
+		raw.Target = s.Target
+		if len(s.Domains) > 0 {
+			raw.Domains = slices.Clone(s.Domains)
+		}
 	}
 	data, err := json.Marshal(raw, jsontext.WithIndent("  "))
 	if err != nil {

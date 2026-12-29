@@ -91,10 +91,13 @@ export function keyStatus(entry, now) {
       };
   }
   if (entry.serverState === "refused") {
+    const fix = entry.managed
+      ? "The server rejected this key as revoked or unknown. Export the latest registry on the server with “okproxy ca export”, or issue a replacement with “okproxy ca issue-client --replace” and import it below."
+      : `The server rejected this key as revoked or unknown. Export the latest registry on the server with “okproxy ca export”, or issue a replacement with “okproxy ca issue-client --replace”, replace the file at ${entry.path} and press Try again; for a different path, Add then Use below.`;
     return {
       tone: "error",
       badge: "Refused by server",
-      detail: "The server rejected this key as revoked or unknown. Export the latest registry on the server with “okproxy ca export”, or issue a replacement with “okproxy ca issue-client --replace”.",
+      detail: fix,
     };
   }
   const exp = entry.expires ? expiry(entry.expires, now) : { tone: "", text: "" };
@@ -125,6 +128,31 @@ export function keyTitle(entry) {
   const p = String(entry?.path ?? "");
   const parts = p.split("/").filter(Boolean);
   return parts.length ? parts[parts.length - 1] : "Client key";
+}
+
+/** Returns the active registered key entry from state, if any. */
+export function activeIdentityEntry(state) {
+  return (state?.identities ?? []).find((e) => e.active) ?? null;
+}
+
+/** Plain-word explanation when the active key changes while a settings draft is open. */
+export function settingsDraftConflict(draftName, activeEntry) {
+  const from = draftName ? `“${draftName}”` : "the previous key";
+  if (activeEntry) {
+    const to = `“${keyTitle(activeEntry)}”`;
+    return `Active key changed to ${to} while you were editing ${from}. Your unsaved draft is still shown below and will not be saved to ${to}. Discard changes to edit ${to}, or switch back to ${from}.`;
+  }
+  return `The active key (${from}) was removed while you were editing its settings. Your unsaved draft is still shown below. Discard changes or add a key first.`;
+}
+
+/** Plain-word message when one or more old imported private key copies could not be unlinked. */
+export function pendingDeletesText(paths) {
+  const items = Array.isArray(paths) ? paths.filter(Boolean) : [];
+  if (items.length === 0) return "";
+  if (items.length === 1) {
+    return `An old imported private key copy could not be deleted and is still on disk: ${items[0]}. Fix directory permissions and choose Retry delete, or remove the file manually.`;
+  }
+  return `Old imported private key copies could not be deleted and are still on disk: ${items.join(", ")}. Fix directory permissions and choose Retry delete, or remove them manually.`;
 }
 
 /** Plain-word explanation when switching to a key that has no local target yet. */
@@ -183,9 +211,19 @@ export function hero(state, now) {
       return { tone: "attention", badge: "Reconnecting", title: "The tunnel is down for the moment", ...reason(status, `The connection broke ${since} ago.`), auto: true };
     case "failed": {
       const e = explain(status.error || "Unknown reason");
+      const active = activeIdentityEntry(state);
+      const replace = needsReplacement(status);
+      if (replace && active && !active.managed) {
+        return {
+          tone: "error", badge: "Failed", title: "The tunnel is down",
+          why: e.why,
+          next: `Replace the file at ${active.path}, then press Try again; for a different path, Add then Use below.`,
+          raw: e.raw, action: "start",
+        };
+      }
       return {
         tone: "error", badge: "Failed", title: "The tunnel is down",
-        why: e.why, next: e.next, raw: e.raw, action: needsReplacement(status) ? "import" : "start",
+        why: e.why, next: e.next, raw: e.raw, action: replace ? "import" : "start",
       };
     }
   }

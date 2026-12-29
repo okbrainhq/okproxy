@@ -21,6 +21,13 @@
     <noscript><p class="notice error">This page needs JavaScript.</p></noscript>
     <p class="notice attention" id="offline" role="status" hidden>This page lost contact with OkProxy. It tries again by itself. If OkProxy was closed, open it again.</p>
     <p class="notice attention" id="warning" hidden></p>
+    <div class="notice error pending-deletes" id="pending-deletes" role="alert" hidden>
+      <p id="pending-deletes-text"></p>
+      <div class="actions">
+        <button type="button" id="retry-deletes">Retry delete</button>
+      </div>
+      <p class="error-text" id="pending-deletes-error" role="alert"></p>
+    </div>
 
     <section class="card" id="hero" aria-labelledby="hero-title" hidden>
       <div class="hero-head" role="status">
@@ -113,6 +120,7 @@
         <p id="settings-scope"></p>
       </div>
       <form class="inset fields" id="settings" novalidate>
+        <p class="notice attention" id="settings-conflict" role="alert" hidden></p>
         <label>Local target
           <input name="target" placeholder="localhost:3000" autocomplete="off" autocapitalize="off" spellcheck="false">
           <span class="hint">The program on this computer or in your network that visitors reach. Stored per client key.</span>
@@ -170,7 +178,7 @@
     <section class="card" id="identity-card" aria-labelledby="identity-title" hidden>
       <div class="card-head">
         <h2 id="identity-title">Client keys</h2>
-        <p>Add <code>.okproxy</code> key files by path to use them in place, or import a copy. Registered keys are stored in this app; only one is active at a time.</p>
+        <p>Add <code>.okproxy</code> key files by path to use them in place, or import a copy. OkProxy remembers paths. Only imported copies are stored here. Keep the original file for keys added by path. Only one key is active at a time.</p>
       </div>
       <div class="inset fields">
         <form class="row" id="add-key-form" novalidate>
@@ -193,7 +201,7 @@
 
         <div class="registered-wrap">
           <div class="section-bar">
-            <span class="eyebrow" id="registered-heading">Registered in this app</span>
+            <span class="eyebrow" id="registered-heading">Registered keys</span>
             <span class="muted small" id="registered-count"></span>
           </div>
           <p class="muted small" id="registered-empty" hidden>No client keys registered yet. Add a key file path above or import a copy below.</p>

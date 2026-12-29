@@ -101,7 +101,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				Path string `json:"path"`
 			}
 			if json.Unmarshal(data, &req, json.RejectUnknownMembers(true)) != nil {
-				s.reply(w, &userError{"The request is not in the expected form.", "path"})
+				s.reply(w, &userError{message: "The request is not in the expected form.", field: "path"})
 				return
 			}
 			s.reply(w, s.app.addIdentity(req.Path))
@@ -117,7 +117,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				Target string `json:"target"`
 			}
 			if json.Unmarshal(data, &req, json.RejectUnknownMembers(true)) != nil {
-				s.reply(w, &userError{"The request is not in the expected form.", "identity"})
+				s.reply(w, &userError{message: "The request is not in the expected form.", field: "identity"})
 				return
 			}
 			s.reply(w, s.app.useIdentity(req.ID, req.Target))
@@ -128,10 +128,14 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				ID string `json:"id"`
 			}
 			if json.Unmarshal(data, &req, json.RejectUnknownMembers(true)) != nil {
-				s.reply(w, &userError{"The request is not in the expected form.", "identity"})
+				s.reply(w, &userError{message: "The request is not in the expected form.", field: "identity"})
 				return
 			}
 			s.reply(w, s.app.removeIdentity(req.ID))
+		}
+	case "/api/identities/cleanup":
+		if _, ok := body(w, r, settingsMax); ok {
+			s.reply(w, s.app.cleanupPendingDeletes())
 		}
 	case "/api/start":
 		if _, ok := body(w, r, settingsMax); ok {
@@ -302,7 +306,11 @@ func (s *server) reply(w http.ResponseWriter, err error) {
 	case err == nil:
 		send(w, http.StatusOK, s.app.state())
 	case errors.As(err, &user):
-		send(w, http.StatusBadRequest, errorReply{user.message, user.field})
+		code := user.status
+		if code == 0 {
+			code = http.StatusBadRequest
+		}
+		send(w, code, errorReply{user.message, user.field})
 	default:
 		s.app.log.Error("request failed", "error", err)
 		send(w, http.StatusInternalServerError, errorReply{Error: err.Error()})

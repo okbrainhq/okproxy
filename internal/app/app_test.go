@@ -215,7 +215,17 @@ func TestImportIdentity(t *testing.T) {
 	}) {
 		t.Fatalf("import log lacks explicit RFC3339 UTC expiry %q: %+v", wantLoggedExpiry, logged)
 	}
-	path := filepath.Join(dir, "identity.okproxy")
+	identities := a.state().Identities
+	if len(identities) != 1 || !identities[0].Managed {
+		t.Fatalf("expected 1 managed identity: %+v", identities)
+	}
+	path := identities[0].Path
+	if filepath.Dir(path) != filepath.Join(dir, "identities") {
+		t.Fatalf("new import should be inside identities/, got %s", path)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "identity.okproxy")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("fresh import should not use legacy identity.okproxy: %v", err)
+	}
 	if st, err := os.Stat(path); err != nil || st.Mode().Perm() != 0o600 {
 		t.Fatal(st, err)
 	}
@@ -277,9 +287,11 @@ func TestImportIdentity(t *testing.T) {
 		t.Fatalf("%+v %+v", s.Status, f.last().cfg)
 	}
 
+	// Updating the managed file's mode to 0644 on disk is detected on reopen.
+	path = a.state().Identities[0].Path
 	must(t, os.Chmod(path, 0o644))
 	if b, _ := open(t, dir); b.state().Identities[0].State != keyStateInsecure || !strings.Contains(b.state().Identities[0].Error, "chmod 600") {
-		t.Fatalf("an identity file that others can read was accepted: %+v", b.state().Identities)
+		t.Fatalf("an identity file that others can read was accepted: %+v", b.state().Identities[0])
 	}
 }
 
