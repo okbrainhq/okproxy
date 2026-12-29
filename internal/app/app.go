@@ -640,12 +640,22 @@ func (a *App) addIdentity(rawPath string) error {
 	return nil
 }
 
-// useIdentity switches the active client key. If the new key cannot be loaded,
-// the switch is refused and any running tunnel is left alone.
-func (a *App) useIdentity(targetID string) error {
+// useIdentity switches the active client key, optionally setting its local
+// target in the same write. It runs every check that config() does before
+// saving or stopping a live tunnel: if the tunnel is running and any check
+// fails, the switch is refused and the running tunnel stays up. When the tunnel
+// is stopped, switching to a key without a target remains allowed so the user
+// can configure it next.
+func (a *App) useIdentity(targetID, rawTarget string) error {
 	targetID = strings.TrimSpace(targetID)
 	if targetID == "" {
 		return &userError{"Choose a registered client key.", "identity"}
+	}
+	newTarget := strings.TrimSpace(rawTarget)
+	if newTarget != "" {
+		if err := checkHostPort(newTarget); err != nil {
+			return &userError{"Local target: " + err.Error(), "target"}
+		}
 	}
 	if err := a.begin(); err != nil {
 		return err
@@ -677,7 +687,7 @@ func (a *App) useIdentity(targetID string) error {
 		return &userError{message: "Cannot switch to this key: " + errMsg, field: "identity"}
 	}
 
-	if target.ID == activeID {
+	if target.ID == activeID && (newTarget == "" || newTarget == target.Target) {
 		a.mu.Lock()
 		a.cache[target.ID] = cachedIdentity{meta: meta, id: id}
 		a.identity = id
@@ -690,15 +700,43 @@ func (a *App) useIdentity(targetID string) error {
 	nextSettings := curSettings
 	nextSettings.Server = target.Server
 	nextSettings.Target = target.Target
+	if newTarget != "" {
+		nextSettings.Target = newTarget
+	}
 	nextSettings.Domains = slices.Clone(target.Domains)
 	if nextSettings.Domains == nil {
 		nextSettings.Domains = []string{}
 	}
+	if err := nextSettings.normalize(a.opts.NormalizeDomain); err != nil {
+		return err
+	}
+	identities[idx].Target = nextSettings.Target
+
+	if _, live, _ := a.tunnel.status(); live {
+		label := id.Name
+		if label == "" {
+			label = filepath.Base(target.Path)
+		}
+		if nextSettings.Target == "" {
+			return &userError{
+				message: fmt.Sprintf("Set the local target for %s first: open settings and choose Use there.", label),
+				field:   "target",
+			}
+		}
+		if err := checkDomains(nextSettings, id); err != nil {
+			return &userError{
+				message: fmt.Sprintf("Cannot switch to %s: %s", label, err.Error()),
+				field:   "domains",
+			}
+		}
+	}
+
 	if err := saveStoredSettings(a.settingsPath(), nextSettings, target.ID, identities); err != nil {
 		return fmt.Errorf("cannot save the settings: %w", err)
 	}
 
 	a.mu.Lock()
+	a.identities = identities
 	a.activeID = target.ID
 	a.settings = nextSettings
 	a.identity = id

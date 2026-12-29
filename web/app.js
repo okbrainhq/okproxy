@@ -14,6 +14,7 @@ import {
   shortFingerprint,
   toMs,
   toSeconds,
+  useTargetPromptText,
 } from "./view.js";
 
 const $ = (id) => document.getElementById(id);
@@ -39,6 +40,11 @@ let initialized = false;
 let savingAutostart = false;
 const expandedFingerprints = new Set();
 const keyErrors = new Map();
+let pendingUseId = "";
+let pendingUseDraft = "";
+let pendingUseError = "";
+let focusPendingTarget = false;
+let focusUseButtonForId = "";
 
 // ---- state ----
 
@@ -147,12 +153,33 @@ function keysSignature(identities, running) {
     running,
     expanded: [...expandedFingerprints].sort(),
     errors: [...keyErrors.entries()].sort(),
+    pendingUseId,
+    pendingUseError,
   });
+}
+
+function clearPendingUse() {
+  pendingUseId = "";
+  pendingUseDraft = "";
+  pendingUseError = "";
+}
+
+function cancelPendingUse(id) {
+  clearPendingUse();
+  focusUseButtonForId = id;
+  renderClientKeys();
 }
 
 function renderClientKeys() {
   const identities = state.identities ?? [];
   const activeIdentity = state.identity;
+
+  if (pendingUseId) {
+    const pendingEntry = identities.find((e) => e.id === pendingUseId);
+    if (!pendingEntry || pendingEntry.active || pendingEntry.target) {
+      clearPendingUse();
+    }
+  }
 
   $("id-ca").hidden = !activeIdentity?.caFingerprints?.pq;
   if (activeIdentity?.caFingerprints?.pq) {
@@ -171,15 +198,41 @@ function renderClientKeys() {
   if (sig === lastKeysSignature) return;
   lastKeysSignature = sig;
 
+  const activeEl = document.activeElement;
+  const wasEditingTarget = Boolean(activeEl?.classList?.contains("key-use-target"));
+  const selStart = wasEditingTarget ? activeEl.selectionStart : null;
+  const selEnd = wasEditingTarget ? activeEl.selectionEnd : null;
+
   const now = Date.now();
   const container = $("registered-keys");
   const nodes = identities.map((entry) => buildKeyItem(entry, now));
   container.replaceChildren(...nodes);
+
+  if (focusPendingTarget || wasEditingTarget) {
+    focusPendingTarget = false;
+    const input = container.querySelector(".key-use-prompt:not([hidden]) .key-use-target");
+    if (input) {
+      input.focus();
+      if (wasEditingTarget && selStart !== null && selEnd !== null) {
+        try { input.setSelectionRange(selStart, selEnd); } catch { /* ignore */ }
+      }
+    }
+  } else if (focusUseButtonForId) {
+    const id = focusUseButtonForId;
+    focusUseButtonForId = "";
+    for (const item of container.children) {
+      if (item.dataset.id === id) {
+        item.querySelector(".key-use")?.focus();
+        break;
+      }
+    }
+  }
 }
 
 function buildKeyItem(entry, now) {
   const root = $("key-item-template").content.firstElementChild.cloneNode(true);
   const st = keyStatus(entry, now);
+  root.dataset.id = entry.id;
   root.dataset.active = String(Boolean(entry.active));
   root.dataset.tone = st.tone || (entry.active && entry.state === "ok" ? "good" : "");
 
@@ -202,6 +255,13 @@ function buildKeyItem(entry, now) {
   }
 
   root.querySelector(".key-path").textContent = entry.path;
+
+  const targetEl = root.querySelector(".key-target");
+  if (entry.target) {
+    targetEl.textContent = entry.target;
+  } else {
+    targetEl.replaceChildren(el("span", "Not set yet", "muted"));
+  }
 
   const toggleFact = (selector, show) => {
     const dd = root.querySelector(selector);
@@ -262,11 +322,26 @@ function buildKeyItem(entry, now) {
   const removeBtn = root.querySelector(".key-remove");
   const hintEl = root.querySelector(".key-hint");
   const errEl = root.querySelector(".key-error");
+  const useForm = root.querySelector(".key-use-prompt");
+  const useNote = root.querySelector(".key-use-note");
+  const useInput = root.querySelector(".key-use-target");
+  const useConfirmBtn = root.querySelector(".key-use-confirm");
+  const useCancelBtn = root.querySelector(".key-use-cancel");
+  const useErrEl = root.querySelector(".key-use-error");
 
-  useBtn.hidden = Boolean(entry.active);
+  const askingTarget = pendingUseId === entry.id && !entry.active && !entry.target;
+  useBtn.hidden = Boolean(entry.active) || askingTarget;
   useBtn.classList.toggle("primary", entry.state === "ok" && entry.serverState !== "refused");
   useBtn.addEventListener("click", async () => {
     keyErrors.delete(entry.id);
+    if (entry.state === "ok" && !entry.target) {
+      pendingUseId = entry.id;
+      pendingUseDraft = "";
+      pendingUseError = "";
+      focusPendingTarget = true;
+      renderClientKeys();
+      return;
+    }
     const ok = await act(useBtn, () => post("/api/identities/use", { id: entry.id }), (error) => {
       if (error) {
         keyErrors.set(entry.id, error);
@@ -274,12 +349,59 @@ function buildKeyItem(entry, now) {
       }
     });
     if (ok) {
+      clearPendingUse();
       keyErrors.delete(entry.id);
       dirty = false;
       renderSettings();
       renderClientKeys();
     }
   });
+
+  useForm.hidden = !askingTarget;
+  if (askingTarget) {
+    useNote.textContent = useTargetPromptText(entry, state.running);
+    useInput.value = pendingUseDraft;
+    setFieldError(useInput, useErrEl, pendingUseError);
+    useInput.addEventListener("input", () => {
+      pendingUseDraft = useInput.value;
+      if (pendingUseError) {
+        pendingUseError = "";
+        setFieldError(useInput, useErrEl, "");
+      }
+    });
+    useForm.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        cancelPendingUse(entry.id);
+      }
+    });
+    useCancelBtn.addEventListener("click", () => cancelPendingUse(entry.id));
+    useForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const target = useInput.value.trim();
+      if (!target) {
+        pendingUseError = "Type the address of your program, for example localhost:3000.";
+        setFieldError(useInput, useErrEl, pendingUseError);
+        useInput.focus();
+        return;
+      }
+      pendingUseDraft = target;
+      const ok = await act(useConfirmBtn, () => post("/api/identities/use", { id: entry.id, target }), (error) => {
+        if (error) {
+          pendingUseError = error;
+          setFieldError(useInput, useErrEl, error);
+          useInput.focus();
+        }
+      });
+      if (ok) {
+        clearPendingUse();
+        keyErrors.delete(entry.id);
+        dirty = false;
+        renderSettings();
+        renderClientKeys();
+      }
+    });
+  }
 
   if (entry.managed) {
     removeBtn.classList.add("destructive");

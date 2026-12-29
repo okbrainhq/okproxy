@@ -177,7 +177,7 @@ func TestMigrationFromExistingStateDir(t *testing.T) {
 	}
 	entry := st.Identities[0]
 	if entry.ID != legacyManagedID || entry.Path != idPath || !entry.Managed || !entry.Active ||
-		entry.State != keyStateOK || entry.Name != "legacy-laptop" || entry.ServerState != serverStateUnchecked {
+		entry.State != keyStateOK || entry.Name != "legacy-laptop" || entry.Target != "localhost:4100" || entry.ServerState != serverStateUnchecked {
 		t.Fatalf("bad migrated entry: %+v", entry)
 	}
 	if st.Settings.Server != "custom.example.com:9443" || st.Settings.Target != "localhost:4100" ||
@@ -192,8 +192,9 @@ func TestMigrationFromExistingStateDir(t *testing.T) {
 	if len(st.Identities) != 2 || !st.Identities[0].Active || st.Identities[1].Active {
 		t.Fatalf("active changed unexpectedly: %+v", st.Identities)
 	}
-	// Switching to second key gives blank per-key target/server/domains, while global settings remain.
-	must(t, a.useIdentity(st.Identities[1].ID))
+	// Switching to second key while stopped stays allowed even without a target,
+	// giving blank per-key target/server/domains while global settings remain.
+	must(t, a.useIdentity(st.Identities[1].ID, ""))
 	st = a.state()
 	if st.Settings.Target != "" || st.Settings.Server != "" || len(st.Settings.Domains) != 0 ||
 		!st.Settings.Multipath || !st.Settings.PreserveHost || st.Settings.ParallelSockets != 2 {
@@ -202,7 +203,7 @@ func TestMigrationFromExistingStateDir(t *testing.T) {
 
 	// Reopening from disk preserves migration, both keys, and per-key settings.
 	b, _ := open(t, dir)
-	must(t, b.useIdentity(legacyManagedID))
+	must(t, b.useIdentity(legacyManagedID, ""))
 	st = b.state()
 	if st.Settings.Server != "custom.example.com:9443" || st.Settings.Target != "localhost:4100" ||
 		!slices.Equal(st.Settings.Domains, []string{"a.example.com"}) {
@@ -241,7 +242,7 @@ func TestPerKeySettingsSwitchRefusalRenewalAndRemove(t *testing.T) {
 
 	// Refused switch: break key2's mode, try switching while key1 runs -> refused, tunnel stays up!
 	must(t, os.Chmod(key2Path, 0o644))
-	if err := a.useIdentity(id2); err == nil || !strings.Contains(err.Error(), "chmod 600") {
+	if err := a.useIdentity(id2, ""); err == nil || !strings.Contains(err.Error(), "chmod 600") {
 		t.Fatalf("expected refused switch on insecure key2, got: %v", err)
 	}
 	if f.count() != 1 || !a.state().Running || !a.state().Identities[0].Active {
@@ -253,17 +254,43 @@ func TestPerKeySettingsSwitchRefusalRenewalAndRemove(t *testing.T) {
 	default:
 	}
 
-	// Restore key2 mode and switch while running: key1 stops, key2 has no target so it fails safely (never uses localhost:3001!).
+	// Restore key2 mode. Switching while key1 runs WITHOUT a target is refused
+	// so the live tunnel stays up and never drops for a predictable error.
 	must(t, os.Chmod(key2Path, 0o600))
-	must(t, a.useIdentity(id2))
-	<-f.last().stopped
-	if s := a.state(); s.Running || s.Settings.Target != "" || s.Settings.Server != "" || len(s.Settings.Domains) != 0 || !s.Settings.Multipath {
-		t.Fatalf("key1 settings leaked into key2: %+v", s)
+	if err := a.useIdentity(id2, ""); err == nil || !strings.Contains(err.Error(), "Set the local target for app2 first") {
+		t.Fatalf("expected refused switch on missing target, got: %v", err)
 	}
-	// Setting key2's target starts it automatically with key2's config.
-	must(t, a.updateSettings([]byte(`{"target":"localhost:3002","domains":["b1.example.com"]}`)))
-	if f.count() != 2 || f.last().cfg.Identity.Name != "app2" || f.last().cfg.Target != "localhost:3002" || f.last().cfg.Server != "" || !slices.Equal(f.last().cfg.Domains, []string{"b1.example.com"}) {
+	if f.count() != 1 || !a.state().Running || !a.state().Identities[0].Active || a.state().Settings.Target != "localhost:3001" {
+		t.Fatalf("missing-target switch disturbed running tunnel: count=%d state=%+v", f.count(), a.state())
+	}
+	select {
+	case <-f.last().stopped:
+		t.Fatal("running tunnel was stopped by missing-target switch")
+	default:
+	}
+
+	// Switching with an invalid target is also refused and leaves the live tunnel up.
+	if err := a.useIdentity(id2, "bad-target"); err == nil || !strings.Contains(err.Error(), "Local target:") {
+		t.Fatalf("expected refused switch on invalid target, got: %v", err)
+	}
+	if f.count() != 1 || !a.state().Running || !a.state().Identities[0].Active {
+		t.Fatalf("invalid-target switch disturbed running tunnel: count=%d state=%+v", f.count(), a.state())
+	}
+
+	// Switching WITH a valid target saves it for key2 and restarts with key2's config (no key1 settings leaked).
+	run1 := f.last()
+	must(t, a.useIdentity(id2, "localhost:3002"))
+	<-run1.stopped
+	if s := a.state(); !s.Running || !s.Identities[1].Active || s.Identities[1].Target != "localhost:3002" ||
+		s.Identities[0].Target != "localhost:3001" || !s.Settings.Multipath {
+		t.Fatalf("switch with target failed: %+v", s)
+	}
+	if f.count() != 2 || f.last().cfg.Identity.Name != "app2" || f.last().cfg.Target != "localhost:3002" || f.last().cfg.Server != "" || len(f.last().cfg.Domains) != 0 {
 		t.Fatalf("key2 config wrong: %+v", f.last().cfg)
+	}
+	must(t, a.updateSettings([]byte(`{"domains":["b1.example.com"]}`)))
+	if f.count() != 3 || !slices.Equal(f.last().cfg.Domains, []string{"b1.example.com"}) {
+		t.Fatalf("key2 domain update wrong: %+v", f.last().cfg)
 	}
 
 	// Simulate server refusal on key2 -> serverState becomes "refused".
@@ -271,8 +298,8 @@ func TestPerKeySettingsSwitchRefusalRenewalAndRemove(t *testing.T) {
 	eventually(t, "key2 refused", func() bool { return a.state().Identities[1].ServerState == serverStateRefused })
 
 	// Switch back to key1 (while key2 is failed/wanted): restarts with key1's own target/server/domains.
-	must(t, a.useIdentity(id1))
-	if f.count() != 3 || f.last().cfg.Identity.Name != "app1" || f.last().cfg.Target != "localhost:3001" || f.last().cfg.Server != "s1.example.com:9443" {
+	must(t, a.useIdentity(id1, ""))
+	if f.count() != 4 || f.last().cfg.Identity.Name != "app1" || f.last().cfg.Target != "localhost:3001" || f.last().cfg.Server != "s1.example.com:9443" {
 		t.Fatalf("key1 config not restored: %+v", f.last().cfg)
 	}
 
@@ -399,13 +426,13 @@ func TestIdentitiesHTTPAndDiscovery(t *testing.T) {
 	must(t, json.Unmarshal(w.Body.Bytes(), &st))
 	id1, id2 := st.Identities[0].ID, st.Identities[1].ID
 
-	w = call(s, "POST", "/api/identities/use", `{"id":"`+id2+`"}`, nil)
+	w = call(s, "POST", "/api/identities/use", `{"id":"`+id2+`","target":"localhost:4321"}`, nil)
 	if w.Code != 200 {
 		t.Fatalf("use: %d %s", w.Code, w.Body)
 	}
 	must(t, json.Unmarshal(w.Body.Bytes(), &st))
-	if !st.Identities[1].Active || st.Identities[0].Active {
-		t.Fatalf("after use: %+v", st.Identities)
+	if !st.Identities[1].Active || st.Identities[0].Active || st.Identities[1].Target != "localhost:4321" || st.Settings.Target != "localhost:4321" {
+		t.Fatalf("after use with target: %+v settings=%+v", st.Identities, st.Settings)
 	}
 
 	w = call(s, "POST", "/api/identities/remove", `{"id":"`+id1+`"}`, nil)
@@ -415,5 +442,75 @@ func TestIdentitiesHTTPAndDiscovery(t *testing.T) {
 	must(t, json.Unmarshal(w.Body.Bytes(), &st))
 	if len(st.Identities) != 1 || st.Identities[0].ID != id2 {
 		t.Fatalf("after remove: %+v", st.Identities)
+	}
+}
+
+func TestUseIdentityRefusalLiveTunnelForDomainsAndTarget(t *testing.T) {
+	k := pkitest.New(t)
+	k.ServerAddr = "edge.example.com:9443"
+	keyDir := t.TempDir()
+	key1Path := writeKeyFile(t, filepath.Join(keyDir, "app1.okproxy"), file(t, k, k.Client("app1", "a1.example.com")), 0o600)
+	key2Path := writeKeyFile(t, filepath.Join(keyDir, "app2.okproxy"), file(t, k, k.Client("app2", "b1.example.com", "b2.example.com")), 0o600)
+
+	dir := t.TempDir()
+	a, f := open(t, dir)
+	must(t, a.addIdentity(key1Path))
+	must(t, a.addIdentity(key2Path))
+	st := a.state()
+	id1, id2 := st.Identities[0].ID, st.Identities[1].ID
+
+	// Configure key2 with a target and domain b2.example.com while stopped.
+	must(t, a.useIdentity(id2, "localhost:3002"))
+	must(t, a.updateSettings([]byte(`{"domains":["b2.example.com"]}`)))
+	// Switch back to key1, set its target, and start the tunnel.
+	must(t, a.useIdentity(id1, "localhost:3001"))
+	must(t, a.start())
+	run1 := f.last()
+	if f.count() != 1 || run1.cfg.Identity.Name != "app1" {
+		t.Fatalf("app1 did not start: count=%d cfg=%+v", f.count(), run1.cfg)
+	}
+
+	// Renew key2 on disk WITHOUT b2.example.com so its saved domain override no longer matches.
+	writeKeyFile(t, key2Path, file(t, k, k.Replace("app2", "b1.example.com")), 0o600)
+
+	// Switching to key2 while app1 is live MUST be refused and leave app1 running.
+	if err := a.useIdentity(id2, ""); err == nil || !strings.Contains(err.Error(), "b2.example.com") {
+		t.Fatalf("expected domain mismatch refusal, got: %v", err)
+	}
+	if f.count() != 1 || !a.state().Running || !a.state().Identities[0].Active || a.state().Identities[1].Active {
+		t.Fatalf("domain mismatch switch disturbed running tunnel: count=%d state=%+v", f.count(), a.state())
+	}
+	select {
+	case <-run1.stopped:
+		t.Fatal("running tunnel was stopped by domain-mismatch switch")
+	default:
+	}
+
+	// Add a third key with no target; switching to it while live MUST also be refused without stopping app1.
+	key3Path := writeKeyFile(t, filepath.Join(keyDir, "app3.okproxy"), file(t, k, k.Client("app3", "c1.example.com")), 0o600)
+	must(t, a.addIdentity(key3Path))
+	id3 := a.state().Identities[2].ID
+	if err := a.useIdentity(id3, ""); err == nil || !strings.Contains(err.Error(), "Set the local target for app3 first") {
+		t.Fatalf("expected missing target refusal, got: %v", err)
+	}
+	select {
+	case <-run1.stopped:
+		t.Fatal("running tunnel was stopped by missing-target switch")
+	default:
+	}
+
+	// Passing a valid target for app3 switches cleanly and persists it to disk.
+	must(t, a.useIdentity(id3, "localhost:3003"))
+	<-run1.stopped
+	if f.count() != 2 || f.last().cfg.Identity.Name != "app3" || f.last().cfg.Target != "localhost:3003" {
+		t.Fatalf("switch to app3 with target failed: count=%d cfg=%+v", f.count(), f.last().cfg)
+	}
+
+	// Reopening from disk confirms app3's target was saved in the same write.
+	must(t, a.stop())
+	b, _ := open(t, dir)
+	bst := b.state()
+	if !bst.Identities[2].Active || bst.Identities[2].Target != "localhost:3003" || bst.Settings.Target != "localhost:3003" {
+		t.Fatalf("persisted switch-with-target lost on reopen: %+v %+v", bst.Identities, bst.Settings)
 	}
 }

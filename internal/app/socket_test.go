@@ -85,7 +85,7 @@ func TestMenuSocketMultiClientAndCommands(t *testing.T) {
 	sockDir := filepath.Join(t.TempDir(), "okproxy-go")
 	sockPath := filepath.Join(sockDir, "menu.sock")
 
-	o, _ := options(t, stateDir)
+	o, fl := options(t, stateDir)
 	o.MenuSocket = sockPath
 	url, quit, done := start(t, o)
 
@@ -129,9 +129,40 @@ func TestMenuSocketMultiClientAndCommands(t *testing.T) {
 	got := waitSocketMsg(t, m1, "c1 sees key2", func(m socketMessage) bool { return len(m.Identities) == 2 })
 	id1, id2 := got.Identities[0].ID, got.Identities[1].ID
 
-	// Client 2 switches to key2; Client 1 sees active change.
+	// Client 2 switches to key2 while stopped (no target needed when stopped); Client 1 sees active change.
 	send2(`{"cmd":"use-identity","id":"` + id2 + `"}`)
 	waitSocketMsg(t, m1, "c1 sees key2 active", func(m socketMessage) bool { return len(m.Identities) == 2 && m.Identities[1].Active })
+
+	// Set target on key1 and start the tunnel; switching back to key2 without a
+	// target while live returns a plain-word error only to the caller and keeps
+	// key1 running, while switching with a target succeeds.
+	send2(`{"cmd":"use-identity","id":"` + id1 + `","target":"localhost:4100"}`)
+	waitSocketMsg(t, m1, "c1 sees key1 active with target", func(m socketMessage) bool {
+		return len(m.Identities) == 2 && m.Identities[0].Active && m.Identities[0].Target == "localhost:4100"
+	})
+	send2(`{"cmd":"start"}`)
+	waitSocketMsg(t, m2, "c2 sees tunnel connected", func(m socketMessage) bool {
+		return m.Status != nil && m.Status.State == client.StateConnected && m.Status.Target == "localhost:4100"
+	})
+	send2(`{"cmd":"use-identity","id":"` + id2 + `"}`)
+	waitSocketMsg(t, m2, "c2 missing-target error", func(m socketMessage) bool {
+		return strings.Contains(m.Error, "Set the local target for k2 first")
+	})
+	if fl.count() != 1 || fl.last().cfg.Identity.Name != "k1" {
+		t.Fatalf("missing-target switch disturbed tunnel: count=%d name=%s", fl.count(), fl.last().cfg.Identity.Name)
+	}
+	send2(`{"cmd":"use-identity","id":"` + id2 + `","target":"localhost:4200"}`)
+	waitSocketMsg(t, m1, "c1 sees key2 connected with target", func(m socketMessage) bool {
+		return len(m.Identities) == 2 && m.Identities[1].Active && m.Identities[1].Target == "localhost:4200" &&
+			m.Status != nil && m.Status.State == client.StateConnected && m.Status.Target == "localhost:4200"
+	})
+	if fl.count() != 2 || fl.last().cfg.Identity.Name != "k2" {
+		t.Fatalf("switch with target did not restart on k2: count=%d name=%s", fl.count(), fl.last().cfg.Identity.Name)
+	}
+	send2(`{"cmd":"stop"}`)
+	waitSocketMsg(t, m2, "c2 sees tunnel stopped", func(m socketMessage) bool {
+		return m.Status != nil && m.Status.State == client.StateStopped
+	})
 
 	// Disconnecting Client 1 must NOT stop the app or disturb Client 2.
 	c1.Close()

@@ -53,6 +53,7 @@ type IdentityEntry struct {
 	Error       string        `json:"error"`
 	Name        string        `json:"name"`
 	Server      string        `json:"server"`
+	Target      string        `json:"target"`
 	Domains     []string      `json:"domains"`
 	Expires     string        `json:"expires"`
 	Serial      string        `json:"serial"`
@@ -246,6 +247,7 @@ func makeIdentityEntry(stored storedIdentity, active bool, id *pki.Identity, sta
 		Active:      active,
 		State:       state,
 		Error:       errMsg,
+		Target:      stored.Target,
 		Domains:     []string{},
 		Keys:        []IdentityKey{},
 		ServerState: serverStateUnchecked,

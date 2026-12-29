@@ -118,6 +118,8 @@ input[aria-invalid=true], textarea[aria-invalid=true] { outline: 1px solid var(-
 .fp-alg { color: var(--ok-muted); font-size: 12px; font-weight: 600; min-width: 88px; }
 .fp-val { font-size: 12px; overflow-wrap: anywhere; word-break: break-all; }
 .fp-controls { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.key-use-prompt { padding: 12px; border: 1px solid var(--ok-border-hi); background: var(--ok-field); }
+.key-use-prompt[hidden] { display: none; }
 
 /* ---- log ---- */
 .logs-head { display: flex; align-items: center; gap: 14px; padding-block: 8px; }

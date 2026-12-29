@@ -252,6 +252,7 @@
       <p class="notice key-notice" hidden></p>
       <dl class="facts key-facts">
         <dt>Path</dt><dd class="key-path long"></dd>
+        <dt>Local target</dt><dd class="key-target"></dd>
         <dt>Server</dt><dd class="key-server"></dd>
         <dt>Domains</dt><dd class="key-domains"></dd>
         <dt>Certificate expiry</dt><dd class="key-expires"></dd>
@@ -262,6 +263,19 @@
         <button type="button" class="key-remove">Remove</button>
         <span class="muted small key-hint"></span>
       </div>
+      <form class="key-use-prompt fields" hidden novalidate>
+        <p class="hint key-use-note"></p>
+        <div class="row">
+          <label>Local target
+            <input class="key-use-target" name="target" placeholder="localhost:3000" autocomplete="off" autocapitalize="off" spellcheck="false">
+          </label>
+          <div class="actions">
+            <button type="submit" class="primary key-use-confirm">Save &amp; Use</button>
+            <button type="button" class="quiet key-use-cancel">Cancel</button>
+          </div>
+        </div>
+        <p class="error-text key-use-error" role="alert"></p>
+      </form>
       <p class="error-text key-error" role="alert"></p>
     </article>
   </template>

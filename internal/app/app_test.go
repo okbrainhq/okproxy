@@ -263,14 +263,18 @@ func TestImportIdentity(t *testing.T) {
 	if otherID == "" {
 		t.Fatal("second imported identity missing from list")
 	}
-	// Switching to the second identity never reuses the first identity's target or domains.
-	must(t, a.useIdentity(otherID))
-	if s := a.state(); s.Running || s.Status.State != client.StateFailed || !strings.Contains(s.Status.Error, "target") || s.Settings.Target != "" || len(s.Settings.Domains) != 0 {
-		t.Fatalf("%+v %+v", s.Status, s.Settings)
+	// Switching to a second identity without a target while the tunnel is live
+	// is refused so the working tunnel stays up.
+	if err := a.useIdentity(otherID, ""); err == nil || !strings.Contains(err.Error(), "Set the local target for other first") {
+		t.Fatalf("expected refused switch for missing target, got: %v", err)
 	}
-	must(t, a.updateSettings([]byte(`{"target":"localhost:3001"}`))) // the user fixes it; no extra click needed
-	if s := a.state(); !s.Running || f.last().cfg.Identity.Name != "other" || f.last().cfg.Target != "localhost:3001" {
-		t.Fatalf("%+v", s.Status)
+	if s := a.state(); !s.Running || f.count() != 2 || f.last().cfg.Identity.Name != "laptop" {
+		t.Fatalf("refused switch disturbed running tunnel: count=%d %+v", f.count(), s.Status)
+	}
+	// Passing a target switches cleanly and never reuses the first identity's domains.
+	must(t, a.useIdentity(otherID, "localhost:3001"))
+	if s := a.state(); !s.Running || f.last().cfg.Identity.Name != "other" || f.last().cfg.Target != "localhost:3001" || len(f.last().cfg.Domains) != 0 {
+		t.Fatalf("%+v %+v", s.Status, f.last().cfg)
 	}
 
 	must(t, os.Chmod(path, 0o644))

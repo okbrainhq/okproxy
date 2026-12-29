@@ -113,13 +113,14 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/api/identities/use":
 		if data, ok := body(w, r, settingsMax); ok {
 			var req struct {
-				ID string `json:"id"`
+				ID     string `json:"id"`
+				Target string `json:"target"`
 			}
 			if json.Unmarshal(data, &req, json.RejectUnknownMembers(true)) != nil {
 				s.reply(w, &userError{"The request is not in the expected form.", "identity"})
 				return
 			}
-			s.reply(w, s.app.useIdentity(req.ID))
+			s.reply(w, s.app.useIdentity(req.ID, req.Target))
 		}
 	case "/api/identities/remove":
 		if data, ok := body(w, r, settingsMax); ok {

@@ -104,10 +104,17 @@ In the **Client keys** section of the web UI (or via the menu commands
   `identity.okproxy` from an older version is migrated automatically.
 
 Only one registered key is active at a time. `server`, `target` and `domains`
-overrides are stored per registered key so switching keys never sends one key's
-domains to another key's local target. If a new key cannot be loaded, switching
-is refused and the running tunnel stays up. Removing a by-path key only
-unregisters it; removing an imported copy deletes OkProxy's copy after
+overrides are stored per registered key (and each key's `target` is shown in the
+list and exposed on `identities` entries) so switching keys never sends one
+key's domains to another key's local target. Before switching while a tunnel is
+running, OkProxy checks the new key's file, local target and domain overrides;
+if any check fails, the switch is refused and the running tunnel stays up. When
+the tunnel is stopped, switching to a key without a target remains allowed so
+you can configure it next. Both `POST /api/identities/use` and the menu command
+`use-identity` accept an optional `target` field, which is validated and stored
+for that key in the same write; in the web UI, choosing **Use** on a key without
+a target asks for its local target in place before switching. Removing a by-path
+key only unregisters it; removing an imported copy deletes OkProxy's copy after
 confirmation.
 
 ### Unix menu socket (`--menu-socket`)

@@ -127,6 +127,15 @@ export function keyTitle(entry) {
   return parts.length ? parts[parts.length - 1] : "Client key";
 }
 
+/** Plain-word explanation when switching to a key that has no local target yet. */
+export function useTargetPromptText(entry, running) {
+  const name = keyTitle(entry);
+  if (running) {
+    return `“${name}” has no local target yet. Set its local target so OkProxy can switch without stopping the running tunnel.`;
+  }
+  return `“${name}” has no local target yet. Set the local address it should forward to before switching.`;
+}
+
 // Causes in the words of the tunnel client and of Go's network errors. The
 // first match wins. An unknown error is shown as it is. The errors of the real
 // client are in tests/web/client-errors.json.

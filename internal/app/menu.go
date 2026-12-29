@@ -26,6 +26,7 @@ type menuCommand struct {
 	Settings legacySettings `json:"settings"`
 	Path     string         `json:"path"`
 	ID       string         `json:"id"`
+	Target   string         `json:"target"`
 }
 
 type menuStatus struct {
@@ -124,7 +125,7 @@ func (a *App) doMenuCommand(c menuCommand) error {
 	case "add-identity":
 		return a.addIdentity(c.Path)
 	case "use-identity":
-		return a.useIdentity(c.ID)
+		return a.useIdentity(c.ID, c.Target)
 	case "remove-identity":
 		return a.removeIdentity(c.ID)
 	}
