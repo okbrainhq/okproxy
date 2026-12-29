@@ -41,11 +41,11 @@ scripts/deploy/azero-bar.sh install --dev
 ```
 
 What `install` changes:
-- Installs `~/.local/bin/okproxy` (or `okproxy-dev`) and `~/.local/bin/azero-okproxy`.
-- Installs and starts `~/.config/systemd/user/okproxy-app.service` (or `okproxy-app-dev.service`).
-- Validates `~/.config/waybar/config` (JSONC with comments) and `~/.config/waybar/style.css`, saves exact backups under `~/.local/share/azero-okproxy/<mode>/`, inserts the `custom/okproxy` module right after `custom/net`, and reloads only the current session's `waybar` with `SIGUSR2`.
+- Installs `~/.local/bin/okproxy` (or `okproxy-dev`), `~/.local/bin/azero-okproxy`, and `~/.config/systemd/user/okproxy-app.service` (or `okproxy-app-dev.service`), recording each installed file's path and SHA-256 in `~/.local/share/azero-okproxy/<mode>/manifest.json`.
+- Refuses before making any changes if any target binary/unit file already exists and was not installed by `azero-bar.sh` (or was modified since install), or if `~/.config/waybar/config` or `~/.config/waybar/style.css` is a symlink.
+- Starts the systemd user service first, then validates and patches `~/.config/waybar/config` (JSONC with comments) and `~/.config/waybar/style.css` with marked blocks, saves initial safety copies under `~/.local/share/azero-okproxy/<mode>/`, and reloads only the current session's `waybar` with `SIGUSR2`.
 - Never edits `~/.config/sway/config`, `~/.okproxy`, or `~/.okproxy-dev`.
-- Safe to run twice (idempotent); refuses with a clear error if `~/.config/waybar/config` or `style.css` is not in the expected Azero format or already contains unmanaged `custom/okproxy` entries.
+- Safe to run twice (idempotent) and recoverable if a step (such as `systemctl --user`) fails halfway; refuses with a clear error if `~/.config/waybar/config` or `style.css` is not in the expected Azero format or already contains unmanaged `custom/okproxy` entries.
 
 Check status:
 
@@ -69,7 +69,29 @@ scripts/deploy/azero-bar.sh uninstall
 scripts/deploy/azero-bar.sh uninstall --dev
 ```
 
-`uninstall` stops and removes the systemd user unit, restores `~/.config/waybar/config` and `~/.config/waybar/style.css` byte-for-byte from backup (or surgically removes only that mode's marked block if both prod and dev were installed), and removes the installed binaries. User state in `~/.okproxy-go` / `~/.okproxy-go-dev` is left intact.
+`uninstall` stops and removes only the systemd user unit and binaries whose path and SHA-256 still match what `azero-bar.sh` installed (leaving foreign or user-modified files untouched and reporting them), and surgically removes only that mode's marked edits from the current `~/.config/waybar/config` and `~/.config/waybar/style.css` (preserving any user edits or the other mode's block, while still restoring byte-for-byte when nothing else changed, including a `style.css` without a final newline). Safety backups are never written back over live files. User state in `~/.okproxy-go` / `~/.okproxy-go-dev` is left intact.
+
+## Azero OS Updates (`azero-home-sync`)
+
+After every `azero-system` upgrade (`azero/build apply`), `/usr/local/bin/azero-home-sync` syncs `/usr/share/azero/skel` into the desktop user's home directory, including both `~/.config/waybar/config` and `~/.config/waybar/style.css`, comparing each file's SHA-256 against the new skeleton and the last-synced hashes recorded in `/var/lib/azero/home-sync.sha256`.
+
+While the OkProxy bar module is installed, both waybar files differ from the skeleton and from `/var/lib/azero/home-sync.sha256`, so on the next Azero update:
+
+- `azero-home-sync` treats `~/.config/waybar/config` and `~/.config/waybar/style.css` as user-modified and **keeps them in place** (the OkProxy module stays active and is not overwritten).
+- It writes the skeleton versions beside them as `~/.config/waybar/config.azero-new` and `~/.config/waybar/style.css.azero-new`, keeps their remembered hashes unchanged in `/var/lib/azero/home-sync.sha256`, and prints:
+
+  ```text
+  azero-home-sync: you changed these files, so they were kept; the new versions are next to them as *.azero-new:
+    /home/azero/.config/waybar/config
+    /home/azero/.config/waybar/style.css
+  ```
+
+- This notice and the `.azero-new` files appear on every upgrade while the module is installed—even if Azero did not change waybar in that update—because the hashes still differ from both the skeleton and `/var/lib/azero/home-sync.sha256`.
+- Running `azero-home-sync --force` overwrites both waybar files with the skeleton versions, dropping the bar wiring while leaving `~/.local/bin/*` and the systemd user unit intact; re-running `scripts/deploy/azero-bar.sh install` restores the bar module.
+
+To pick up upstream Azero waybar changes cleanly:
+- **Before an upgrade** (if you have no other personal waybar edits): run `scripts/deploy/azero-bar.sh uninstall` (and `--dev` if installed) so both files match `/var/lib/azero/home-sync.sha256` byte-for-byte, run the Azero upgrade, then re-run `scripts/deploy/azero-bar.sh install`.
+- **After an upgrade** (when `.azero-new` files were written): check whether upstream changed (`diff -u ~/.config/waybar/config ~/.config/waybar/config.azero-new` and likewise for `style.css`). If nothing changed, just delete the `.azero-new` files. If upstream changed, uninstall OkProxy, adopt or merge the `.azero-new` files, delete the `.azero-new` copies, and re-run `scripts/deploy/azero-bar.sh install`.
 
 ## Testing
 
@@ -81,7 +103,7 @@ Unit tests (bar output for every state, Pango escaping, Unix socket protocol, au
 python3 -m unittest discover -s linux/azero-bar -p 'test_azero_okproxy.py' -v
 ```
 
-Installer tests (dry-run, idempotent double install, byte-for-byte uninstall restore, dev side-by-side, refusal on unexpected/unmanaged configs):
+Installer tests (dry-run, idempotent double install, byte-for-byte uninstall restore including `style.css` without final newline, stale-backup preservation of user edits and prod/dev blocks, foreign/modified file refusal and preservation, symlink refusal, halfway `systemctl` failure recovery, and unexpected/unmanaged config refusal):
 
 ```bash
 python3 -m unittest discover -s linux/azero-bar -p 'test_installer.py' -v

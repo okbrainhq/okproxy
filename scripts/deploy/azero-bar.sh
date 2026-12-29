@@ -10,7 +10,7 @@ usage: scripts/deploy/azero-bar.sh ACTION [options]
 
   install     build/install okproxy, azero-okproxy, systemd user unit, and waybar module
   status      show installed files, systemd user unit state, socket, and waybar wiring
-  uninstall   stop/remove user unit, restore waybar config/style byte-for-byte, remove binaries
+  uninstall   stop/remove user unit, remove managed waybar edits, remove owned binaries
 
 Options:
   --dev           operate on the isolated development instance (okproxy-go-dev / custom/okproxy-dev)
@@ -80,7 +80,6 @@ if [ "$DEV" -eq 1 ]; then
     CSS_ID="custom-okproxy-dev"
     SOCK_PATH="$XDG_RUNTIME_DIR/okproxy-go-dev/menu.sock"
     STATE_DIR_APP="$HOME/.okproxy-go-dev"
-    APP_FLAG=" --dev"
 else
     MODE="prod"
     OTHER_MODE="dev"
@@ -90,7 +89,6 @@ else
     CSS_ID="custom-okproxy"
     SOCK_PATH="$XDG_RUNTIME_DIR/okproxy-go/menu.sock"
     STATE_DIR_APP="$HOME/.okproxy-go"
-    APP_FLAG=""
 fi
 
 BAR_BIN="$BIN_DIR/azero-okproxy"
@@ -106,18 +104,40 @@ OTHER_META_DIR="$META_ROOT/$OTHER_MODE"
 
 command -v python3 >/dev/null 2>&1 || die "python3 is required"
 
-# Embedded Python helper for strict JSONC validation, atomic surgical waybar
-# config/style patching, backup tracking, and exact byte-for-byte uninstall.
-run_waybar_helper() {
+# Embedded Python helper for symlink safety, file ownership tracking (path + sha256),
+# strict JSONC validation, atomic surgical waybar config/style patching, and exact
+# surgical uninstall (never overwriting user files with stale backups).
+run_helper() {
     local subcmd="$1"
-    python3 - "$subcmd" "$MODE" "$MODULE_NAME" "$CSS_ID" "$BAR_BIN" "$WAYBAR_CFG" "$WAYBAR_CSS" "$META_DIR" "$DRY_RUN" <<'PY'
+    shift
+    python3 - \
+        "$subcmd" "$MODE" "$OTHER_MODE" "$MODULE_NAME" "$CSS_ID" \
+        "$OKPROXY_BIN" "$BAR_BIN" "$UNIT_PATH" \
+        "$WAYBAR_CFG" "$WAYBAR_CSS" "$META_DIR" "$OTHER_META_DIR" "$DRY_RUN" \
+        "$@" <<'PY'
 import hashlib
 import json
 import os
 import re
 import sys
+import tempfile
 
-subcmd, mode, module_name, css_id, bar_bin, cfg_path, css_path, meta_dir, dry_run_s = sys.argv[1:10]
+(
+    subcmd,
+    mode,
+    other_mode,
+    module_name,
+    css_id,
+    okproxy_bin,
+    bar_bin,
+    unit_path,
+    cfg_path,
+    css_path,
+    meta_dir,
+    other_meta_dir,
+    dry_run_s,
+) = sys.argv[1:14]
+extra_args = sys.argv[14:]
 dry_run = dry_run_s == "1"
 
 CFG_BEGIN = f"  // azero-okproxy:begin {mode}"
@@ -128,6 +148,7 @@ CSS_END = f"/* azero-okproxy:end {mode} */"
 CFG_ORIG = os.path.join(meta_dir, "waybar-config.orig")
 CSS_ORIG = os.path.join(meta_dir, "waybar-style.css.orig")
 MANIFEST = os.path.join(meta_dir, "manifest.json")
+OTHER_MANIFEST = os.path.join(other_meta_dir, "manifest.json")
 
 
 def fail(msg):
@@ -137,6 +158,14 @@ def fail(msg):
 
 def sha256_bytes(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def strip_jsonc(text):
@@ -191,13 +220,113 @@ def parse_jsonc(text, label):
 
 
 def atomic_write(path, data):
-    tmp = path + ".azero-bar.tmp"
+    if os.path.islink(path):
+        fail(f"refusing to write over symlink: {path}")
+    parent = os.path.dirname(path) or "."
+    os.makedirs(parent, exist_ok=True)
     st = os.stat(path) if os.path.exists(path) else None
-    with open(tmp, "wb") as fh:
-        fh.write(data)
-    if st is not None:
-        os.chmod(tmp, st.st_mode & 0o777)
-    os.replace(tmp, path)
+    fd, tmp = tempfile.mkstemp(dir=parent, prefix=".azero-bar.")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        if st is not None:
+            os.chmod(tmp, st.st_mode & 0o777)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def load_manifest(path=MANIFEST):
+    if os.path.isfile(path) and not os.path.islink(path):
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            return data
+    return {}
+
+
+def save_manifest(data, path=MANIFEST):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    atomic_write(path, (json.dumps(data, indent=2) + "\n").encode("utf-8"))
+
+
+def check_waybar_not_symlink(require_exist=True):
+    if os.path.islink(cfg_path):
+        fail(f"waybar config at {cfg_path} is a symlink; refusing to modify")
+    if require_exist and not os.path.isfile(cfg_path):
+        fail(f"waybar config not found at {cfg_path}")
+    if os.path.islink(css_path):
+        fail(f"waybar style.css at {css_path} is a symlink; refusing to modify")
+    if require_exist and not os.path.isfile(css_path):
+        fail(f"waybar style.css not found at {css_path}")
+
+
+def recorded_entry(manifest, key, target_path):
+    files = manifest.get("files")
+    if not isinstance(files, dict):
+        return None
+    entry = files.get(key)
+    if (
+        isinstance(entry, dict)
+        and entry.get("path") == target_path
+        and isinstance(entry.get("sha256"), str)
+    ):
+        return entry
+    return None
+
+
+def inspect_managed_file(key, target_path, for_uninstall=False):
+    manifest = load_manifest(MANIFEST)
+    other_manifest = load_manifest(OTHER_MANIFEST)
+
+    if for_uninstall and key == "bar_bin":
+        if recorded_entry(other_manifest, "bar_bin", target_path) is not None:
+            return "kept_shared"
+
+    entry = recorded_entry(manifest, key, target_path)
+    if entry is None and not for_uninstall and key == "bar_bin":
+        entry = recorded_entry(other_manifest, "bar_bin", target_path)
+
+    if not os.path.lexists(target_path):
+        return "missing_owned" if entry is not None else "missing"
+
+    if os.path.islink(target_path):
+        return "symlink"
+
+    if not os.path.isfile(target_path):
+        return "non_regular"
+
+    if entry is None:
+        return "untracked"
+
+    if sha256_file(target_path) == entry["sha256"]:
+        return "owned"
+
+    return "modified"
+
+
+def check_install_targets():
+    targets = [
+        ("okproxy_bin", okproxy_bin),
+        ("bar_bin", bar_bin),
+        ("unit", unit_path),
+    ]
+    for key, target_path in targets:
+        state = inspect_managed_file(key, target_path, for_uninstall=False)
+        if state in ("missing", "missing_owned", "owned"):
+            continue
+        if state == "symlink":
+            fail(f"refusing to overwrite existing symlink: {target_path}")
+        if state == "non_regular":
+            fail(f"refusing to overwrite existing non-regular file: {target_path}")
+        if state == "untracked":
+            fail(f"refusing to overwrite existing file not installed by azero-bar.sh: {target_path}")
+        if state == "modified":
+            fail(f"refusing to overwrite modified file (does not match installed hash): {target_path}")
 
 
 def build_cfg_block():
@@ -212,10 +341,10 @@ def build_cfg_block():
     return f"{CFG_BEGIN}\n{entry}\n{CFG_END}\n"
 
 
-def build_css_block():
+def build_css_block_body():
     sel = f"#{css_id}"
     return (
-        f"\n{CSS_BEGIN}\n"
+        f"{CSS_BEGIN}\n"
         f"{sel} {{\n"
         f'  font-family: "Symbols Nerd Font";\n'
         f"  font-size: 18px;\n"
@@ -233,13 +362,21 @@ def build_css_block():
 
 
 def strip_cfg_edits(text):
-    """Remove only this mode's edits from waybar config."""
-    # Remove marked definition block
+    """Remove only this mode's managed edits from waybar config."""
+    has_begin = CFG_BEGIN in text
+    has_end = CFG_END in text
+    if has_begin != has_end:
+        fail(f"{cfg_path} has mismatched {mode} markers; refusing to edit")
+    if not has_begin:
+        return text, 0
+
     block_re = re.compile(
         r"^" + re.escape(CFG_BEGIN) + r"\n.*?^" + re.escape(CFG_END) + r"\n",
         re.MULTILINE | re.DOTALL,
     )
-    text2, count = block_re.subn("", text)
+    text2, count = block_re.subn("", text, count=1)
+    if count == 0:
+        fail(f"{cfg_path} has malformed {mode} markers; refusing to edit")
 
     # Remove module from modules-right line
     mod_token = f'"{module_name}"'
@@ -248,7 +385,6 @@ def strip_cfg_edits(text):
     if not m:
         return text2, count
     inner = m.group(2)
-    # Remove `, "custom/okproxy"` or `"custom/okproxy", ` or solo `"custom/okproxy"`
     new_inner = re.sub(r",\s*" + re.escape(mod_token), "", inner, count=1)
     if new_inner == inner:
         new_inner = re.sub(re.escape(mod_token) + r"\s*,\s*", "", inner, count=1)
@@ -282,7 +418,6 @@ def apply_cfg_edits(text):
         working, _ = strip_cfg_edits(working)
         parse_jsonc(working, f"{cfg_path} (after stripping previous managed block)")
 
-    # Locate single-line modules-right containing "custom/net"
     mr_re = re.compile(r'^([ \t]*"modules-right"[ \t]*:[ \t]*\[)([^\n\]]*)(\][ \t]*,?[ \t]*)$', re.MULTILINE)
     m = mr_re.search(working)
     if not m or '"custom/net"' not in m.group(2):
@@ -291,14 +426,12 @@ def apply_cfg_edits(text):
     new_inner = inner.replace('"custom/net"', f'"custom/net", "{module_name}"', 1)
     working = working[:m.start(2)] + new_inner + working[m.end(2):]
 
-    # Locate the "custom/net": { ... }, line to insert our marked block directly after it
     net_re = re.compile(r'^[ \t]*"custom/net"[ \t]*:[ \t]*\{[^\n]*\},[ \t]*\n', re.MULTILINE)
     nm = net_re.search(working)
     if not nm:
         fail(f"{cfg_path}: expected single-line '\"custom/net\": {{ ... }},' definition; refusing to edit")
     working = working[:nm.end()] + build_cfg_block() + working[nm.end():]
 
-    # Validate result parses cleanly as JSONC and contains our module
     final_parsed = parse_jsonc(working, f"{cfg_path} (proposed)")
     if module_name not in final_parsed.get("modules-right", []) or module_name not in final_parsed:
         fail("internal validation failed: proposed waybar config missing module")
@@ -306,11 +439,15 @@ def apply_cfg_edits(text):
 
 
 def strip_css_edits(text):
-    block_re = re.compile(
-        r"\n?" + re.escape(CSS_BEGIN) + r"\n.*?" + re.escape(CSS_END) + r"\n?",
-        re.DOTALL,
-    )
-    # Prefer removing the exact leading newline we added so EOF matches byte-for-byte
+    """Remove only this mode's managed block from style.css, preserving EOF newlines byte-for-byte."""
+    has_begin = CSS_BEGIN in text
+    has_end = CSS_END in text
+    if has_begin != has_end:
+        fail(f"{css_path} has mismatched {mode} markers; refusing to edit")
+    if not has_begin:
+        return text, 0
+
+    # Exact match for the leading newline + block + trailing newline we appended.
     exact_re = re.compile(
         r"\n" + re.escape(CSS_BEGIN) + r"\n.*?" + re.escape(CSS_END) + r"\n",
         re.DOTALL,
@@ -318,7 +455,15 @@ def strip_css_edits(text):
     text2, count = exact_re.subn("", text, count=1)
     if count:
         return text2, count
-    return block_re.subn("", text, count=1)
+
+    fallback_re = re.compile(
+        r"\n?" + re.escape(CSS_BEGIN) + r"\n.*?" + re.escape(CSS_END) + r"\n?",
+        re.DOTALL,
+    )
+    text2, count = fallback_re.subn("", text, count=1)
+    if count == 0:
+        fail(f"{css_path} has malformed {mode} markers; refusing to edit")
+    return text2, count
 
 
 def apply_css_edits(text):
@@ -327,45 +472,59 @@ def apply_css_edits(text):
     if has_begin != has_end:
         fail(f"{css_path} has mismatched {mode} markers; refusing to edit")
     already_managed = has_begin and has_end
-    if not already_managed and re.search(rf"#{re.escape(css_id)}\b", text):
+    if not already_managed and re.search(rf"#{re.escape(css_id)}(?![A-Za-z0-9_-])", text):
         fail(f"{css_path} already styles '#{css_id}' without azero-bar.sh markers; refusing to overwrite")
     working = text
     if already_managed:
         working, _ = strip_css_edits(working)
-    block = build_css_block()
-    if working and not working.endswith("\n"):
-        working += "\n"
-    return working + block, already_managed
+    body = build_css_block_body()
+    if working == "":
+        return body, already_managed
+    return working + "\n" + body, already_managed
 
 
-def load_manifest():
-    if os.path.isfile(MANIFEST):
-        with open(MANIFEST, "r", encoding="utf-8") as fh:
-            return json.load(fh)
-    return {}
+if subcmd == "preflight-install":
+    check_waybar_not_symlink(require_exist=True)
+    with open(cfg_path, "rb") as fh:
+        cfg_bytes = fh.read()
+    with open(css_path, "rb") as fh:
+        css_bytes = fh.read()
+    apply_cfg_edits(cfg_bytes.decode("utf-8"))
+    apply_css_edits(css_bytes.decode("utf-8"))
+    check_install_targets()
 
+elif subcmd == "record-file":
+    if len(extra_args) != 2:
+        fail("record-file requires KEY PATH")
+    key, target_path = extra_args
+    if os.path.islink(target_path) or not os.path.isfile(target_path):
+        fail(f"cannot record non-regular file: {target_path}")
+    digest = sha256_file(target_path)
+    manifest = load_manifest(MANIFEST)
+    manifest.setdefault("version", 2)
+    manifest["mode"] = mode
+    files = manifest.setdefault("files", {})
+    files[key] = {"path": target_path, "sha256": digest}
+    save_manifest(manifest, MANIFEST)
 
-if subcmd in ("validate", "install"):
-    if not os.path.isfile(cfg_path):
-        fail(f"waybar config not found at {cfg_path}")
-    if not os.path.isfile(css_path):
-        fail(f"waybar style.css not found at {css_path}")
+    # Keep shared bar_bin hash synchronized if the other mode also tracks it.
+    if key == "bar_bin":
+        other_manifest = load_manifest(OTHER_MANIFEST)
+        if recorded_entry(other_manifest, "bar_bin", target_path) is not None:
+            other_manifest["files"]["bar_bin"]["sha256"] = digest
+            save_manifest(other_manifest, OTHER_MANIFEST)
 
+elif subcmd == "install-waybar":
+    check_waybar_not_symlink(require_exist=True)
     with open(cfg_path, "rb") as fh:
         cfg_bytes = fh.read()
     with open(css_path, "rb") as fh:
         css_bytes = fh.read()
 
-    cfg_text = cfg_bytes.decode("utf-8")
-    css_text = css_bytes.decode("utf-8")
-
-    new_cfg_text, cfg_managed = apply_cfg_edits(cfg_text)
-    new_css_text, css_managed = apply_css_edits(css_text)
+    new_cfg_text, cfg_managed = apply_cfg_edits(cfg_bytes.decode("utf-8"))
+    new_css_text, css_managed = apply_css_edits(css_bytes.decode("utf-8"))
     new_cfg_bytes = new_cfg_text.encode("utf-8")
     new_css_bytes = new_css_text.encode("utf-8")
-
-    if subcmd == "validate":
-        sys.exit(0)
 
     if dry_run:
         print(f"[dry-run] waybar config valid: {cfg_path} ({'update' if cfg_managed else 'add'} {module_name})")
@@ -373,14 +532,15 @@ if subcmd in ("validate", "install"):
         sys.exit(0)
 
     os.makedirs(meta_dir, exist_ok=True)
-    manifest = load_manifest()
-    if not os.path.exists(CFG_ORIG):
-        with open(CFG_ORIG, "wb") as fh:
-            fh.write(cfg_bytes)
+    manifest = load_manifest(MANIFEST)
+    manifest.setdefault("version", 2)
+
+    # Keep initial safety backups only; never overwrite an existing safety copy.
+    if not os.path.lexists(CFG_ORIG):
+        atomic_write(CFG_ORIG, cfg_bytes)
         manifest["config_orig_sha256"] = sha256_bytes(cfg_bytes)
-    if not os.path.exists(CSS_ORIG):
-        with open(CSS_ORIG, "wb") as fh:
-            fh.write(css_bytes)
+    if not os.path.lexists(CSS_ORIG):
+        atomic_write(CSS_ORIG, css_bytes)
         manifest["style_orig_sha256"] = sha256_bytes(css_bytes)
 
     if new_cfg_bytes != cfg_bytes:
@@ -394,28 +554,36 @@ if subcmd in ("validate", "install"):
         "css_id": css_id,
         "config_path": cfg_path,
         "style_path": css_path,
-        "config_installed_sha256": sha256_bytes(new_cfg_bytes),
-        "style_installed_sha256": sha256_bytes(new_css_bytes),
     })
-    atomic_write(MANIFEST, (json.dumps(manifest, indent=2) + "\n").encode("utf-8"))
-    print(f"Updated {cfg_path} and {css_path} (backup in {meta_dir})")
+    save_manifest(manifest, MANIFEST)
+    print(f"Updated {cfg_path} and {css_path} (safety backup in {meta_dir})")
 
-elif subcmd == "uninstall":
-    manifest = load_manifest()
+elif subcmd == "preflight-uninstall":
+    check_waybar_not_symlink(require_exist=False)
+    if os.path.isfile(cfg_path):
+        with open(cfg_path, "r", encoding="utf-8") as fh:
+            cfg_txt = fh.read()
+        new_cfg, changes = strip_cfg_edits(cfg_txt)
+        if changes:
+            parse_jsonc(new_cfg, f"{cfg_path} (after uninstall)")
+    if os.path.isfile(css_path):
+        with open(css_path, "r", encoding="utf-8") as fh:
+            strip_css_edits(fh.read())
 
-    def restore_one(path, orig_path, installed_sha, strip_fn, validate_jsonc=False):
+elif subcmd == "check-file":
+    if len(extra_args) != 2:
+        fail("check-file requires KEY PATH")
+    key, target_path = extra_args
+    print(inspect_managed_file(key, target_path, for_uninstall=True))
+
+elif subcmd == "uninstall-waybar":
+    check_waybar_not_symlink(require_exist=False)
+
+    def strip_one(path, strip_fn, validate_jsonc=False):
         if not os.path.isfile(path):
             return "missing"
         with open(path, "rb") as fh:
             cur_bytes = fh.read()
-        cur_sha = sha256_bytes(cur_bytes)
-        if installed_sha and cur_sha == installed_sha and os.path.isfile(orig_path):
-            with open(orig_path, "rb") as fh:
-                orig_bytes = fh.read()
-            if dry_run:
-                return f"restore backup ({path})"
-            atomic_write(path, orig_bytes)
-            return f"restored backup ({path})"
         cur_text = cur_bytes.decode("utf-8")
         new_text, changes = strip_fn(cur_text)
         if changes == 0:
@@ -427,20 +595,35 @@ elif subcmd == "uninstall":
         atomic_write(path, new_text.encode("utf-8"))
         return f"removed managed block ({path})"
 
-    r_cfg = restore_one(
-        cfg_path, CFG_ORIG, manifest.get("config_installed_sha256"), strip_cfg_edits, validate_jsonc=True
-    )
-    r_css = restore_one(
-        css_path, CSS_ORIG, manifest.get("style_installed_sha256"), strip_css_edits, validate_jsonc=False
-    )
+    r_cfg = strip_one(cfg_path, strip_cfg_edits, validate_jsonc=True)
+    r_css = strip_one(css_path, strip_css_edits, validate_jsonc=False)
     prefix = "[dry-run] " if dry_run else ""
     print(f"{prefix}waybar config: {r_cfg}")
     print(f"{prefix}waybar style:  {r_css}")
 
+elif subcmd == "cleanup-meta":
+    if dry_run:
+        if os.path.isdir(meta_dir):
+            print(f"[dry-run] remove {meta_dir}")
+        sys.exit(0)
+    if os.path.lexists(MANIFEST):
+        os.unlink(MANIFEST)
+    for orig, live in ((CFG_ORIG, cfg_path), (CSS_ORIG, css_path)):
+        if os.path.lexists(orig):
+            if os.path.exists(live):
+                os.unlink(orig)
+            else:
+                print(f"Keeping safety backup {orig} ({live} is missing)")
+    for d in (meta_dir, os.path.dirname(meta_dir)):
+        try:
+            os.rmdir(d)
+        except OSError:
+            pass
+
 elif subcmd == "status":
     cfg_wired = False
     css_wired = False
-    if os.path.isfile(cfg_path):
+    if os.path.isfile(cfg_path) and not os.path.islink(cfg_path):
         with open(cfg_path, "r", encoding="utf-8") as fh:
             txt = fh.read()
         try:
@@ -451,7 +634,7 @@ elif subcmd == "status":
             )
         except Exception:
             cfg_wired = False
-    if os.path.isfile(css_path):
+    if os.path.isfile(css_path) and not os.path.islink(css_path):
         with open(css_path, "r", encoding="utf-8") as fh:
             css_wired = CSS_BEGIN in fh.read()
     print(f"waybar config: {'installed' if cfg_wired else 'not installed'} ({cfg_path})")
@@ -488,6 +671,9 @@ resolve_binary_source() {
     die "cannot build okproxy (go not found) and no prebuilt binary at $candidate (pass --binary PATH)"
 }
 
+TMP_CLEANUP=""
+trap 'if [ -n "${TMP_CLEANUP:-}" ]; then rm -f "$TMP_CLEANUP"; fi' EXIT
+
 install_binary() {
     local src="$1"
     local kind=${src%%:*}
@@ -499,7 +685,7 @@ install_binary() {
     mkdir -p "$BIN_DIR"
     local tmp
     tmp=$(mktemp "$BIN_DIR/.okproxy.XXXXXX")
-    trap 'rm -f "$tmp"' RETURN
+    TMP_CLEANUP="$tmp"
     if [ "$kind" = "build" ]; then
         local ver
         ver=$(git -C "$REPO_ROOT" describe --tags --always --dirty 2>/dev/null || echo "dev")
@@ -510,11 +696,29 @@ install_binary() {
     fi
     chmod 0755 "$tmp"
     mv -f "$tmp" "$OKPROXY_BIN"
-    trap - RETURN
+    TMP_CLEANUP=""
+    run_helper record-file okproxy_bin "$OKPROXY_BIN"
     say "Installed $OKPROXY_BIN"
 }
 
-install_unit() {
+install_bar_script() {
+    if [ "$DRY_RUN" -eq 1 ]; then
+        say "[dry-run] install $BAR_BIN"
+        return 0
+    fi
+    mkdir -p "$BIN_DIR"
+    local tmp
+    tmp=$(mktemp "$BIN_DIR/.azero-okproxy.XXXXXX")
+    TMP_CLEANUP="$tmp"
+    cp "$SRC_DIR/azero-okproxy" "$tmp"
+    chmod 0755 "$tmp"
+    mv -f "$tmp" "$BAR_BIN"
+    TMP_CLEANUP=""
+    run_helper record-file bar_bin "$BAR_BIN"
+    say "Installed $BAR_BIN"
+}
+
+install_unit_file() {
     [ -f "$UNIT_SRC" ] || die "missing unit template: $UNIT_SRC"
     local rendered
     rendered=$(python3 - "$UNIT_SRC" "$OKPROXY_BIN" <<'PY'
@@ -532,10 +736,19 @@ PY
     mkdir -p "$UNIT_DIR"
     local tmp
     tmp=$(mktemp "$UNIT_DIR/.unit.XXXXXX")
+    TMP_CLEANUP="$tmp"
     printf '%s' "$rendered" >"$tmp"
     chmod 0644 "$tmp"
     mv -f "$tmp" "$UNIT_PATH"
+    TMP_CLEANUP=""
+    run_helper record-file unit "$UNIT_PATH"
     say "Installed $UNIT_PATH"
+}
+
+start_unit() {
+    if [ "$DRY_RUN" -eq 1 ]; then
+        return 0
+    fi
     systemctl --user daemon-reload
     systemctl --user enable --now "$UNIT_NAME"
     systemctl --user restart "$UNIT_NAME"
@@ -577,68 +790,119 @@ reload_session_waybar() {
     say "Reloaded waybar (PID(s):$pids)"
 }
 
+remove_owned_file() {
+    local key="$1"
+    local path="$2"
+    local state
+    state=$(run_helper check-file "$key" "$path")
+    case "$state" in
+        owned)
+            if [ "$DRY_RUN" -eq 1 ]; then
+                say "[dry-run] remove $path"
+            else
+                rm -f "$path"
+                say "Removed $path"
+            fi
+            ;;
+        kept_shared)
+            if [ "$DRY_RUN" -eq 1 ]; then
+                say "[dry-run] keep $path (still used by $OTHER_MODE)"
+            else
+                say "Keeping $path (still used by $OTHER_MODE)"
+            fi
+            ;;
+        missing|missing_owned)
+            ;;
+        modified)
+            say "Leaving $path (modified since install; not removing)"
+            ;;
+        untracked)
+            say "Leaving $path (not installed by azero-bar.sh; not removing)"
+            ;;
+        symlink)
+            say "Leaving $path (symlink not installed by azero-bar.sh; not removing)"
+            ;;
+        non_regular)
+            say "Leaving $path (non-regular file not installed by azero-bar.sh; not removing)"
+            ;;
+    esac
+}
+
 do_install() {
     [ -f "$SRC_DIR/azero-okproxy" ] || die "missing source file: $SRC_DIR/azero-okproxy"
+    [ -f "$UNIT_SRC" ] || die "missing unit template: $UNIT_SRC"
     local bin_src
     bin_src=$(resolve_binary_source)
 
-    # Validate waybar config & style BEFORE building or changing any files.
-    run_waybar_helper validate
+    # Validate waybar config/style (including symlink refusal) and target file
+    # ownership BEFORE building or modifying anything on disk.
+    run_helper preflight-install
 
     if [ "$DRY_RUN" -eq 1 ]; then
-        run_waybar_helper install
+        run_helper install-waybar
         install_binary "$bin_src"
-        say "[dry-run] install $BAR_BIN"
-        install_unit
+        install_bar_script
+        install_unit_file
         reload_session_waybar
         return 0
     fi
 
     install_binary "$bin_src"
-    mkdir -p "$BIN_DIR"
-    local tmp
-    tmp=$(mktemp "$BIN_DIR/.azero-okproxy.XXXXXX")
-    cp "$SRC_DIR/azero-okproxy" "$tmp"
-    chmod 0755 "$tmp"
-    mv -f "$tmp" "$BAR_BIN"
-    say "Installed $BAR_BIN"
-
-    run_waybar_helper install
-    install_unit
+    install_bar_script
+    install_unit_file
+    start_unit
+    run_helper install-waybar
     reload_session_waybar
 }
 
 do_uninstall() {
+    # Refuse symlinks or malformed markers in waybar files BEFORE changing anything.
+    run_helper preflight-uninstall
+
+    local unit_state
+    unit_state=$(run_helper check-file unit "$UNIT_PATH")
+    case "$unit_state" in
+        owned|missing_owned)
+            if [ "$DRY_RUN" -eq 1 ]; then
+                say "[dry-run] stop/disable $UNIT_NAME and remove $UNIT_PATH"
+            else
+                if command -v systemctl >/dev/null 2>&1; then
+                    systemctl --user disable --now "$UNIT_NAME" 2>/dev/null || true
+                fi
+                if [ "$unit_state" = "owned" ]; then
+                    rm -f "$UNIT_PATH"
+                    say "Removed $UNIT_PATH"
+                fi
+                if command -v systemctl >/dev/null 2>&1; then
+                    systemctl --user daemon-reload 2>/dev/null || true
+                fi
+            fi
+            ;;
+        missing)
+            ;;
+        modified)
+            say "Leaving $UNIT_PATH (modified since install; not stopping or removing)"
+            ;;
+        untracked)
+            say "Leaving $UNIT_PATH (not installed by azero-bar.sh; not stopping or removing)"
+            ;;
+        symlink)
+            say "Leaving $UNIT_PATH (symlink not installed by azero-bar.sh; not stopping or removing)"
+            ;;
+        non_regular)
+            say "Leaving $UNIT_PATH (non-regular file not installed by azero-bar.sh; not stopping or removing)"
+            ;;
+    esac
+
+    run_helper uninstall-waybar
+    remove_owned_file okproxy_bin "$OKPROXY_BIN"
+    remove_owned_file bar_bin "$BAR_BIN"
+
+    run_helper cleanup-meta
     if [ "$DRY_RUN" -eq 1 ]; then
-        say "[dry-run] stop/disable $UNIT_NAME and remove $UNIT_PATH"
-        run_waybar_helper uninstall
-        say "[dry-run] remove $OKPROXY_BIN"
-        if [ ! -d "$OTHER_META_DIR" ]; then
-            say "[dry-run] remove $BAR_BIN"
-        else
-            say "[dry-run] keep $BAR_BIN (still used by $OTHER_MODE)"
-        fi
-        say "[dry-run] remove $META_DIR"
         reload_session_waybar
         return 0
     fi
-
-    if command -v systemctl >/dev/null 2>&1; then
-        systemctl --user disable --now "$UNIT_NAME" 2>/dev/null || true
-    fi
-    rm -f "$UNIT_PATH"
-    if command -v systemctl >/dev/null 2>&1; then
-        systemctl --user daemon-reload 2>/dev/null || true
-    fi
-
-    run_waybar_helper uninstall
-
-    rm -f "$OKPROXY_BIN"
-    if [ ! -d "$OTHER_META_DIR" ]; then
-        rm -f "$BAR_BIN"
-    fi
-    rm -rf "$META_DIR"
-    rmdir "$META_ROOT" 2>/dev/null || true
     reload_session_waybar
     say "Uninstalled OkProxy Azero bar ($MODE). User state in $STATE_DIR_APP was left untouched."
 }
@@ -654,7 +918,7 @@ do_status() {
         say "unit active:   ${ustate:-inactive}"
     fi
     say "menu socket:   $( [ -S "$SOCK_PATH" ] && echo "listening ($SOCK_PATH)" || echo "absent ($SOCK_PATH)" )"
-    run_waybar_helper status
+    run_helper status
 }
 
 case "$ACTION" in
