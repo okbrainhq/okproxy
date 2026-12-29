@@ -41,6 +41,7 @@ code.cmd { display: inline-block; white-space: nowrap; }
 .actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
 .fields { display: grid; gap: 14px; grid-template-columns: minmax(0, 1fr); }
 .fields > .error-text { margin-top: -8px; }
+.fields > .field-hint { margin-top: -8px; }
 .fields .check + .hint { margin: -6px 0 0 26px; }
 input[aria-invalid=true], textarea[aria-invalid=true] { outline: 1px solid var(--ok-red); }
 
@@ -73,8 +74,10 @@ input[aria-invalid=true], textarea[aria-invalid=true] { outline: 1px solid var(-
 .step-body { margin-top: 4px; }
 .row { display: flex; align-items: end; gap: 10px; }
 .row label { flex: 1; }
+.or-line { display: flex; align-items: center; gap: 10px; }
+.or-line::before, .or-line::after { content: ""; flex: 1; height: 1px; background: var(--ok-border); }
 
-/* ---- identity ---- */
+/* ---- client keys ---- */
 .drop { display: grid; gap: 8px; padding: 14px; border: 1px dashed var(--ok-border-hi); }
 .drop.over { border-style: solid; background: var(--ok-hover); }
 .facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 18px; font-size: 13px; }
@@ -82,6 +85,39 @@ input[aria-invalid=true], textarea[aria-invalid=true] { outline: 1px solid var(-
 .facts dd { margin: 0; color: var(--ok-bright); overflow-wrap: anywhere; }
 .facts dd .badge { margin-left: 8px; }
 .long { font-size: 12.5px; }
+
+.section-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.compact-btn { min-height: 30px; padding: 3px 9px; font-size: 12px; }
+
+.found-wrap, .registered-wrap, .import-wrap { display: grid; gap: 10px; }
+.found-list { display: grid; gap: 8px; }
+.found-item {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  padding: 10px 12px; border: 1px solid var(--ok-border); background: var(--ok-bg);
+}
+.found-meta { display: grid; gap: 3px; min-width: 0; flex: 1; }
+.found-path { color: var(--ok-bright); font-size: 13px; overflow-wrap: anywhere; }
+.found-sub { color: var(--ok-muted); font-size: 12.5px; overflow-wrap: anywhere; }
+.found-err { color: var(--ok-red); font-size: 12.5px; overflow-wrap: anywhere; }
+
+.keys-list { display: grid; gap: 12px; }
+.key-item {
+  display: grid; gap: 10px; padding: 14px;
+  border: 1px solid var(--ok-border); border-left: 3px solid var(--ok-border); background: var(--ok-bg);
+}
+.key-item[data-active=true] { border-left-color: var(--ok-border-hi); background: var(--ok-field); }
+.key-item[data-active=true][data-tone=good] { border-left-color: var(--ok-green); }
+.key-item[data-tone=attention] { border-left-color: var(--ok-amber); }
+.key-item[data-tone=error] { border-left-color: var(--ok-red); }
+.key-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.key-name { font-size: 14.5px; color: var(--ok-bright); overflow-wrap: anywhere; }
+.key-badges { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.key-pairs { display: grid; gap: 8px; }
+.fp-row { display: grid; gap: 4px; }
+.fp-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.fp-alg { color: var(--ok-muted); font-size: 12px; font-weight: 600; min-width: 88px; }
+.fp-val { font-size: 12px; overflow-wrap: anywhere; word-break: break-all; }
+.fp-controls { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
 
 /* ---- log ---- */
 .logs-head { display: flex; align-items: center; gap: 14px; padding-block: 8px; }
@@ -106,5 +142,7 @@ footer { display: grid; gap: 4px; }
   .facts { grid-template-columns: minmax(0, 1fr); gap: 0; }
   .facts dd + dt { margin-top: 8px; }
   .row { flex-direction: column; align-items: stretch; }
+  .found-item { flex-direction: column; align-items: stretch; }
+  .key-item { padding: 12px; }
   .lanes th:nth-child(3), .lanes td:nth-child(3) { display: none; }
 }

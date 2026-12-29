@@ -57,9 +57,23 @@
       </div>
       <ol class="steps">
         <li id="step-identity">
-          <h2>Import your identity</h2>
-          <p class="muted">One file ending in <code>.okproxy</code>. The person who runs the server makes it with <code class="cmd">okproxy ca issue-client</code>. It holds private keys, so do not send it by plain e-mail.</p>
-          <div class="step-body" id="setup-drop"></div>
+          <h2>Add your client key</h2>
+          <p class="muted">One file ending in <code>.okproxy</code> (made with <code class="cmd">okproxy ca issue-client</code>). It holds both private keys (ML-DSA-87 and ECDSA P-384), so keep its mode at 0600.</p>
+          <div class="step-body fields">
+            <form class="row" id="setup-key-form" novalidate>
+              <label>Key file path
+                <input id="setup-key-path" name="path" placeholder="~/laptop.okproxy" autocomplete="off" autocapitalize="off" spellcheck="false">
+              </label>
+              <button type="submit" class="primary" id="setup-key-submit">Add</button>
+            </form>
+            <p class="error-text" id="setup-key-error" role="alert"></p>
+            <div class="found-wrap" id="setup-found-wrap" hidden>
+              <p class="eyebrow">Found on this computer</p>
+              <div class="found-list" id="setup-found-list"></div>
+            </div>
+            <p class="or-line muted small">or import a copy into OkProxy</p>
+            <div id="setup-drop"></div>
+          </div>
           <p class="done-text good" id="setup-identity"></p>
         </li>
         <li id="step-target">
@@ -96,11 +110,12 @@
     <section class="card" id="settings-card" aria-labelledby="settings-title" hidden>
       <div class="card-head">
         <h2 id="settings-title">Connection settings</h2>
+        <p id="settings-scope"></p>
       </div>
       <form class="inset fields" id="settings" novalidate>
         <label>Local target
           <input name="target" placeholder="localhost:3000" autocomplete="off" autocapitalize="off" spellcheck="false">
-          <span class="hint">The program on this computer or in your network that visitors reach.</span>
+          <span class="hint">The program on this computer or in your network that visitors reach. Stored per client key.</span>
         </label>
         <p class="error-text" id="error-target" role="alert"></p>
         <label>Server
@@ -110,7 +125,7 @@
         <p class="error-text" id="error-server" role="alert"></p>
         <label>Domains
           <textarea name="domains" rows="2" autocapitalize="off" spellcheck="false"></textarea>
-          <span class="hint">One per line. Leave this empty to serve every domain of your identity.</span>
+          <span class="hint">One per line. Leave this empty to serve every domain of the active key. Stored per client key.</span>
         </label>
         <p class="error-text" id="error-domains" role="alert"></p>
 
@@ -154,20 +169,39 @@
 
     <section class="card" id="identity-card" aria-labelledby="identity-title" hidden>
       <div class="card-head">
-        <h2 id="identity-title">Identity</h2>
-        <p>This file proves to the server who you are, and to you that it is the right server.</p>
+        <h2 id="identity-title">Client keys</h2>
+        <p>Add <code>.okproxy</code> key files by path to use them in place, or import a copy. Registered keys are stored in this app; only one is active at a time.</p>
       </div>
       <div class="inset fields">
-        <p class="notice" id="identity-notice" hidden></p>
-        <dl class="facts" id="identity-facts">
-          <dt>Name</dt><dd id="id-name"></dd>
-          <dt>Domains</dt><dd id="id-domains"></dd>
-          <dt>Server</dt><dd id="id-server"></dd>
-          <dt>Certificate expiry</dt><dd id="id-expires"></dd>
-          <dt>Serial</dt><dd id="id-serial" class="long"></dd>
-        </dl>
-        <details class="disclosure" id="id-ca">
-          <summary>Fingerprints of the certificate authority</summary>
+        <form class="row" id="add-key-form" novalidate>
+          <label>Key file path
+            <input id="add-key-path" name="path" placeholder="~/laptop.okproxy" autocomplete="off" autocapitalize="off" spellcheck="false">
+          </label>
+          <button type="submit" class="primary" id="add-key-submit">Add</button>
+        </form>
+        <p class="hint field-hint">Absolute path or starting with <code>~/</code>. Used in place and re-read on every tunnel start.</p>
+        <p class="error-text" id="add-key-error" role="alert"></p>
+
+        <div class="found-wrap" id="found-wrap" hidden>
+          <div class="section-bar">
+            <span class="eyebrow">Unregistered keys found</span>
+            <button type="button" class="quiet compact-btn" id="refresh-found">Refresh</button>
+          </div>
+          <div class="found-list" id="found-list"></div>
+          <p class="error-text" id="found-error" role="alert"></p>
+        </div>
+
+        <div class="registered-wrap">
+          <div class="section-bar">
+            <span class="eyebrow" id="registered-heading">Registered in this app</span>
+            <span class="muted small" id="registered-count"></span>
+          </div>
+          <p class="muted small" id="registered-empty" hidden>No client keys registered yet. Add a key file path above or import a copy below.</p>
+          <div class="keys-list" id="registered-keys"></div>
+        </div>
+
+        <details class="disclosure" id="id-ca" hidden>
+          <summary>Fingerprints of the active certificate authority</summary>
           <div class="inset fields">
             <p class="hint">Compare them with the output of <code class="cmd">okproxy ca inspect</code> on the computer that made the file. If they differ, do not use the identity.</p>
             <dl class="facts">
@@ -176,7 +210,11 @@
             </dl>
           </div>
         </details>
-        <div id="card-drop"></div>
+
+        <div class="import-wrap">
+          <p class="eyebrow">Import a copy</p>
+          <div id="card-drop"></div>
+        </div>
       </div>
     </section>
 
@@ -198,22 +236,45 @@
 
   <template id="drop-template">
     <div class="drop">
-      <label><span class="drop-label">Choose the identity file, or drop it here</span>
+      <label><span class="drop-label">Choose a .okproxy file, or drop it here</span>
         <input type="file" accept=".okproxy">
       </label>
       <p class="error-text" role="alert"></p>
     </div>
   </template>
 
-  <dialog id="replace" aria-labelledby="replace-title">
+  <template id="key-item-template">
+    <article class="key-item">
+      <div class="key-head">
+        <strong class="key-name"></strong>
+        <div class="key-badges"></div>
+      </div>
+      <p class="notice key-notice" hidden></p>
+      <dl class="facts key-facts">
+        <dt>Path</dt><dd class="key-path long"></dd>
+        <dt>Server</dt><dd class="key-server"></dd>
+        <dt>Domains</dt><dd class="key-domains"></dd>
+        <dt>Certificate expiry</dt><dd class="key-expires"></dd>
+        <dt>Keys</dt><dd class="key-pairs"></dd>
+      </dl>
+      <div class="key-actions actions">
+        <button type="button" class="primary key-use">Use</button>
+        <button type="button" class="key-remove">Remove</button>
+        <span class="muted small key-hint"></span>
+      </div>
+      <p class="error-text key-error" role="alert"></p>
+    </article>
+  </template>
+
+  <dialog id="remove-managed" aria-labelledby="remove-managed-title">
     <form method="dialog">
       <div class="dialog-body">
-        <h2 id="replace-title">Replace the identity?</h2>
-        <p id="replace-text"></p>
+        <h2 id="remove-managed-title">Delete imported key copy?</h2>
+        <p id="remove-managed-text"></p>
       </div>
       <div class="dialog-footer">
-        <button value="cancel" class="quiet">Keep the old one</button>
-        <button value="replace" class="primary">Replace</button>
+        <button value="cancel" class="quiet">Cancel</button>
+        <button value="remove" class="destructive">Delete copy</button>
       </div>
     </form>
   </dialog>

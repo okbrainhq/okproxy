@@ -71,6 +71,59 @@ percent-encoded, but not in the query. Paths with an invalid escape such as
 computer, also a copy or a renewed file, stops with exit code 3 and says which
 program is running. On another computer, the server refuses it.
 
+## Desktop app and menu socket (`okproxy app`)
+
+`okproxy app` runs the same tunnel client with its embedded local web UI
+(`http://127.0.0.1:4781/`, or `4782` with `--dev`) and state in `~/.okproxy-go`
+(`~/.okproxy-go-dev` with `--dev`).
+
+| Option | Meaning |
+|---|---|
+| `--dev` | development instance: port 4782, state in `~/.okproxy-go-dev` |
+| `--port N` | local port of the page (default 4781, with `--dev` 4782) |
+| `--state-dir DIR` | directory for settings, managed copies and logs |
+| `--menu` | JSON lines protocol on stdin and stdout (macOS menu bar shell) |
+| `--menu-socket PATH` | serve the same JSON lines protocol on a Unix stream socket for multiple clients (Linux bar apps; cannot be combined with `--menu`) |
+| `--print-url` | print the URL of the page to stdout (ignored with `--menu`) |
+| `--mock[=S]` | pretend tunnel (`connected`, `connecting`, `reconnecting`, `failed`); requires `--state-dir` |
+
+### Managing client key files
+
+In the **Client keys** section of the web UI (or via the menu commands
+`add-identity`, `use-identity` and `remove-identity`), you can register
+`*.okproxy` client key files in two ways:
+
+- **By path (used in place):** add an absolute path or a path starting with
+  `~/`. The file is never copied, deleted or modified, and is re-read on every
+  tunnel start so replacing the file with a renewed key takes effect on restart.
+  It must be a regular file (not a symlink or FIFO) owned by your user with no
+  group/other permissions (`chmod 600 FILE`). The UI also lists unregistered
+  `*.okproxy` files found directly in `~/` and `~/.okproxy-keys/`.
+- **Import a copy:** choose or drag-and-drop a `*.okproxy` file to copy it into
+  the state directory (marked as an imported copy). An existing
+  `identity.okproxy` from an older version is migrated automatically.
+
+Only one registered key is active at a time. `server`, `target` and `domains`
+overrides are stored per registered key so switching keys never sends one key's
+domains to another key's local target. If a new key cannot be loaded, switching
+is refused and the running tunnel stays up. Removing a by-path key only
+unregisters it; removing an imported copy deletes OkProxy's copy after
+confirmation.
+
+### Unix menu socket (`--menu-socket`)
+
+- Parent directory must be owned by the current user with mode `0700` (created
+  if missing); the socket is created with mode `0600`.
+- Default paths used on Linux: `$XDG_RUNTIME_DIR/okproxy-go/menu.sock` (dev:
+  `$XDG_RUNTIME_DIR/okproxy-go-dev/menu.sock`).
+- A stale socket is removed only while holding `app.lock` and only if the path
+  is a socket. Clean exit (`SIGTERM`/`SIGINT`) removes the socket.
+- Each client receives `{"url":...}`, a full
+  `{"status":...,"autostart":...,"identities":[...]}` line, and subsequent
+  updates. Command `{"error":...}` lines go only to the client that sent the
+  command. Disconnecting or stalling one client never stops the app or blocks
+  other clients.
+
 ## Linux
 
 For managed deployments (including aZero), use `scripts/deploy/client-go.sh`
