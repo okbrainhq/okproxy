@@ -24,11 +24,15 @@ type menuCommand struct {
 	Cmd      string         `json:"cmd"`
 	Value    bool           `json:"value"`
 	Settings legacySettings `json:"settings"`
+	Path     string         `json:"path"`
+	ID       string         `json:"id"`
+	Target   string         `json:"target"`
 }
 
 type menuStatus struct {
-	Status    client.Status `json:"status"`
-	Autostart bool          `json:"autostart"`
+	Status     client.Status   `json:"status"`
+	Autostart  bool            `json:"autostart"`
+	Identities []IdentityEntry `json:"identities"`
 }
 
 const menuPause = 200 * time.Millisecond // joins changes that come together
@@ -51,7 +55,7 @@ func (m *menu) write(ctx context.Context, quit context.CancelFunc, url string) {
 	var last menuStatus
 	for {
 		s := m.app.state()
-		next := menuStatus{s.Status, s.Autostart}
+		next := menuStatus{Status: s.Status, Autostart: s.Autostart, Identities: s.Identities}
 		if !reflect.DeepEqual(quiet(next), quiet(last)) {
 			if !send(next) {
 				return
@@ -99,7 +103,7 @@ func (m *menu) read(in io.Reader, quit context.CancelFunc) {
 			m.fail("The menu sent a command that is not valid.")
 			continue
 		}
-		if err := m.do(c); err != nil {
+		if err := m.app.doMenuCommand(c); err != nil {
 			m.fail(err.Error())
 		}
 	}
@@ -108,16 +112,22 @@ func (m *menu) read(in io.Reader, quit context.CancelFunc) {
 	}
 }
 
-func (m *menu) do(c menuCommand) error {
+func (a *App) doMenuCommand(c menuCommand) error {
 	switch c.Cmd {
 	case "start":
-		return m.app.start()
+		return a.start()
 	case "stop":
-		return m.app.stop()
+		return a.stop()
 	case "autostart":
-		return m.app.setAutostart(c.Value)
+		return a.setAutostart(c.Value)
 	case "import-legacy":
-		return m.app.importLegacy(c.Settings)
+		return a.importLegacy(c.Settings)
+	case "add-identity":
+		return a.addIdentity(c.Path)
+	case "use-identity":
+		return a.useIdentity(c.ID, c.Target)
+	case "remove-identity":
+		return a.removeIdentity(c.ID)
 	}
 	return &userError{message: "The menu sent an unknown command."}
 }

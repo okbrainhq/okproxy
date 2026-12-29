@@ -1,6 +1,21 @@
 import { createClient, safeErrorMessage, setFieldError, setText } from "./vendor/okcore/ok.js";
 import { watchEvents } from "./vendor/okcore/live.js";
-import { bytes, duration, formatInstant, hero, identityExpiryBadge, isIdentityRevoked, list, logLine, setupStep, toMs, toSeconds } from "./view.js";
+import {
+  bytes,
+  duration,
+  expiry,
+  formatInstant,
+  hero,
+  keyStatus,
+  keyTitle,
+  list,
+  logLine,
+  setupStep,
+  shortFingerprint,
+  toMs,
+  toSeconds,
+  useTargetPromptText,
+} from "./view.js";
 
 const $ = (id) => document.getElementById(id);
 const el = (tag, text = "", className = "") => {
@@ -19,23 +34,44 @@ const client = createClient({
 const post = (path, body = {}) => client.post(path, body);
 
 let state = null;
+let foundKeys = [];
 let inSetup = false;
+let initialized = false;
 let savingAutostart = false;
+const expandedFingerprints = new Set();
+const keyErrors = new Map();
+let pendingUseId = "";
+let pendingUseDraft = "";
+let pendingUseError = "";
+let focusPendingTarget = false;
+let focusUseButtonForId = "";
 
 // ---- state ----
 
 function render() {
   if (!state) return;
   const { app, settings, identity } = state;
+  const identities = state.identities ?? [];
   document.title = `${state.status.state === "connected" ? "●" : "○"} ${app.name}`;
   put("version", app.version);
   $("mode").hidden = !app.dev && !app.mock;
   put("mode", app.mock ? "Demo, not a real tunnel" : "Dev");
   put("log-file", app.logFile);
 
-  // The guide stays until the first start, also when its last field is filled.
-  inSetup = !state.running && state.status.state !== "failed" && (inSetup || !identity || !settings.target);
-  // The identity card, which shows its own errors, is hidden during the setup.
+  // Enter the first-run guide only when no keys are registered yet, and keep it
+  // open until the first start finishes. When keys are already registered on
+  // load, show the full dashboard immediately so the Client keys list is visible.
+  if (!initialized) {
+    initialized = true;
+    inSetup = !state.running && state.status.state !== "failed" && identities.length === 0;
+  } else if (state.running || state.status.state === "failed") {
+    inSetup = false;
+  } else if (identities.length === 0) {
+    inSetup = true;
+  } else if (inSetup && (!identity || !settings.target)) {
+    inSetup = true;
+  }
+
   const warning = [state.warning, inSetup && state.identityError].filter(Boolean).join(" ");
   $("warning").hidden = !warning;
   put("warning", warning);
@@ -47,7 +83,8 @@ function render() {
   renderHero();
   renderLanes();
   renderSettings();
-  renderIdentity();
+  renderClientKeys();
+  renderFound();
 }
 
 function renderHero() {
@@ -107,35 +144,397 @@ function renderLanes() {
   });
 }
 
-function renderIdentity() {
-  const id = state.identity;
-  $("identity-facts").hidden = $("id-ca").hidden = !id;
-  const notice = $("identity-notice");
-  let problem = state.identityError ?? "";
-  let tone = "error";
-  if (id) {
-    put("id-name", id.name);
-    put("id-domains", id.domains.join(", "));
-    put("id-server", id.server);
-    put("id-serial", id.serial);
-    put("id-ca-pq", id.caFingerprints.pq);
-    put("id-ca-classic", id.caFingerprints.classic);
-    const e = identityExpiryBadge(id.expires, state.status, Date.now());
-    const when = formatInstant(id.expires);
-    $("id-expires").replaceChildren(when, el("span", e.text, `badge ${e.tone}`));
-    if (isIdentityRevoked(state.status)) {
-      tone = "error";
-      problem ||= "This identity was revoked by the server. Import a replacement file below.";
-    } else if (e.tone === "attention") {
-      tone = "attention";
-      problem ||= "This identity expires soon. Ask for a new file and import it here. The tunnel stops working when it expires.";
-    } else if (e.tone === "error") problem ||= "This identity has expired. Ask for a new file and import it here.";
-  }
-  notice.hidden = !problem;
-  notice.className = `notice ${tone}`;
-  put("identity-notice", problem);
-  for (const drop of drops) setText(drop.label, id ? "Import another identity: choose the file, or drop it here" : "Choose the identity file, or drop it here");
+// ---- client keys ----
+
+let lastKeysSignature = "";
+function keysSignature(identities, running) {
+  return JSON.stringify({
+    identities,
+    running,
+    expanded: [...expandedFingerprints].sort(),
+    errors: [...keyErrors.entries()].sort(),
+    pendingUseId,
+    pendingUseError,
+  });
 }
+
+function clearPendingUse() {
+  pendingUseId = "";
+  pendingUseDraft = "";
+  pendingUseError = "";
+}
+
+function cancelPendingUse(id) {
+  clearPendingUse();
+  focusUseButtonForId = id;
+  renderClientKeys();
+}
+
+function renderClientKeys() {
+  const identities = state.identities ?? [];
+  const activeIdentity = state.identity;
+
+  if (pendingUseId) {
+    const pendingEntry = identities.find((e) => e.id === pendingUseId);
+    if (!pendingEntry || pendingEntry.active || pendingEntry.target) {
+      clearPendingUse();
+    }
+  }
+
+  $("id-ca").hidden = !activeIdentity?.caFingerprints?.pq;
+  if (activeIdentity?.caFingerprints?.pq) {
+    put("id-ca-pq", activeIdentity.caFingerprints.pq);
+    put("id-ca-classic", activeIdentity.caFingerprints.classic);
+  }
+
+  put("registered-count", identities.length === 1 ? "1 key" : `${identities.length} keys`);
+  $("registered-empty").hidden = identities.length > 0;
+
+  for (const drop of drops) {
+    setText(drop.label, "Choose a .okproxy file, or drop it here");
+  }
+
+  const sig = keysSignature(identities, state.running);
+  if (sig === lastKeysSignature) return;
+  lastKeysSignature = sig;
+
+  const activeEl = document.activeElement;
+  const wasEditingTarget = Boolean(activeEl?.classList?.contains("key-use-target"));
+  const selStart = wasEditingTarget ? activeEl.selectionStart : null;
+  const selEnd = wasEditingTarget ? activeEl.selectionEnd : null;
+
+  const now = Date.now();
+  const container = $("registered-keys");
+  const nodes = identities.map((entry) => buildKeyItem(entry, now));
+  container.replaceChildren(...nodes);
+
+  if (focusPendingTarget || wasEditingTarget) {
+    focusPendingTarget = false;
+    const input = container.querySelector(".key-use-prompt:not([hidden]) .key-use-target");
+    if (input) {
+      input.focus();
+      if (wasEditingTarget && selStart !== null && selEnd !== null) {
+        try { input.setSelectionRange(selStart, selEnd); } catch { /* ignore */ }
+      }
+    }
+  } else if (focusUseButtonForId) {
+    const id = focusUseButtonForId;
+    focusUseButtonForId = "";
+    for (const item of container.children) {
+      if (item.dataset.id === id) {
+        item.querySelector(".key-use")?.focus();
+        break;
+      }
+    }
+  }
+}
+
+function buildKeyItem(entry, now) {
+  const root = $("key-item-template").content.firstElementChild.cloneNode(true);
+  const st = keyStatus(entry, now);
+  root.dataset.id = entry.id;
+  root.dataset.active = String(Boolean(entry.active));
+  root.dataset.tone = st.tone || (entry.active && entry.state === "ok" ? "good" : "");
+
+  root.querySelector(".key-name").textContent = keyTitle(entry);
+
+  const badges = root.querySelector(".key-badges");
+  if (entry.active) {
+    badges.append(el("span", "Active", `badge ${st.tone === "error" ? "error" : "good"}`));
+  }
+  if (st.badge) {
+    badges.append(el("span", st.badge, `badge ${st.tone}`));
+  }
+  badges.append(el("span", entry.managed ? "Imported copy" : "By path", "badge"));
+
+  const notice = root.querySelector(".key-notice");
+  if (st.detail) {
+    notice.hidden = false;
+    notice.className = `notice key-notice ${st.tone === "attention" ? "attention" : "error"}`;
+    notice.textContent = st.detail;
+  }
+
+  root.querySelector(".key-path").textContent = entry.path;
+
+  const targetEl = root.querySelector(".key-target");
+  if (entry.target) {
+    targetEl.textContent = entry.target;
+  } else {
+    targetEl.replaceChildren(el("span", "Not set yet", "muted"));
+  }
+
+  const toggleFact = (selector, show) => {
+    const dd = root.querySelector(selector);
+    dd.hidden = !show;
+    if (dd.previousElementSibling) dd.previousElementSibling.hidden = !show;
+  };
+  toggleFact(".key-server", Boolean(entry.server));
+  if (entry.server) root.querySelector(".key-server").textContent = entry.server;
+
+  const domains = entry.domains ?? [];
+  toggleFact(".key-domains", domains.length > 0);
+  if (domains.length > 0) root.querySelector(".key-domains").textContent = domains.join(", ");
+
+  toggleFact(".key-expires", Boolean(entry.expires));
+  if (entry.expires) {
+    const exp = expiry(entry.expires, now);
+    const dd = root.querySelector(".key-expires");
+    dd.replaceChildren(formatInstant(entry.expires), el("span", exp.text, `badge ${exp.tone}`));
+  }
+
+  const keys = entry.keys ?? [];
+  toggleFact(".key-pairs", keys.length > 0);
+  if (keys.length > 0) {
+    const pairsEl = root.querySelector(".key-pairs");
+    for (const k of keys) {
+      const fpKey = `${entry.id}:${k.algorithm}`;
+      const expanded = expandedFingerprints.has(fpKey);
+      const row = el("div", "", "fp-row");
+      const line = el("div", "", "fp-line");
+      line.append(el("span", k.algorithm, "fp-alg"));
+      const codeEl = el("code", expanded ? k.fingerprint : shortFingerprint(k.fingerprint), "fp-val");
+      line.append(codeEl);
+
+      const controls = el("span", "", "fp-controls");
+      const toggleBtn = el("button", expanded ? "Hide" : "Expand", "quiet compact-btn");
+      toggleBtn.type = "button";
+      toggleBtn.setAttribute("aria-expanded", String(expanded));
+      toggleBtn.setAttribute("aria-label", `${expanded ? "Collapse" : "Expand"} ${k.algorithm} fingerprint for ${keyTitle(entry)}`);
+      toggleBtn.addEventListener("click", () => {
+        if (expandedFingerprints.has(fpKey)) expandedFingerprints.delete(fpKey);
+        else expandedFingerprints.add(fpKey);
+        renderClientKeys();
+      });
+
+      const copyBtn = el("button", "Copy", "quiet compact-btn");
+      copyBtn.type = "button";
+      copyBtn.setAttribute("aria-label", `Copy ${k.algorithm} fingerprint for ${keyTitle(entry)}`);
+      copyBtn.addEventListener("click", () => copyText(k.fingerprint, copyBtn, codeEl));
+
+      controls.append(toggleBtn, copyBtn);
+      line.append(controls);
+      row.append(line);
+      pairsEl.append(row);
+    }
+  }
+
+  const useBtn = root.querySelector(".key-use");
+  const removeBtn = root.querySelector(".key-remove");
+  const hintEl = root.querySelector(".key-hint");
+  const errEl = root.querySelector(".key-error");
+  const useForm = root.querySelector(".key-use-prompt");
+  const useNote = root.querySelector(".key-use-note");
+  const useInput = root.querySelector(".key-use-target");
+  const useConfirmBtn = root.querySelector(".key-use-confirm");
+  const useCancelBtn = root.querySelector(".key-use-cancel");
+  const useErrEl = root.querySelector(".key-use-error");
+
+  const askingTarget = pendingUseId === entry.id && !entry.active && !entry.target;
+  useBtn.hidden = Boolean(entry.active) || askingTarget;
+  useBtn.classList.toggle("primary", entry.state === "ok" && entry.serverState !== "refused");
+  useBtn.addEventListener("click", async () => {
+    keyErrors.delete(entry.id);
+    if (entry.state === "ok" && !entry.target) {
+      pendingUseId = entry.id;
+      pendingUseDraft = "";
+      pendingUseError = "";
+      focusPendingTarget = true;
+      renderClientKeys();
+      return;
+    }
+    const ok = await act(useBtn, () => post("/api/identities/use", { id: entry.id }), (error) => {
+      if (error) {
+        keyErrors.set(entry.id, error);
+        renderClientKeys();
+      }
+    });
+    if (ok) {
+      clearPendingUse();
+      keyErrors.delete(entry.id);
+      dirty = false;
+      renderSettings();
+      renderClientKeys();
+    }
+  });
+
+  useForm.hidden = !askingTarget;
+  if (askingTarget) {
+    useNote.textContent = useTargetPromptText(entry, state.running);
+    useInput.value = pendingUseDraft;
+    setFieldError(useInput, useErrEl, pendingUseError);
+    useInput.addEventListener("input", () => {
+      pendingUseDraft = useInput.value;
+      if (pendingUseError) {
+        pendingUseError = "";
+        setFieldError(useInput, useErrEl, "");
+      }
+    });
+    useForm.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        cancelPendingUse(entry.id);
+      }
+    });
+    useCancelBtn.addEventListener("click", () => cancelPendingUse(entry.id));
+    useForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const target = useInput.value.trim();
+      if (!target) {
+        pendingUseError = "Type the address of your program, for example localhost:3000.";
+        setFieldError(useInput, useErrEl, pendingUseError);
+        useInput.focus();
+        return;
+      }
+      pendingUseDraft = target;
+      const ok = await act(useConfirmBtn, () => post("/api/identities/use", { id: entry.id, target }), (error) => {
+        if (error) {
+          pendingUseError = error;
+          setFieldError(useInput, useErrEl, error);
+          useInput.focus();
+        }
+      });
+      if (ok) {
+        clearPendingUse();
+        keyErrors.delete(entry.id);
+        dirty = false;
+        renderSettings();
+        renderClientKeys();
+      }
+    });
+  }
+
+  if (entry.managed) {
+    removeBtn.classList.add("destructive");
+  }
+  removeBtn.addEventListener("click", async () => {
+    keyErrors.delete(entry.id);
+    if (entry.active && state.running) {
+      keyErrors.set(entry.id, "Stop the tunnel before removing the active key.");
+      renderClientKeys();
+      return;
+    }
+    if (entry.managed && !(await confirmRemoveManaged(entry))) return;
+    const ok = await act(removeBtn, () => post("/api/identities/remove", { id: entry.id }), (error) => {
+      if (error) {
+        keyErrors.set(entry.id, error);
+        renderClientKeys();
+      }
+    });
+    if (ok) {
+      keyErrors.delete(entry.id);
+      void refreshFound();
+    }
+  });
+
+  if (entry.active && state.running) {
+    hintEl.textContent = "Stop the tunnel to remove the active key.";
+  } else if (!entry.managed) {
+    hintEl.textContent = "Remove only unregisters; file on disk is kept.";
+  } else {
+    hintEl.textContent = "Imported copy stored in OkProxy.";
+  }
+
+  errEl.textContent = keyErrors.get(entry.id) ?? "";
+  return root;
+}
+
+async function copyText(value, button, fallbackNode) {
+  try {
+    await navigator.clipboard.writeText(value);
+    setText(button, "Copied");
+  } catch {
+    if (fallbackNode) {
+      fallbackNode.textContent = value;
+      getSelection().selectAllChildren(fallbackNode);
+    }
+    setText(button, "Selected");
+  }
+  setTimeout(() => setText(button, "Copy"), 1500);
+}
+
+function confirmRemoveManaged(entry) {
+  const dialog = $("remove-managed");
+  put("remove-managed-text", `“${keyTitle(entry)}” is an imported copy stored inside OkProxy (${entry.path}). Removing it permanently deletes OkProxy’s copy.`);
+  dialog.returnValue = "cancel";
+  dialog.showModal();
+  return new Promise((resolve) => dialog.addEventListener("close", () => resolve(dialog.returnValue === "remove"), { once: true }));
+}
+
+// ---- found unregistered keys ----
+
+let lastFoundSignature = "";
+function renderFound() {
+  const sig = JSON.stringify(foundKeys);
+  if (sig === lastFoundSignature) return;
+  lastFoundSignature = sig;
+
+  for (const [wrapId, listId] of [["found-wrap", "found-list"], ["setup-found-wrap", "setup-found-list"]]) {
+    $(wrapId).hidden = foundKeys.length === 0;
+    const listEl = $(listId);
+    const items = foundKeys.map((item) => {
+      const row = el("div", "", "found-item");
+      const meta = el("div", "", "found-meta");
+      meta.append(el("div", item.path, "found-path"));
+      if (item.name) {
+        const parts = [item.name, item.server, item.domains?.length ? list(item.domains) : ""].filter(Boolean);
+        meta.append(el("div", parts.join(" · "), "found-sub"));
+      }
+      if (item.state !== "ok" && item.error) {
+        meta.append(el("div", item.error, "found-err"));
+      }
+      row.append(meta);
+      const addBtn = el("button", "Add");
+      addBtn.type = "button";
+      addBtn.addEventListener("click", () => addKeyPath(item.path, addBtn, null, wrapId === "setup-found-wrap" ? $("setup-key-error") : $("found-error")));
+      row.append(addBtn);
+      return row;
+    });
+    listEl.replaceChildren(...items);
+  }
+}
+
+async function refreshFound() {
+  try {
+    const answer = await client.get("/api/identities/found");
+    foundKeys = Array.isArray(answer?.found) ? answer.found : [];
+    renderFound();
+  } catch {
+    // Non-fatal: manual path entry and file import still work.
+  }
+}
+
+async function addKeyPath(rawPath, button, input, errorEl) {
+  const path = String(rawPath ?? "").trim();
+  if (!path) {
+    setFieldError(input, errorEl, "Enter the path to a client key file (for example ~/laptop.okproxy).");
+    input?.focus();
+    return false;
+  }
+  const ok = await act(button, () => post("/api/identities", { path }), (error) => {
+    setFieldError(input, errorEl, error);
+    if (error) input?.focus();
+  });
+  if (ok) {
+    if (input) input.value = "";
+    setFieldError(input, errorEl, "");
+    void refreshFound();
+    if (inSetup) (setupStep(state) === "target" ? $("setup-target") : $("setup-start")).focus();
+  }
+  return ok;
+}
+
+$("add-key-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  void addKeyPath($("add-key-path").value, $("add-key-submit"), $("add-key-path"), $("add-key-error"));
+});
+$("setup-key-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  void addKeyPath($("setup-key-path").value, $("setup-key-submit"), $("setup-key-path"), $("setup-key-error"));
+});
+$("refresh-found").addEventListener("click", () => {
+  put("found-error", "");
+  void refreshFound();
+});
 
 // ---- first run ----
 
@@ -190,9 +589,8 @@ async function act(button, change, showError) {
 }
 
 $("import-replacement").addEventListener("click", () => {
-  const picker = drops[1].input;
   $("identity-card").scrollIntoView({ behavior: "smooth", block: "nearest" });
-  picker.focus();
+  $("add-key-path").focus();
 });
 $("start").addEventListener("click", async (event) => {
   await act(event.currentTarget, () => post("/api/start"), (error) => put("hero-error", error));
@@ -219,10 +617,11 @@ let dirty = false;
 
 function renderSettings() {
   const { settings: s, identity } = state;
+  put("settings-scope", identity ? `Local target, server and domain overrides apply to “${identity.name}”. Other options are global.` : "Local target, server and domain overrides are stored per client key.");
   field("server").placeholder = identity?.server ?? "";
-  put("server-hint", !identity ? "Leave this empty to use the address in your identity file."
-    : s.server && s.server !== identity.server ? `Your identity file says ${identity.server}. Empty this field to use that.`
-      : `Leave this empty to use ${identity.server} from your identity file.`);
+  put("server-hint", !identity ? "Leave this empty to use the address in the active key file."
+    : s.server && s.server !== identity.server ? `The active key file says ${identity.server}. Empty this field to use that.`
+      : `Leave this empty to use ${identity.server} from the active key file.`);
   $("save").disabled = $("discard").disabled = !dirty;
   if (dirty) {
     put("settings-note", state.running ? "Saving restarts the tunnel. Open requests are cut off." : "");
@@ -317,12 +716,12 @@ async function importFile(drop, file) {
   showError("");
   try {
     if (file.size > 128 * 1024) return showError("This file is too large for an identity file.");
-    if (state?.identity && !(await confirmReplace(state.identity))) return;
     drop.input.disabled = true;
     // The file is JSON itself and goes out unchanged; the app checks it.
     await client.post("/api/identity", await file.text(), { headers: { "Content-Type": "application/json" } });
     state = await client.get("/api/state");
     render();
+    void refreshFound();
     if (inSetup) (setupStep(state) === "target" ? $("setup-target") : $("setup-start")).focus();
   } catch (error) {
     showError(safeErrorMessage(error, "The file could not be read."));
@@ -330,14 +729,6 @@ async function importFile(drop, file) {
     drop.input.disabled = false;
     drop.input.value = ""; // the same file can be chosen again
   }
-}
-
-function confirmReplace(old) {
-  const dialog = $("replace");
-  put("replace-text", `“${old.name}” for ${list(old.domains)} is replaced and not kept.${state.running ? " The tunnel restarts." : ""}`);
-  dialog.returnValue = "cancel";
-  dialog.showModal();
-  return new Promise((resolve) => dialog.addEventListener("close", () => resolve(dialog.returnValue === "replace"), { once: true }));
 }
 
 // ---- log ----
@@ -390,6 +781,23 @@ $("copy").addEventListener("click", async () => {
 });
 
 // ---- live updates ----
+
+// Load initial state and discovered keys immediately on page open.
+void (async () => {
+  try {
+    const initial = await client.get("/api/state");
+    if (initial?.status && !state) {
+      state = initial;
+      render();
+    }
+  } catch {
+    // SSE will deliver state once connected.
+  }
+})();
+void refreshFound();
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) void refreshFound();
+});
 
 let lost = null;
 watchEvents("/api/events", ({ type, data }) => {

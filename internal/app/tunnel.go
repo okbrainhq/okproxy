@@ -31,6 +31,7 @@ type tunnel struct {
 	newRunner func(client.Config, *slog.Logger) (Runner, error)
 	log       *slog.Logger
 	changed   func()
+	onStatus  func(identityID, serial string, st client.Status)
 
 	mu     sync.Mutex
 	run    *running
@@ -40,28 +41,40 @@ type tunnel struct {
 
 type running struct {
 	Runner
-	cancel context.CancelFunc
-	done   chan struct{}
+	cancel     context.CancelFunc
+	done       chan struct{}
+	identityID string
+	serial     string
+}
+
+func (t *tunnel) report(identityID, serial string, st client.Status) {
+	if t.onStatus != nil && identityID != "" && serial != "" {
+		t.onStatus(identityID, serial, st)
+	}
 }
 
 // start replaces a running tunnel. A failure is also visible in status.
-func (t *tunnel) start(cfg client.Config) error {
+func (t *tunnel) start(identityID, serial string, cfg client.Config) error {
 	if err := t.halt(); err != nil {
 		return err
 	}
 	r, err := t.newRunner(cfg, t.log)
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	t.wanted = true
 	if err != nil {
-		t.ended = client.Status{State: client.StateFailed, Error: err.Error(), Since: time.Now()}
+		ended := client.Status{State: client.StateFailed, Error: err.Error(), Since: time.Now()}
+		t.ended = ended
+		t.mu.Unlock()
 		t.log.Error("tunnel did not start", "error", err)
+		t.report(identityID, serial, ended)
 		t.changed()
 		return err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	run := &running{r, cancel, make(chan struct{})}
+	run := &running{r, cancel, make(chan struct{}), identityID, serial}
 	t.run = run
+	t.mu.Unlock()
+	t.report(identityID, serial, r.Status())
 	go t.watch(run)
 	go t.supervise(ctx, run)
 	t.changed()
@@ -81,6 +94,7 @@ func (t *tunnel) supervise(ctx context.Context, run *running) {
 	t.run, t.ended = nil, ended
 	t.mu.Unlock()
 	close(run.done)
+	t.report(run.identityID, run.serial, ended)
 	t.changed()
 }
 
@@ -88,16 +102,19 @@ func (t *tunnel) watch(run *running) {
 	tick := time.NewTicker(statusPoll)
 	defer tick.Stop()
 	last := run.Status()
+	t.report(run.identityID, run.serial, last)
 	for {
 		select {
 		case <-run.done:
 			return
 		case <-run.Changed():
 			last = run.Status()
+			t.report(run.identityID, run.serial, last)
 			t.changed()
 		case <-tick.C:
 			if s := run.Status(); !reflect.DeepEqual(s, last) {
 				last = s
+				t.report(run.identityID, run.serial, last)
 				t.changed()
 			}
 		}

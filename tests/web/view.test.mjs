@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
 import test from "node:test";
-import { bytes, duration, expiry, explain, formatInstant, hero, identityExpiryBadge, isIdentityRevoked, list, logLine, needsReplacement, setupStep, toMs, toSeconds } from "../../web/view.js";
+import { bytes, duration, expiry, explain, formatInstant, hero, identityExpiryBadge, isIdentityRevoked, keyStatus, keyTitle, list, logLine, needsReplacement, setupStep, shortFingerprint, toMs, toSeconds, useTargetPromptText } from "../../web/view.js";
 
 const read = (name) => readFileSync(new URL(`../../web/${name}`, import.meta.url), "utf8");
 const NOW = Date.parse("2027-01-10T12:00:00Z");
@@ -98,6 +98,44 @@ test("the setup guide asks for one thing at a time", () => {
   assert.equal(setupStep(state({})), "start");
 });
 
+test("client key fingerprints and status wording", () => {
+  const full = "0123456789abcdef".repeat(6);
+  assert.equal(shortFingerprint(full), "0123456789abcdef…89abcdef");
+  assert.equal(shortFingerprint("abcdef"), "abcdef");
+
+  assert.equal(keyTitle({ name: "app1", path: "/home/me/app1.okproxy" }), "app1");
+  assert.equal(keyTitle({ name: "", path: "/home/me/missing.okproxy" }), "missing.okproxy");
+
+  const unchecked = keyStatus({ state: "ok", serverState: "unchecked", expires: new Date(NOW + 90 * DAY).toISOString() }, NOW);
+  assert.equal(unchecked.tone, "");
+  assert.match(unchecked.badge, /Not checked with server/);
+  assert.doesNotMatch(unchecked.badge, /accepted|registered on server/i);
+
+  const accepted = keyStatus({ state: "ok", serverState: "accepted", expires: new Date(NOW + 90 * DAY).toISOString() }, NOW);
+  assert.equal(accepted.tone, "good");
+  assert.equal(accepted.badge, "Accepted by server");
+
+  const refused = keyStatus({ state: "ok", serverState: "refused", expires: new Date(NOW + 90 * DAY).toISOString() }, NOW);
+  assert.equal(refused.tone, "error");
+  assert.equal(refused.badge, "Refused by server");
+  assert.match(refused.detail, /okproxy ca export/);
+
+  for (const [st, badge] of [
+    ["missing", "Missing"],
+    ["insecure", "Insecure permissions"],
+    ["invalid", "Invalid file"],
+    ["expired", "Expired"],
+  ]) {
+    const out = keyStatus({ state: st, error: "how to fix" }, NOW);
+    assert.equal(out.tone, "error");
+    assert.equal(out.badge, badge);
+    assert.equal(out.detail, "how to fix");
+  }
+
+  assert.match(useTargetPromptText({ name: "app2", path: "/home/me/app2.okproxy" }, true), /app2.*without stopping the running tunnel/);
+  assert.match(useTargetPromptText({ name: "app2", path: "/home/me/app2.okproxy" }, false), /app2.*local address/);
+});
+
 test("log lines", () => {
   const l = logLine('time=2027-01-10T12:00:00Z level=WARN msg="lost \\"it\\"" attempt=2');
   assert.deepEqual([l.level, l.text], ["WARN", 'lost "it" attempt=2']);
@@ -111,6 +149,8 @@ test("the page follows its own content security policy", () => {
   assert.match(html, /ML-KEM-1024 \+ P-384 key exchange, ML-DSA-87 \+ P-384 identity/);
   assert.match(html, /id="import-replacement"[^>]*>Import replacement</);
   assert.match(html, /<dt>Certificate expiry<\/dt>/);
+  assert.match(html, /<dt>Local target<\/dt><dd class="key-target"><\/dd>/);
+  assert.match(html, /class="key-use-prompt fields"/);
   assert.doesNotMatch(html, /<dt>Valid until<\/dt>/);
   assert.match(html, /<code class="cmd">okproxy ca issue-client<\/code>/);
   assert.match(read("app.css"), /code\.cmd\s*\{[^}]*display:\s*inline-block[^}]*white-space:\s*nowrap/);

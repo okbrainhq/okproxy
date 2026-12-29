@@ -51,6 +51,7 @@ func runApp(args []string) error {
 	port := f.Int("port", 0, "local `port` of the page (default 4781, with --dev 4782)")
 	dir := f.String("state-dir", "", "`directory` for settings, identity and logs (default ~/.okproxy-go)")
 	menu := f.Bool("menu", false, "talk to the menu bar app on stdin and stdout")
+	menuSocket := f.String("menu-socket", "", "serve the menu protocol on Unix stream socket `path`")
 	printURL := f.Bool("print-url", false, "print the address of the page to stdout")
 	var mock mockFlag
 	f.Var(&mock, "mock", "do not connect; show a pretended tunnel (needs --state-dir)")
@@ -61,6 +62,9 @@ func runApp(args []string) error {
 	}
 	if f.NArg() > 0 {
 		return appExit{fmt.Errorf("unexpected argument %q", f.Arg(0)), 2}
+	}
+	if *menu && *menuSocket != "" {
+		return appExit{errors.New("--menu and --menu-socket cannot be combined"), 2}
 	}
 	if mock != "" && *dir == "" {
 		return appExit{errors.New("--mock needs --state-dir, so that it cannot change your real settings"), 2}
@@ -88,7 +92,8 @@ func runApp(args []string) error {
 	o := app.Options{
 		Dir: *dir, Port: *port, Version: version, Dev: *dev, Mock: mock != "", Assets: web.Files,
 		LoadIdentity: pki.LoadIdentity, ParseIdentity: pki.ParseIdentity, NormalizeDomain: pki.NormalizeDomain,
-		NewRunner: appRunner,
+		NewRunner:  appRunner,
+		MenuSocket: *menuSocket,
 	}
 	if mock != "" {
 		o.NewRunner = app.NewMockRunner(string(mock))

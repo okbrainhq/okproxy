@@ -32,6 +32,13 @@ export function formatInstant(date) {
   return d.toISOString().replace("T", " ").replace(/\.\d{3}Z$/, " UTC");
 }
 
+/** Shortens a long hex key fingerprint while keeping prefix and suffix recognizable. */
+export function shortFingerprint(hex) {
+  const value = String(hex ?? "").trim();
+  if (value.length <= 24) return value;
+  return `${value.slice(0, 16)}…${value.slice(-8)}`;
+}
+
 /** How long an identity is still valid, and how loudly to say so. */
 export function expiry(date, now) {
   const left = new Date(date).getTime() - now;
@@ -54,26 +61,101 @@ export function identityExpiryBadge(expires, status, now) {
   return expiry(expires, now);
 }
 
+/** Plain-word status and remediation guidance for one registered client key entry. */
+export function keyStatus(entry, now) {
+  if (!entry) return { tone: "", badge: "", detail: "" };
+  switch (entry.state) {
+    case "missing":
+      return {
+        tone: "error",
+        badge: "Missing",
+        detail: entry.error || "Key file not found. Check the path or restore the file.",
+      };
+    case "insecure":
+      return {
+        tone: "error",
+        badge: "Insecure permissions",
+        detail: entry.error || "Fix ownership or restrict permissions with chmod 600.",
+      };
+    case "invalid":
+      return {
+        tone: "error",
+        badge: "Invalid file",
+        detail: entry.error || "This file is not a valid client key file.",
+      };
+    case "expired":
+      return {
+        tone: "error",
+        badge: "Expired",
+        detail: entry.error || "This identity has expired. Issue a replacement with okproxy ca issue-client --replace.",
+      };
+  }
+  if (entry.serverState === "refused") {
+    return {
+      tone: "error",
+      badge: "Refused by server",
+      detail: "The server rejected this key as revoked or unknown. Export the latest registry on the server with “okproxy ca export”, or issue a replacement with “okproxy ca issue-client --replace”.",
+    };
+  }
+  const exp = entry.expires ? expiry(entry.expires, now) : { tone: "", text: "" };
+  if (entry.serverState === "accepted") {
+    if (exp.tone === "attention") {
+      return {
+        tone: "attention",
+        badge: "Accepted by server",
+        detail: "This key expires soon. Issue a replacement and update the file before the tunnel stops.",
+      };
+    }
+    return { tone: "good", badge: "Accepted by server", detail: "" };
+  }
+  // Never claim the server knows a key while it is unchecked.
+  if (exp.tone === "attention") {
+    return {
+      tone: "attention",
+      badge: "Not checked with server",
+      detail: "This key expires soon. Issue a replacement and update the file before the tunnel stops.",
+    };
+  }
+  return { tone: "", badge: "Not checked with server", detail: "" };
+}
+
+/** Basename fallback when an unreadable key file has no parsed client name. */
+export function keyTitle(entry) {
+  if (entry?.name) return entry.name;
+  const p = String(entry?.path ?? "");
+  const parts = p.split("/").filter(Boolean);
+  return parts.length ? parts[parts.length - 1] : "Client key";
+}
+
+/** Plain-word explanation when switching to a key that has no local target yet. */
+export function useTargetPromptText(entry, running) {
+  const name = keyTitle(entry);
+  if (running) {
+    return `“${name}” has no local target yet. Set its local target so OkProxy can switch without stopping the running tunnel.`;
+  }
+  return `“${name}” has no local target yet. Set the local address it should forward to before switching.`;
+}
+
 // Causes in the words of the tunnel client and of Go's network errors. The
 // first match wins. An unknown error is shown as it is. The errors of the real
 // client are in tests/web/client-errors.json.
 const CAUSES = [
-  [/revoked/i, "The server no longer accepts this identity: it was revoked.", "Ask for a new identity file and import it below."],
+  [/revoked/i, "The server no longer accepts this identity: it was revoked.", "Ask for a new identity file and update or add it below."],
   [/domain-active/i, "Another client is serving this domain right now.", "Stop the tunnel there, then start it here."],
   [/session-active/i, "The server still has an earlier connection of this client.", "This normally clears up within half a minute. If not, another computer uses the same identity file: stop the tunnel there."],
-  [/\bunknown\b(?! (certificate|authority|port))/i, "The server does not know this identity.", "The server may not have the newest client list yet. Install it there with “okproxy ca export”, or import the right identity file."],
-  [/identity has expired|certificate has expired/i, "The identity has expired.", "Ask for a new identity file and import it below."],
+  [/\bunknown\b(?! (certificate|authority|port))/i, "The server does not know this identity.", "The server may not have the newest client list yet. Install it there with “okproxy ca export”, or add the right key file."],
+  [/identity has expired|certificate has expired/i, "The identity has expired.", "Ask for a new identity file and update or add it below."],
   [/in use/i, "Another program on this computer already uses this identity.", "Stop the tunnel in that program, then start it here."],
   [/\blimit\b/i, "The server has too many connections from this client.", "Wait a minute, or choose fewer parallel connections."],
   [/server certificate is not valid at this time/i, "The certificate of the server is not valid at this time.", "Check the date and time of this computer. If they are right, the server needs renewed certificates."],
-  [/keys in this identity file/i, "The server has other keys than this identity file expects.", "If the server was given new keys, ask for a new identity file and import it below. Otherwise this may not be the real server."],
+  [/keys in this identity file/i, "The server has other keys than this identity file expects.", "If the server was given new keys, ask for a new identity file and update or add it below. Otherwise this may not be the real server."],
   [/not okproxy|not look like a TLS handshake/i, "Something else than okproxy answers at this address.", "Check the server address and its port."],
   [/server closed the connection/i, "The server closed the connection.", "okproxy may be restarting there. If this stays, the log of the server tells more."],
   [/no such host|server misbehaving/i, "The name of the server was not found.", "Check the internet connection and the server address."],
   [/network is unreachable|no route to host|network is down/i, "This computer has no way to the server.", "Check the internet connection."],
   [/connection refused/i, "The server is there, but okproxy does not answer.", "Check that okproxy runs on the server, and the port."],
   [/timeout|timed out|deadline exceeded/i, "The server does not answer.", "Check the internet connection, the server address and its firewall."],
-  [/certificate|authority|handshake|tls:|proof/i, "The two sides could not prove their identities to each other.", "Import an identity file from the same server. If it worked before, someone may be intercepting the connection."],
+  [/certificate|authority|handshake|tls:|proof/i, "The two sides could not prove their identities to each other.", "Use a key file from the same server. If it worked before, someone may be intercepting the connection."],
 ];
 
 export function explain(error) {
@@ -108,7 +190,7 @@ export function hero(state, now) {
     }
   }
   let next = "Press Start to make your domain reachable.";
-  if (!identity) next = "Import an identity file, then press Start.";
+  if (!identity) next = "Import or add a client key file, then press Start.";
   else if (!settings.target) next = "Set the local target, then press Start.";
   return { tone: "", badge: "Stopped", title: "The tunnel is stopped", why: "", next, raw: "" };
 }

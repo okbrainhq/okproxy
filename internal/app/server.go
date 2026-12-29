@@ -95,6 +95,44 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			send(w, http.StatusOK, id)
 		}
+	case "/api/identities":
+		if data, ok := body(w, r, settingsMax); ok {
+			var req struct {
+				Path string `json:"path"`
+			}
+			if json.Unmarshal(data, &req, json.RejectUnknownMembers(true)) != nil {
+				s.reply(w, &userError{"The request is not in the expected form.", "path"})
+				return
+			}
+			s.reply(w, s.app.addIdentity(req.Path))
+		}
+	case "/api/identities/found":
+		if method(w, r, "GET") {
+			send(w, http.StatusOK, map[string]any{"found": s.app.discoverIdentities()})
+		}
+	case "/api/identities/use":
+		if data, ok := body(w, r, settingsMax); ok {
+			var req struct {
+				ID     string `json:"id"`
+				Target string `json:"target"`
+			}
+			if json.Unmarshal(data, &req, json.RejectUnknownMembers(true)) != nil {
+				s.reply(w, &userError{"The request is not in the expected form.", "identity"})
+				return
+			}
+			s.reply(w, s.app.useIdentity(req.ID, req.Target))
+		}
+	case "/api/identities/remove":
+		if data, ok := body(w, r, settingsMax); ok {
+			var req struct {
+				ID string `json:"id"`
+			}
+			if json.Unmarshal(data, &req, json.RejectUnknownMembers(true)) != nil {
+				s.reply(w, &userError{"The request is not in the expected form.", "identity"})
+				return
+			}
+			s.reply(w, s.app.removeIdentity(req.ID))
+		}
 	case "/api/start":
 		if _, ok := body(w, r, settingsMax); ok {
 			s.reply(w, s.app.start())

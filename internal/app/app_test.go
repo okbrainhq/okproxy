@@ -242,25 +242,44 @@ func TestImportIdentity(t *testing.T) {
 	}
 	must(t, a.updateSettings([]byte(`{"domains":["b.example.com"],"target":"localhost:3000"}`)))
 	must(t, a.start())
-	// A new identity takes over at once. Without the chosen domain it cannot.
+	// Replacing the same managed identity takes over at once.
 	_, err = a.importIdentity(file(t, k, k.Replace("laptop", "b.example.com")))
 	must(t, err)
 	if f.count() != 2 || f.last().cfg.Identity.Domains[0] != "b.example.com" {
 		t.Fatal("the tunnel did not restart with the new identity")
 	}
+	// Importing a different identity registers it without switching away from the active one.
 	_, err = a.importIdentity(file(t, k, k.Client("other", "z.example.com")))
 	must(t, err)
-	if s := a.state(); s.Running || s.Status.State != client.StateFailed || !strings.Contains(s.Status.Error, "b.example.com") {
-		t.Fatalf("%+v", s.Status)
+	if s := a.state(); !s.Running || len(s.Identities) != 2 || f.last().cfg.Identity.Name != "laptop" {
+		t.Fatalf("unexpected state after registering second identity: %+v", s)
 	}
-	must(t, a.updateSettings([]byte(`{"domains":[]}`))) // the user fixes it; no extra click needed
-	if s := a.state(); !s.Running || f.last().cfg.Identity.Name != "other" {
-		t.Fatalf("%+v", s.Status)
+	var otherID string
+	for _, entry := range a.state().Identities {
+		if entry.Name == "other" {
+			otherID = entry.ID
+		}
+	}
+	if otherID == "" {
+		t.Fatal("second imported identity missing from list")
+	}
+	// Switching to a second identity without a target while the tunnel is live
+	// is refused so the working tunnel stays up.
+	if err := a.useIdentity(otherID, ""); err == nil || !strings.Contains(err.Error(), "Set the local target for other first") {
+		t.Fatalf("expected refused switch for missing target, got: %v", err)
+	}
+	if s := a.state(); !s.Running || f.count() != 2 || f.last().cfg.Identity.Name != "laptop" {
+		t.Fatalf("refused switch disturbed running tunnel: count=%d %+v", f.count(), s.Status)
+	}
+	// Passing a target switches cleanly and never reuses the first identity's domains.
+	must(t, a.useIdentity(otherID, "localhost:3001"))
+	if s := a.state(); !s.Running || f.last().cfg.Identity.Name != "other" || f.last().cfg.Target != "localhost:3001" || len(f.last().cfg.Domains) != 0 {
+		t.Fatalf("%+v %+v", s.Status, f.last().cfg)
 	}
 
 	must(t, os.Chmod(path, 0o644))
-	if b, _ := open(t, dir); b.identity != nil || b.state().IdentityError == "" {
-		t.Fatal("an identity file that others can read was used")
+	if b, _ := open(t, dir); b.state().Identities[0].State != keyStateInsecure || !strings.Contains(b.state().Identities[0].Error, "chmod 600") {
+		t.Fatalf("an identity file that others can read was accepted: %+v", b.state().Identities)
 	}
 }
 
@@ -678,10 +697,11 @@ func TestMenuPipe(t *testing.T) {
 	out, answers := io.Pipe()
 	o.MenuIn, o.MenuOut = in, answers
 	type message struct {
-		URL       string         `json:"url"`
-		Error     string         `json:"error"`
-		Status    *client.Status `json:"status"`
-		Autostart *bool          `json:"autostart"`
+		URL        string          `json:"url"`
+		Error      string          `json:"error"`
+		Status     *client.Status  `json:"status"`
+		Autostart  *bool           `json:"autostart"`
+		Identities []IdentityEntry `json:"identities"`
 	}
 	messages := make(chan message, 100)
 	go func() {
