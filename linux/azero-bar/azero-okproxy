@@ -1,0 +1,1051 @@
+#!/usr/bin/env python3
+"""azero-okproxy: waybar status module (--bar) and GTK 3 control panel for OkProxy Go.
+
+Talks to `okproxy app --menu-socket PATH` over a Unix stream socket using the
+newline-delimited JSON protocol defined in spec/client-keys-v1.md and
+ref/menu-contract.md.
+
+Modes:
+  azero-okproxy --bar [--dev] [--socket PATH]
+      Waybar custom module: emits one JSON line per change (one Symbols Nerd
+      Font icon + Pango-escaped tooltip + CSS class). Reconnects automatically
+      when the app restarts.
+
+  azero-okproxy [--dev] [--socket PATH] [--toggle]
+      GTK 3 control panel styled like azero-net / azero-level. With --toggle,
+      a second click closes the already-open panel (and opening closes other
+      Azero top-right panels). Placed at top-right under the bar at runtime via
+      swaymsg so no sway config edit is required.
+
+Test hook: with AZERO_OKPROXY_GEOMETRY=FILE, or when $XDG_RUNTIME_DIR/azero-test
+exists (writing azero-okproxy.json or azero-okproxy-dev.json), the panel dumps
+named widget positions, text, sensitivity and active state after every refresh.
+"""
+from datetime import datetime, timezone
+import argparse
+import json
+import os
+import socket
+import subprocess
+import sys
+
+import gi
+
+gi.require_version("GLib", "2.0")
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio, GLib  # noqa: E402
+
+# Material Design glyphs from Symbols Nerd Font (ttf-nerd-fonts-symbols).
+ICON_CONNECTED = "\U000F0565"      # shield-check
+ICON_CONNECTING = "\U000F11A4"     # shield-sync
+ICON_STOPPED = "\U000F0499"        # shield-outline
+ICON_FAILED = "\U000F0EE2"         # shield-alert
+ICON_OFFLINE = "\U000F099F"        # shield-off-outline
+
+WIDTH = 440
+MAX_LINE_BYTES = 64 * 1024
+RECONNECT_BACKOFF_MS = (1000, 2000, 5000)
+
+CSS = b"""
+window, .panel { background: #2b2b2b; color: #d8d8d8; font-family: "JetBrainsMono Nerd Font"; font-size: 12px; }
+.title { font-weight: 600; font-size: 14px; color: #f2f2f2; }
+.section { color: #9c9c9c; font-size: 11px; font-weight: 600; letter-spacing: 1px; }
+.dim { color: #9c9c9c; }
+.ok { color: #f2a33a; }
+.err { color: #e8705f; }
+.sep { background: #181818; min-height: 1px; }
+.key-row { background: #333333; border: 1px solid #232323; border-radius: 2px; padding: 6px 8px; }
+.key-row.active { border-left: 3px solid #f2a33a; }
+.key-name { color: #f2f2f2; font-weight: 600; }
+button { background: #3a3a3a; background-image: none; color: #e6e6e6; border: 1px solid #181818;
+         border-radius: 2px; box-shadow: none; text-shadow: none; padding: 3px 10px; min-height: 18px; }
+button:hover { background: #474747; }
+button:focus { border-color: #f2a33a; }
+button:active, button:checked { background: #f2a33a; color: #1a1a1a; }
+button:disabled { color: #6a6a6a; background: #313131; }
+button.small { padding: 2px 8px; min-height: 16px; }
+scrolledwindow { border: 1px solid #181818; background: #262626; }
+"""
+
+
+def default_socket_path(dev=False, runtime_dir=None):
+    base = runtime_dir or os.environ.get("XDG_RUNTIME_DIR") or ("/run/user/%d" % os.getuid())
+    subdir = "okproxy-go-dev" if dev else "okproxy-go"
+    return os.path.join(base, subdir, "menu.sock")
+
+
+def unit_name(dev=False):
+    return "okproxy-app-dev.service" if dev else "okproxy-app.service"
+
+
+def app_id_for(dev=False):
+    return "azero-okproxy-dev" if dev else "azero-okproxy"
+
+
+def abbreviate_path(path):
+    if not path:
+        return ""
+    home = os.path.expanduser("~")
+    if home and home != "/" and (path == home or path.startswith(home + "/")):
+        return "~" + path[len(home):]
+    return path
+
+
+def parse_rfc3339(ts):
+    """Parse RFC 3339 timestamp with 0-9 fractional digits and Z or +/-HH:MM offset."""
+    if not ts or not isinstance(ts, str):
+        return None
+    if ts.startswith("0001-01-01"):
+        return None
+    s = ts.strip()
+    if s.endswith("Z") or s.endswith("z"):
+        s = s[:-1] + "+00:00"
+    # Python < 3.11 or > 6 fractional digits: clamp fractional seconds to 6 digits.
+    dot = s.find(".")
+    if dot != -1:
+        end = dot + 1
+        while end < len(s) and s[end].isdigit():
+            end += 1
+        frac = s[dot + 1:end][:6].ljust(6, "0")
+        s = s[:dot + 1] + frac + s[end:]
+    try:
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except ValueError:
+        return None
+
+
+def format_expiry(ts, now=None):
+    """Return (text, is_warning_or_expired) for a key expiry timestamp."""
+    dt = parse_rfc3339(ts)
+    if dt is None:
+        return "", False
+    if now is None:
+        now = datetime.now(timezone.utc)
+    delta_days = (dt - now).total_seconds() / 86400.0
+    date_str = dt.astimezone(timezone.utc).strftime("%Y-%m-%d")
+    if delta_days < 0:
+        return "Expired %s" % date_str, True
+    if delta_days < 14:
+        days = max(1, int(delta_days))
+        return "Expires %s (%dd left)" % (date_str, days), True
+    return "Expires %s" % date_str, False
+
+
+def state_label(state, reconnects=0):
+    if state == "connected":
+        return "Connected"
+    if state == "connecting":
+        return "Connecting"
+    if state == "reconnecting":
+        return ("Reconnecting (attempt %d)" % reconnects) if reconnects else "Reconnecting"
+    if state == "stopped":
+        return "Stopped"
+    if state == "failed":
+        return "Failed"
+    return "App not running"
+
+
+def bar_state(connected, status, identities=None, dev=False, socket_path=""):
+    """Compute (icon, tooltip, css_class) for waybar from the latest backend state."""
+    title = "OkProxy (dev)" if dev else "OkProxy"
+    if not connected or not status:
+        lines = ["%s: App not running" % title]
+        if socket_path:
+            lines.append("Socket: %s" % abbreviate_path(socket_path))
+        lines.append("Click: %s panel" % title)
+        return ICON_OFFLINE, "\n".join(lines), "offline"
+
+    st = status.get("state") or "stopped"
+    name = status.get("name") or ""
+    server = status.get("server") or ""
+    target = status.get("target") or ""
+    domains = [d for d in (status.get("domains") or []) if d]
+    err = status.get("error") or ""
+    reconnects = int(status.get("reconnects") or 0)
+
+    if st == "connected":
+        icon, cls = ICON_CONNECTED, "connected"
+    elif st == "connecting":
+        icon, cls = ICON_CONNECTING, "connecting"
+    elif st == "reconnecting":
+        icon, cls = ICON_CONNECTING, "reconnecting"
+    elif st == "failed":
+        icon, cls = ICON_FAILED, "failed"
+    else:
+        icon, cls = ICON_STOPPED, "stopped"
+
+    head = "%s: %s" % (title, state_label(st, reconnects))
+    if name:
+        head += " (%s)" % name
+    lines = [head]
+    if err:
+        lines.append("Error: %s" % err)
+    if server:
+        lines.append("Server: %s" % server)
+    if domains:
+        lines.append("Domains: %s" % ", ".join(domains))
+    if target:
+        lines.append("Target: %s" % target)
+    if st in ("stopped", "failed") and not name and not identities:
+        lines.append("No key file registered")
+    lines.append("Click: %s panel" % title)
+    return icon, "\n".join(lines), cls
+
+
+def format_bar_json(icon, tooltip, cls):
+    """Encode a waybar custom JSON line with Pango markup escaping."""
+    esc = GLib.markup_escape_text
+    return json.dumps(
+        {"text": esc(icon), "tooltip": esc(tooltip), "class": cls},
+        ensure_ascii=False,
+    )
+
+
+def parse_menu_line(raw_line):
+    """Parse one JSON line from the menu socket into (kind, payload).
+
+    Returns one of:
+      ("url", str)
+      ("state", {"status": dict, "autostart": bool, "identities": list})
+      ("error", str)
+      ("unknown", dict)
+      ("invalid", str)
+    """
+    try:
+        obj = json.loads(raw_line)
+    except (ValueError, TypeError) as e:
+        return "invalid", str(e)
+    if not isinstance(obj, dict):
+        return "invalid", "expected JSON object"
+    if "url" in obj and isinstance(obj["url"], str):
+        return "url", obj["url"]
+    if "status" in obj and isinstance(obj["status"], dict):
+        identities = obj.get("identities")
+        if not isinstance(identities, list):
+            identities = []
+        return "state", {
+            "status": obj["status"],
+            "autostart": bool(obj.get("autostart", False)),
+            "identities": identities,
+        }
+    if "error" in obj and isinstance(obj["error"], str):
+        return "error", obj["error"]
+    return "unknown", obj
+
+
+class MenuSocketClient:
+    """Async Unix stream socket client driven by GLib.MainLoop with auto-reconnect."""
+
+    def __init__(self, socket_path, on_state=None, on_url=None, on_error=None, on_disconnect=None):
+        self.socket_path = socket_path
+        self.on_state = on_state
+        self.on_url = on_url
+        self.on_error = on_error
+        self.on_disconnect = on_disconnect
+
+        self.sock = None
+        self.watch_id = 0
+        self.reconnect_id = 0
+        self.backoff_idx = 0
+        self.buf = b""
+        self.connected = False
+        self.closed = False
+
+        self.url = ""
+        self.status = None
+        self.autostart = False
+        self.identities = []
+
+    def start(self):
+        self.closed = False
+        self._connect()
+
+    def close(self):
+        self.closed = True
+        self._cancel_reconnect()
+        self._drop_socket(notify=False)
+
+    def _cancel_reconnect(self):
+        if self.reconnect_id:
+            GLib.source_remove(self.reconnect_id)
+            self.reconnect_id = 0
+
+    def _schedule_reconnect(self):
+        if self.closed or self.reconnect_id:
+            return
+        delay = RECONNECT_BACKOFF_MS[min(self.backoff_idx, len(RECONNECT_BACKOFF_MS) - 1)]
+        self.backoff_idx = min(self.backoff_idx + 1, len(RECONNECT_BACKOFF_MS) - 1)
+        self.reconnect_id = GLib.timeout_add(delay, self._on_reconnect_timer)
+
+    def _on_reconnect_timer(self):
+        self.reconnect_id = 0
+        if not self.closed:
+            self._connect()
+        return False
+
+    def _connect(self):
+        if self.closed:
+            return
+        self._drop_socket(notify=False)
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.setblocking(False)
+        try:
+            s.connect(self.socket_path)
+        except OSError:
+            try:
+                s.close()
+            except OSError:
+                pass
+            was = self.connected
+            self.connected = False
+            if was or self.status is None:
+                self._notify_disconnect()
+            self._schedule_reconnect()
+            return
+        self.sock = s
+        self.buf = b""
+        self.connected = True
+        self.backoff_idx = 0
+        self.watch_id = GLib.io_add_watch(
+            s.fileno(),
+            GLib.PRIORITY_DEFAULT,
+            GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR,
+            self._on_io,
+        )
+
+    def _drop_socket(self, notify=True):
+        if self.watch_id:
+            GLib.source_remove(self.watch_id)
+            self.watch_id = 0
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+        self.buf = b""
+        was = self.connected
+        self.connected = False
+        if notify and was:
+            self.url = ""
+            self.status = None
+            self.identities = []
+            self._notify_disconnect()
+
+    def _notify_disconnect(self):
+        if self.on_disconnect:
+            self.on_disconnect()
+
+    def _on_io(self, _fd, cond):
+        if self.sock is None:
+            return False
+        if cond & (GLib.IO_IN | GLib.IO_HUP):
+            try:
+                chunk = self.sock.recv(16384)
+            except BlockingIOError:
+                return True
+            except OSError:
+                chunk = b""
+            if not chunk:
+                self._drop_socket(notify=True)
+                self._schedule_reconnect()
+                return False
+            self.buf += chunk
+            while b"\n" in self.buf:
+                raw, self.buf = self.buf.split(b"\n", 1)
+                if len(raw) > MAX_LINE_BYTES:
+                    continue
+                line = raw.decode("utf-8", errors="replace").strip()
+                if line:
+                    self._handle_line(line)
+            if len(self.buf) > MAX_LINE_BYTES:
+                # Overlong line without newline; drop and reconnect cleanly.
+                self._drop_socket(notify=True)
+                self._schedule_reconnect()
+                return False
+        if cond & (GLib.IO_ERR | GLib.IO_HUP):
+            self._drop_socket(notify=True)
+            self._schedule_reconnect()
+            return False
+        return True
+
+    def _handle_line(self, line):
+        kind, payload = parse_menu_line(line)
+        if kind == "url":
+            self.url = payload
+            if self.on_url:
+                self.on_url(payload)
+        elif kind == "state":
+            self.status = payload["status"]
+            self.autostart = payload["autostart"]
+            self.identities = payload["identities"]
+            if self.on_state:
+                self.on_state(self.status, self.autostart, self.identities)
+        elif kind == "error":
+            if self.on_error:
+                self.on_error(payload)
+
+    def send_cmd(self, payload):
+        """Send a JSON command object to the backend. Returns (ok, error_message)."""
+        if not self.connected or self.sock is None:
+            return False, "OkProxy app is not running."
+        raw = (json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
+        if len(raw) > MAX_LINE_BYTES:
+            return False, "Command is too large."
+        try:
+            self.sock.sendall(raw)
+            return True, ""
+        except OSError as e:
+            self._drop_socket(notify=True)
+            self._schedule_reconnect()
+            return False, "Connection to OkProxy lost: %s" % e
+
+
+def bar_main(socket_path, dev=False):
+    last = [None]
+    initial_sent = [False]
+
+    def write_line(line):
+        if line != last[0]:
+            last[0] = line
+            sys.stdout.buffer.write(line.encode("utf-8") + b"\n")
+            sys.stdout.buffer.flush()
+            initial_sent[0] = True
+
+    def emit(connected, status, identities):
+        icon, tip, cls = bar_state(connected, status, identities, dev=dev, socket_path=socket_path)
+        try:
+            write_line(format_bar_json(icon, tip, cls))
+        except BrokenPipeError:
+            loop.quit()
+
+    client = MenuSocketClient(
+        socket_path,
+        on_state=lambda st, _auto, ids: emit(True, st, ids),
+        on_disconnect=lambda: emit(False, None, []),
+    )
+
+    loop = GLib.MainLoop()
+
+    def ensure_initial():
+        if not initial_sent[0]:
+            emit(client.connected and client.status is not None, client.status, client.identities)
+        return False
+
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, 15, lambda: (loop.quit(), False)[1])  # SIGTERM
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, 2, lambda: (loop.quit(), False)[1])   # SIGINT
+
+    client.start()
+    # If the socket connected, wait briefly for the initial status line before falling back.
+    GLib.timeout_add(300, ensure_initial)
+    try:
+        loop.run()
+    finally:
+        client.close()
+    return 0
+
+
+def sway_toggle_panels(my_app_id):
+    """Toggle this panel off if already open; otherwise close other Azero top-right panels."""
+    if not os.environ.get("SWAYSOCK"):
+        return False
+    try:
+        res = subprocess.run(
+            ["swaymsg", '[app_id="^%s$"] kill' % my_app_id],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        if res.returncode == 0:
+            return True
+    except OSError:
+        return False
+    others = ["azero-net", "azero-volume", "azero-light", "azero-okproxy", "azero-okproxy-dev"]
+    for other in others:
+        if other == my_app_id:
+            continue
+        try:
+            subprocess.run(
+                ["swaymsg", '[app_id="^%s$"] kill' % other],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+        except OSError:
+            pass
+    return False
+
+
+def sway_place_panel(my_app_id, width=WIDTH):
+    """Place the panel floating at top-right under the bar at runtime via swaymsg."""
+    if not os.environ.get("SWAYSOCK"):
+        return False
+    margin_left = int(width) + 6
+    cmd = (
+        '[app_id="^%s$"] floating enable, sticky enable, border pixel 1, '
+        'move position 100 ppt 0, move left %d' % (my_app_id, margin_left)
+    )
+    try:
+        res = subprocess.run(
+            ["swaymsg", cmd],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        return res.returncode == 0
+    except OSError:
+        return False
+
+
+def run_panel(socket_path, dev=False):
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("Pango", "1.0")
+    from gi.repository import Gtk, Pango  # noqa: E402
+
+    my_app_id = app_id_for(dev)
+    GLib.set_prgname(my_app_id)
+    GLib.set_application_name("OkProxy (dev)" if dev else "OkProxy")
+
+    class Panel(Gtk.Window):
+        def __init__(self):
+            super().__init__(title="OkProxy (dev)" if dev else "OkProxy")
+            self.set_default_size(WIDTH, -1)
+            self.set_resizable(False)
+            self.set_decorated(False)
+            prov = Gtk.CssProvider()
+            prov.load_from_data(CSS)
+            Gtk.StyleContext.add_provider_for_screen(
+                self.get_screen(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            )
+            self.connect("key-press-event", self.on_key)
+            self.connect("set-focus", lambda *_a: self.dump_geometry())
+            self.connect("map-event", self.on_map)
+            self.connect("destroy", self.on_destroy)
+
+            self.ids = {}
+            self.placed = False
+            self.place_tries = 0
+            self.updating_autostart = False
+            self.keys_signature = None
+            self.last_action_msg = ("", None)
+
+            self.geometry_file = os.environ.get("AZERO_OKPROXY_GEOMETRY")
+            tdir = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/nonexistent"), "azero-test")
+            if not self.geometry_file and os.path.isdir(tdir):
+                self.geometry_file = os.path.join(tdir, my_app_id + ".json")
+
+            self.client = MenuSocketClient(
+                socket_path,
+                on_state=self.on_state,
+                on_url=self.on_url,
+                on_error=self.on_backend_error,
+                on_disconnect=self.on_disconnect,
+            )
+
+            self.build()
+            self.client.start()
+            self.refresh()
+
+        # --- widget helpers ----------------------------------------------------------------
+        def name(self, w, n):
+            self.ids[n] = w
+            return w
+
+        def button(self, label, n, cb, *args, cls=None):
+            b = self.name(Gtk.Button(label=label), n)
+            if cls:
+                b.get_style_context().add_class(cls)
+            b.connect("clicked", lambda _b: cb(*args))
+            return b
+
+        def label(self, text="", cls=None, n=None, xalign=0.0, wrap=False, ellipsize=False):
+            lab = Gtk.Label(label=text, xalign=xalign)
+            if wrap:
+                lab.set_line_wrap(True)
+                lab.set_max_width_chars(48)
+            if ellipsize:
+                lab.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+                lab.set_max_width_chars(42)
+            if cls:
+                lab.get_style_context().add_class(cls)
+            if n:
+                self.name(lab, n)
+            return lab
+
+        def sep(self):
+            s = Gtk.Box()
+            s.get_style_context().add_class("sep")
+            return s
+
+        def row(self, *children, spacing=6):
+            b = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=spacing)
+            for c in children:
+                if c == "<->":
+                    b.pack_start(Gtk.Box(), True, True, 0)
+                else:
+                    b.pack_start(c, False, False, 0)
+            return b
+
+        def build(self):
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=12)
+            box.set_size_request(WIDTH - 24, -1)
+            box.get_style_context().add_class("panel")
+            self.add(box)
+
+            # Header
+            title = "OkProxy (dev)" if dev else "OkProxy"
+            box.pack_start(
+                self.row(self.label(title, "title", "title"), "<->", self.button("Close", "close", self.destroy)),
+                False, False, 0,
+            )
+
+            # Feedback / error banner
+            self.msg = self.label("", None, "msg", wrap=True)
+            self.msg.set_no_show_all(True)
+            box.pack_start(self.msg, False, False, 0)
+
+            # Tunnel status section
+            box.pack_start(self.sep(), False, False, 0)
+            self.toggle_btn = self.button("Start", "toggle-tunnel", self.on_toggle_tunnel)
+            box.pack_start(self.row(self.label("TUNNEL", "section"), "<->", self.toggle_btn), False, False, 0)
+
+            self.status_line = self.label("App not running", "err", "status-line", wrap=True)
+            box.pack_start(self.status_line, False, False, 0)
+
+            self.status_err = self.label("", "err", "status-error", wrap=True)
+            self.status_err.set_no_show_all(True)
+            box.pack_start(self.status_err, False, False, 0)
+
+            grid = Gtk.Grid(column_spacing=10, row_spacing=3)
+            self.server_val = self.label("—", None, "server-value", ellipsize=True)
+            self.domains_val = self.label("—", None, "domains-value", wrap=True)
+            self.target_val = self.label("—", None, "target-value", ellipsize=True)
+            for idx, (lbl, widget) in enumerate((
+                ("Server", self.server_val),
+                ("Domains", self.domains_val),
+                ("Target", self.target_val),
+            )):
+                k = self.label(lbl, "dim")
+                k.set_valign(Gtk.Align.START)
+                grid.attach(k, 0, idx, 1, 1)
+                widget.set_hexpand(True)
+                grid.attach(widget, 1, idx, 1, 1)
+            box.pack_start(grid, False, False, 0)
+
+            self.autostart_btn = self.name(Gtk.ToggleButton(label="Off"), "autostart")
+            self.autostart_handler = self.autostart_btn.connect("toggled", self.on_autostart_toggled)
+            box.pack_start(
+                self.row(self.label("Start automatically", None, "autostart-label"), "<->", self.autostart_btn),
+                False, False, 0,
+            )
+
+            # Keys section
+            box.pack_start(self.sep(), False, False, 0)
+            self.add_key_btn = self.button("Add key file…", "add-key", self.on_add_key)
+            box.pack_start(self.row(self.label("KEYS", "section"), "<->", self.add_key_btn), False, False, 0)
+
+            self.key_list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            self.key_list_box.set_margin_top(4)
+            self.key_list_box.set_margin_bottom(4)
+            self.key_list_box.set_margin_start(4)
+            self.key_list_box.set_margin_end(4)
+            sw = self.name(Gtk.ScrolledWindow(), "key-list")
+            sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            sw.set_min_content_height(84)
+            sw.set_max_content_height(240)
+            sw.set_propagate_natural_height(True)
+            sw.add(self.key_list_box)
+            box.pack_start(sw, False, False, 0)
+
+            # Footer
+            box.pack_start(self.sep(), False, False, 0)
+            self.settings_btn = self.button("Open settings", "open-settings", self.on_open_settings)
+            self.url_hint = self.label("", "dim", "url-hint", xalign=1.0, ellipsize=True)
+            box.pack_start(self.row(self.settings_btn, "<->", self.url_hint), False, False, 0)
+
+            self.show_all()
+
+        # --- sway placement ----------------------------------------------------------------
+        def on_map(self, *_args):
+            if not self.placed:
+                self.place_tries = 0
+                GLib.idle_add(self._try_place)
+            self.dump_geometry()
+            return False
+
+        def _try_place(self):
+            if self.placed:
+                return False
+            self.place_tries += 1
+            if sway_place_panel(my_app_id, width=WIDTH):
+                self.placed = True
+                self.dump_geometry()
+                return False
+            if self.place_tries < 10:
+                GLib.timeout_add(40, self._try_place)
+            return False
+
+        # --- socket callbacks --------------------------------------------------------------
+        def on_url(self, _url):
+            self.refresh()
+
+        def on_state(self, _status, _autostart, _identities):
+            if self.last_action_msg[1] == "dim":
+                self.set_msg("", None)
+            self.refresh()
+
+        def on_backend_error(self, message):
+            self.set_msg(message, "err")
+            self.refresh()
+
+        def on_disconnect(self):
+            self.refresh()
+
+        def set_msg(self, text, cls=None):
+            self.last_action_msg = (text, cls)
+            self.msg.set_text(text)
+            ctx = self.msg.get_style_context()
+            for c in ("ok", "err", "dim"):
+                ctx.remove_class(c)
+            if cls:
+                ctx.add_class(cls)
+            self.msg.set_visible(bool(text))
+            self.dump_geometry()
+
+        def _set_label_class(self, lab, cls):
+            ctx = lab.get_style_context()
+            for c in ("ok", "err", "dim"):
+                ctx.remove_class(c)
+            if cls:
+                ctx.add_class(cls)
+
+        def refresh(self):
+            online = self.client.connected and self.client.status is not None
+            st = self.client.status or {}
+            state = st.get("state") or "offline"
+            reconnects = int(st.get("reconnects") or 0)
+            active_name = st.get("name") or ""
+            err_text = st.get("error") or ""
+
+            if not online:
+                self.status_line.set_text("App not running")
+                self._set_label_class(self.status_line, "err")
+                self.status_err.set_text(
+                    "Start %s to connect (%s)" % (unit_name(dev), abbreviate_path(socket_path))
+                )
+                self.status_err.show()
+                self.server_val.set_text("—")
+                self.domains_val.set_text("—")
+                self.target_val.set_text("—")
+                self.toggle_btn.set_label("Start")
+                self.toggle_btn.set_sensitive(False)
+                self.autostart_btn.set_sensitive(False)
+                self.add_key_btn.set_sensitive(False)
+                self.settings_btn.set_sensitive(False)
+                self.url_hint.set_text("")
+                self._refresh_keys([], online=False)
+                self.dump_geometry()
+                return
+
+            # Status line
+            text = state_label(state, reconnects)
+            if active_name:
+                text = "%s · %s" % (text, active_name)
+            self.status_line.set_text(text)
+            if state in ("connected", "connecting", "reconnecting"):
+                self._set_label_class(self.status_line, "ok")
+            elif state == "failed":
+                self._set_label_class(self.status_line, "err")
+            else:
+                self._set_label_class(self.status_line, None)
+
+            if err_text:
+                self.status_err.set_text(err_text)
+                self.status_err.show()
+            else:
+                self.status_err.set_text("")
+                self.status_err.hide()
+
+            # Server / Domains / Target
+            self.server_val.set_text(st.get("server") or "—")
+            domains = [d for d in (st.get("domains") or []) if d]
+            self.domains_val.set_text(", ".join(domains) if domains else "—")
+            self.target_val.set_text(st.get("target") or "Not set")
+
+            # Start / Stop button
+            running = state in ("connected", "connecting", "reconnecting")
+            self.toggle_btn.set_label("Stop" if running else "Start")
+            has_usable_key = bool(active_name) or any(
+                k.get("active") and k.get("state") == "ok" for k in self.client.identities
+            )
+            self.toggle_btn.set_sensitive(running or has_usable_key)
+
+            # Autostart toggle
+            self.autostart_btn.handler_block(self.autostart_handler)
+            self.autostart_btn.set_active(bool(self.client.autostart))
+            self.autostart_btn.set_label("On" if self.client.autostart else "Off")
+            self.autostart_btn.handler_unblock(self.autostart_handler)
+            self.autostart_btn.set_sensitive(True)
+
+            # Add key & Open settings
+            self.add_key_btn.set_sensitive(True)
+            has_url = bool(self.client.url)
+            self.settings_btn.set_sensitive(has_url)
+            self.url_hint.set_text(self.client.url.replace("http://", "").rstrip("/") if has_url else "")
+
+            # Keys list
+            self._refresh_keys(self.client.identities, online=True)
+            self.dump_geometry()
+
+        def _refresh_keys(self, identities, online=True):
+            sig = (online, json.dumps(identities, sort_keys=True))
+            if sig == self.keys_signature and self.key_list_box.get_children():
+                return
+            self.keys_signature = sig
+
+            for child in self.key_list_box.get_children():
+                self.key_list_box.remove(child)
+            for k in [k for k in self.ids if k.startswith(("key:", "use:"))]:
+                del self.ids[k]
+
+            if not online:
+                self.key_list_box.pack_start(
+                    self.label("Connect to the OkProxy service to view registered keys.", "dim", wrap=True),
+                    False, False, 6,
+                )
+                self.key_list_box.show_all()
+                return
+
+            if not identities:
+                self.key_list_box.pack_start(
+                    self.label("No key files registered yet. Click Add key file…", "dim", wrap=True),
+                    False, False, 6,
+                )
+                self.key_list_box.show_all()
+                return
+
+            for entry in identities:
+                key_id = str(entry.get("id") or "")
+                name = entry.get("name") or os.path.basename(entry.get("path") or "") or key_id or "(unnamed)"
+                path = entry.get("path") or ""
+                managed = bool(entry.get("managed", False))
+                active = bool(entry.get("active", False))
+                kstate = entry.get("state") or "ok"
+                kerr = entry.get("error") or ""
+                expires = entry.get("expires") or ""
+                server_state = entry.get("serverState") or "unchecked"
+
+                card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                card.get_style_context().add_class("key-row")
+                if active:
+                    card.get_style_context().add_class("active")
+                if key_id:
+                    self.name(card, "key:" + key_id)
+
+                # Line 1: name + Active badge or Use button
+                name_lab = self.label(name, "key-name", ellipsize=True)
+                top = Gtk.Box(spacing=6)
+                top.pack_start(name_lab, True, True, 0)
+                if active:
+                    badge = self.label("Active", "ok")
+                    top.pack_end(badge, False, False, 0)
+                else:
+                    use_btn = self.button("Use", "use:" + key_id, self.on_use_key, key_id, cls="small")
+                    use_btn.set_sensitive(online and bool(key_id))
+                    top.pack_end(use_btn, False, False, 0)
+                card.pack_start(top, False, False, 0)
+
+                # Line 2: path (or managed indicator)
+                if path:
+                    path_text = abbreviate_path(path) + ("  (managed)" if managed else "")
+                else:
+                    path_text = "Managed copy" if managed else "(no path)"
+                path_lab = self.label(path_text, "dim", ellipsize=True)
+                if path:
+                    path_lab.set_tooltip_text(path)
+                card.pack_start(path_lab, False, False, 0)
+
+                # Line 3: expiry + state (+ serverState only when accepted or refused)
+                meta_parts = []
+                exp_text, exp_warn = format_expiry(expires)
+                if exp_text:
+                    meta_parts.append(exp_text)
+                if kstate != "ok":
+                    meta_parts.append("State: %s" % kstate)
+                else:
+                    meta_parts.append("ok")
+                if server_state == "accepted":
+                    meta_parts.append("server accepted")
+                elif server_state == "refused":
+                    meta_parts.append("server refused")
+                meta_cls = "err" if (kstate != "ok" or server_state == "refused" or exp_warn) else "dim"
+                card.pack_start(self.label(" · ".join(meta_parts), meta_cls, wrap=True), False, False, 0)
+
+                if kerr:
+                    card.pack_start(self.label(kerr, "err", wrap=True), False, False, 0)
+
+                self.key_list_box.pack_start(card, False, False, 0)
+
+            self.key_list_box.show_all()
+
+        # --- user actions ------------------------------------------------------------------
+        def on_toggle_tunnel(self):
+            st = (self.client.status or {}).get("state") or "stopped"
+            cmd = "stop" if st in ("connected", "connecting", "reconnecting") else "start"
+            self.set_msg("Stopping tunnel …" if cmd == "stop" else "Starting tunnel …", "dim")
+            ok, err = self.client.send_cmd({"cmd": cmd})
+            if not ok:
+                self.set_msg(err, "err")
+
+        def on_autostart_toggled(self, btn):
+            wanted = btn.get_active()
+            btn.set_label("On" if wanted else "Off")
+            ok, err = self.client.send_cmd({"cmd": "autostart", "value": bool(wanted)})
+            if not ok:
+                self.set_msg(err, "err")
+                self.refresh()
+
+        def on_use_key(self, key_id):
+            self.set_msg("Switching key …", "dim")
+            ok, err = self.client.send_cmd({"cmd": "use-identity", "id": key_id})
+            if not ok:
+                self.set_msg(err, "err")
+
+        def on_add_key(self):
+            chooser = Gtk.FileChooserNative.new(
+                "Add OkProxy key file",
+                self,
+                Gtk.FileChooserAction.OPEN,
+                "Add",
+                "Cancel",
+            )
+            flt_ok = Gtk.FileFilter()
+            flt_ok.set_name("OkProxy key files (*.okproxy)")
+            flt_ok.add_pattern("*.okproxy")
+            chooser.add_filter(flt_ok)
+            flt_all = Gtk.FileFilter()
+            flt_all.set_name("All files")
+            flt_all.add_pattern("*")
+            chooser.add_filter(flt_all)
+
+            keys_dir = os.path.expanduser("~/.okproxy-keys")
+            if os.path.isdir(keys_dir):
+                chooser.set_current_folder(keys_dir)
+            else:
+                chooser.set_current_folder(os.path.expanduser("~"))
+
+            resp = chooser.run()
+            filename = chooser.get_filename() if resp == Gtk.ResponseType.ACCEPT else None
+            chooser.destroy()
+            if not filename:
+                return
+            self.add_key_path(filename)
+
+        def add_key_path(self, path):
+            self.set_msg("Adding key file …", "dim")
+            ok, err = self.client.send_cmd({"cmd": "add-identity", "path": path})
+            if not ok:
+                self.set_msg(err, "err")
+
+        def on_open_settings(self):
+            url = self.client.url
+            if not url:
+                self.set_msg("Settings URL is not available.", "err")
+                return
+            try:
+                Gio.Subprocess.new(["xdg-open", url], Gio.SubprocessFlags.NONE)
+            except GLib.Error as e:
+                self.set_msg("Could not open browser: %s" % e.message, "err")
+                return
+            self.destroy()
+
+        def on_key(self, _w, ev):
+            if ev.keyval == 0xFF1B:  # Escape
+                self.destroy()
+                return True
+            return False
+
+        def on_destroy(self, *_args):
+            self.client.close()
+            Gtk.main_quit()
+
+        # --- test hook ---------------------------------------------------------------------
+        def dump_geometry(self):
+            if self.geometry_file and not getattr(self, "dump_id", 0):
+                self.dump_id = GLib.timeout_add(120, self.write_geometry)
+            return False
+
+        def write_geometry(self):
+            self.dump_id = 0
+            if not self.get_mapped():
+                return False
+            out = {
+                "seq": getattr(self, "dump_seq", 0) + 1,
+                "app_id": my_app_id,
+                "window": [0, 0, self.get_allocated_width(), self.get_allocated_height()],
+                "connected": self.client.connected,
+                "url": self.client.url,
+                "widgets": {},
+            }
+            for n, w in list(self.ids.items()):
+                try:
+                    if not w.get_mapped():
+                        continue
+                    xy = w.translate_coordinates(self, 0, 0)
+                except Exception:
+                    continue
+                if not xy:
+                    continue
+                a = w.get_allocation()
+                d = {
+                    "rect": [xy[0], xy[1], a.width, a.height],
+                    "sensitive": w.is_sensitive(),
+                    "focused": w.is_focus(),
+                }
+                if isinstance(w, Gtk.Label):
+                    d["text"] = w.get_text()
+                elif isinstance(w, Gtk.Button) and w.get_label():
+                    d["text"] = w.get_label()
+                if isinstance(w, Gtk.ToggleButton):
+                    d["active"] = w.get_active()
+                out["widgets"][n] = d
+            self.dump_seq = out["seq"]
+            tmp = self.geometry_file + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(out, fh)
+            os.replace(tmp, self.geometry_file)
+            return False
+
+    win = Panel()
+    win.show()
+    Gtk.main()
+    return 0
+
+
+def parse_args(argv):
+    p = argparse.ArgumentParser(
+        prog="azero-okproxy",
+        description="OkProxy bar module (--bar) and GTK 3 panel for Azero OS.",
+    )
+    p.add_argument("--bar", action="store_true", help="run as a waybar JSON status module")
+    p.add_argument("--dev", action="store_true", help="connect to the development instance (okproxy-go-dev)")
+    p.add_argument("--socket", default="", help="override Unix menu socket path")
+    p.add_argument("--toggle", action="store_true", help="close the panel if already open (and close sibling Azero panels)")
+    return p.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    sock = args.socket or os.environ.get("OKPROXY_MENU_SOCKET") or default_socket_path(dev=args.dev)
+    if args.bar:
+        return bar_main(sock, dev=args.dev)
+    if args.toggle and sway_toggle_panels(app_id_for(args.dev)):
+        return 0
+    return run_panel(sock, dev=args.dev)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
