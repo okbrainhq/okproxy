@@ -165,6 +165,50 @@ def generate_real_keys(binary, keys_dir):
     return key1, key2
 
 
+def find_isolated_pids(runtime_dir, comm_name):
+    """Find PIDs whose /proc/<pid>/comm matches comm_name AND whose environ has XDG_RUNTIME_DIR=runtime_dir."""
+    needle = ("XDG_RUNTIME_DIR=" + runtime_dir).encode("utf-8")
+    found = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        try:
+            with open(f"/proc/{pid}/comm", "r", encoding="utf-8") as fh:
+                if fh.read().strip() != comm_name:
+                    continue
+            with open(f"/proc/{pid}/environ", "rb") as fh:
+                env_bytes = fh.read()
+            if needle in env_bytes.split(b"\x00"):
+                found.append(pid)
+        except OSError:
+            continue
+    return found
+
+
+def read_menu_status_once(sock_path, timeout=3.0):
+    """Connect to the menu socket, read the first status snapshot, and close."""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    s.connect(sock_path)
+    try:
+        buf = b""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+            while b"\n" in buf:
+                raw, buf = buf.split(b"\n", 1)
+                obj = json.loads(raw.decode("utf-8"))
+                if "status" in obj:
+                    return obj
+    finally:
+        s.close()
+    raise RuntimeError("did not receive status line from menu socket")
+
+
 def seed_real_app(sock_path, port, key1_path):
     """Register key1 over the menu socket and set a local target via the local web API."""
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -359,6 +403,10 @@ def main():
         print("Panel floating rect:", node0["rect"])
         assert node0["rect"]["x"] > 900, f"expected top-right placement, got rect={node0['rect']}"
         assert node0["rect"]["y"] == 30, f"expected y==30 directly under waybar, got rect={node0['rect']}"
+        target_widgets = [
+            v.get("text", "") for k, v in _g0.get("widgets", {}).items() if k.startswith("key-target:")
+        ]
+        assert any("3000" in t for t in target_widgets), f"expected per-key target in panel, got {target_widgets!r}"
         time.sleep(0.4)
         capture(sway_env, os.path.join(args.out, "01-stopped-panel.png"))
 
@@ -394,14 +442,92 @@ def main():
         def has_second_key():
             g = read_geom(geom_file)
             if not g:
-                return False
-            return any(k.startswith("use:") for k in g.get("widgets", {}))
+                return None
+            use_keys = [k for k in g.get("widgets", {}) if k.startswith("use:")]
+            return use_keys[0] if use_keys else None
 
-        wait_for(has_second_key, timeout=8.0, desc="second key added via file chooser")
+        use_widget = wait_for(has_second_key, timeout=8.0, desc="second key added via file chooser")
+        g_added = read_geom(geom_file) or {}
+        added_targets = [
+            v.get("text", "") for k, v in g_added.get("widgets", {}).items() if k.startswith("key-target:")
+        ]
+        assert any("3000" in t for t in added_targets) and any("not set" in t for t in added_targets), (
+            f"expected both configured and unset key targets, got {added_targets!r}"
+        )
         time.sleep(0.5)
         capture(sway_env, os.path.join(args.out, "03-key-added-connected.png"))
 
-        # Activate Stop (toggle-tunnel)
+        # Try clicking "Use" on the second key (which has no target) while connected:
+        # backend must refuse without dropping the tunnel, and panel must show message + Open settings.
+        activate_widget(sway_env, geom_file, use_widget)
+
+        def use_refused_with_settings_offer():
+            g = read_geom(geom_file) or {}
+            w = g.get("widgets", {})
+            msg_text = w.get("msg", {}).get("text", "")
+            offer = w.get("msg-open-settings")
+            if "local target" in msg_text.lower() and offer and offer.get("sensitive"):
+                return g
+            return None
+
+        g_refused = wait_for(
+            use_refused_with_settings_offer,
+            timeout=6.0,
+            desc="Use refusal message with Open settings offer",
+        )
+        assert g_refused["widgets"]["toggle-tunnel"]["text"] == "Stop", (
+            f"tunnel should remain running after refused Use, got {g_refused['widgets']['toggle-tunnel']}"
+        )
+        assert "Connected" in g_refused["widgets"]["status-line"]["text"], (
+            f"status-line should remain Connected, got {g_refused['widgets']['status-line']}"
+        )
+        time.sleep(0.4)
+        capture(sway_env, os.path.join(args.out, "04-use-refused-open-settings.png"))
+
+        # Verify restarting waybar and reloading headless sway leaves the tunnel connected.
+        before_snap = read_menu_status_once(sock_path)
+        assert before_snap["status"]["state"] == "connected", f"expected connected before reload: {before_snap}"
+        since_before = before_snap["status"].get("since")
+        waybar_before = wait_for(
+            lambda: find_isolated_pids(runtime, "waybar"),
+            timeout=5.0,
+            desc="isolated waybar PID before restart",
+        )
+        for pid in waybar_before:
+            os.kill(pid, 15)  # SIGTERM only isolated waybar
+        wait_for(
+            lambda: not any(p in find_isolated_pids(runtime, "waybar") for p in waybar_before),
+            timeout=5.0,
+            desc="isolated waybar exited",
+        )
+        subprocess.run(["swaymsg", "reload"], env=sway_env, check=True, stdout=subprocess.DEVNULL)
+        waybar_after = wait_for(
+            lambda: [p for p in find_isolated_pids(runtime, "waybar") if p not in waybar_before],
+            timeout=10.0,
+            desc="isolated waybar restarted after sway reload",
+        )
+        wait_for(
+            lambda: (sway_json(sway_env, "-t", "get_workspaces") or [{}])[0].get("rect", {}).get("y") == 30,
+            timeout=10.0,
+            desc="restarted waybar reserving 30px top bar",
+        )
+        time.sleep(0.8)  # let custom/okproxy --bar reconnect and render connected icon
+        after_snap = read_menu_status_once(sock_path)
+        assert after_snap["status"]["state"] == "connected", f"tunnel dropped after reload: {after_snap}"
+        assert after_snap["status"].get("since") == since_before, (
+            f"tunnel reconnected across reload: before={since_before!r} after={after_snap['status'].get('since')!r}"
+        )
+        assert int(after_snap["status"].get("reconnects") or 0) == 0, f"unexpected reconnects: {after_snap}"
+        print(f"Tunnel stayed connected across waybar restart ({waybar_before} -> {waybar_after}) and sway reload!")
+
+        # Re-focus panel if sway reload moved focus, then activate Stop (toggle-tunnel)
+        subprocess.run(
+            ["swaymsg", '[app_id="^azero-okproxy$"] focus'],
+            env=sway_env,
+            check=False,
+            stdout=subprocess.DEVNULL,
+        )
+        time.sleep(0.25)
         activate_widget(sway_env, geom_file, "toggle-tunnel")
         wait_for(
             lambda: (read_geom(geom_file) or {}).get("widgets", {}).get("toggle-tunnel", {}).get("text") == "Start",
@@ -409,7 +535,7 @@ def main():
             desc="tunnel stopped (Start button)",
         )
         time.sleep(0.5)
-        capture(sway_env, os.path.join(args.out, "04-stopped-after.png"))
+        capture(sway_env, os.path.join(args.out, "05-stopped-after.png"))
 
         # Verify --toggle closes the open panel
         subprocess.run(

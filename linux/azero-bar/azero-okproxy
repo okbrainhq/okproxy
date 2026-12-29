@@ -57,6 +57,7 @@ window, .panel { background: #2b2b2b; color: #d8d8d8; font-family: "JetBrainsMon
 .key-row { background: #333333; border: 1px solid #232323; border-radius: 2px; padding: 6px 8px; }
 .key-row.active { border-left: 3px solid #f2a33a; }
 .key-name { color: #f2f2f2; font-weight: 600; }
+.banner { background: #362928; border: 1px solid #6b3832; border-radius: 2px; padding: 6px 8px; }
 button { background: #3a3a3a; background-image: none; color: #e6e6e6; border: 1px solid #181818;
          border-radius: 2px; box-shadow: none; text-shadow: none; padding: 3px 10px; min-height: 18px; }
 button:hover { background: #474747; }
@@ -89,6 +90,24 @@ def abbreviate_path(path):
     if home and home != "/" and (path == home or path.startswith(home + "/")):
         return "~" + path[len(home):]
     return path
+
+
+def format_key_target(target):
+    """Return (display_text, is_set) for a registered key's local target."""
+    t = (target or "").strip()
+    if t:
+        return "Target: %s" % t, True
+    return "Target: not set", False
+
+
+def error_needs_settings(message, pending_use_no_target=False):
+    """Return True when a backend error is about a missing local target or directs to settings."""
+    low = (message or "").lower()
+    if "open settings" in low or "local target" in low:
+        return True
+    if pending_use_no_target and "target" in low:
+        return True
+    return False
 
 
 def parse_rfc3339(ts):
@@ -530,7 +549,8 @@ def run_panel(socket_path, dev=False):
             self.place_tries = 0
             self.updating_autostart = False
             self.keys_signature = None
-            self.last_action_msg = ("", None)
+            self.last_action_msg = ("", None, False)
+            self.pending_use_no_target = False
 
             self.geometry_file = os.environ.get("AZERO_OKPROXY_GEOMETRY")
             tdir = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/nonexistent"), "azero-test")
@@ -603,9 +623,15 @@ def run_panel(socket_path, dev=False):
             )
 
             # Feedback / error banner
+            self.msg_box = self.name(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6), "msg-box")
+            self.msg_box.set_no_show_all(True)
             self.msg = self.label("", None, "msg", wrap=True)
-            self.msg.set_no_show_all(True)
-            box.pack_start(self.msg, False, False, 0)
+            self.msg_box.pack_start(self.msg, False, False, 0)
+            self.msg_action_btn = self.button("Open settings", "msg-open-settings", self.on_open_settings, cls="small")
+            self.msg_action_row = self.row("<->", self.msg_action_btn)
+            self.msg_action_row.set_no_show_all(True)
+            self.msg_box.pack_start(self.msg_action_row, False, False, 0)
+            box.pack_start(self.msg_box, False, False, 0)
 
             # Tunnel status section
             box.pack_start(self.sep(), False, False, 0)
@@ -654,8 +680,8 @@ def run_panel(socket_path, dev=False):
             self.key_list_box.set_margin_end(4)
             sw = self.name(Gtk.ScrolledWindow(), "key-list")
             sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-            sw.set_min_content_height(84)
-            sw.set_max_content_height(240)
+            sw.set_min_content_height(96)
+            sw.set_max_content_height(260)
             sw.set_propagate_natural_height(True)
             sw.add(self.key_list_box)
             box.pack_start(sw, False, False, 0)
@@ -693,26 +719,43 @@ def run_panel(socket_path, dev=False):
             self.refresh()
 
         def on_state(self, _status, _autostart, _identities):
+            self.pending_use_no_target = False
             if self.last_action_msg[1] == "dim":
                 self.set_msg("", None)
             self.refresh()
 
         def on_backend_error(self, message):
-            self.set_msg(message, "err")
+            offer_settings = error_needs_settings(
+                message, pending_use_no_target=self.pending_use_no_target
+            )
+            self.pending_use_no_target = False
+            self.set_msg(message, "err", offer_settings=offer_settings)
             self.refresh()
 
         def on_disconnect(self):
+            self.pending_use_no_target = False
             self.refresh()
 
-        def set_msg(self, text, cls=None):
-            self.last_action_msg = (text, cls)
+        def set_msg(self, text, cls=None, offer_settings=False):
+            self.last_action_msg = (text, cls, bool(offer_settings))
             self.msg.set_text(text)
             ctx = self.msg.get_style_context()
             for c in ("ok", "err", "dim"):
                 ctx.remove_class(c)
             if cls:
                 ctx.add_class(cls)
-            self.msg.set_visible(bool(text))
+            bctx = self.msg_box.get_style_context()
+            if text and cls == "err":
+                bctx.add_class("banner")
+            else:
+                bctx.remove_class("banner")
+            show_banner = bool(text)
+            show_action = show_banner and bool(offer_settings)
+            self.msg.set_visible(show_banner)
+            self.msg_action_btn.set_sensitive(bool(self.client.url))
+            self.msg_action_btn.set_visible(show_action)
+            self.msg_action_row.set_visible(show_action)
+            self.msg_box.set_visible(show_banner)
             self.dump_geometry()
 
         def _set_label_class(self, lab, cls):
@@ -745,6 +788,7 @@ def run_panel(socket_path, dev=False):
                 self.autostart_btn.set_sensitive(False)
                 self.add_key_btn.set_sensitive(False)
                 self.settings_btn.set_sensitive(False)
+                self.msg_action_btn.set_sensitive(False)
                 self.url_hint.set_text("")
                 self._refresh_keys([], online=False)
                 self.dump_geometry()
@@ -794,6 +838,7 @@ def run_panel(socket_path, dev=False):
             self.add_key_btn.set_sensitive(True)
             has_url = bool(self.client.url)
             self.settings_btn.set_sensitive(has_url)
+            self.msg_action_btn.set_sensitive(has_url)
             self.url_hint.set_text(self.client.url.replace("http://", "").rstrip("/") if has_url else "")
 
             # Keys list
@@ -808,7 +853,7 @@ def run_panel(socket_path, dev=False):
 
             for child in self.key_list_box.get_children():
                 self.key_list_box.remove(child)
-            for k in [k for k in self.ids if k.startswith(("key:", "use:"))]:
+            for k in [k for k in self.ids if k.startswith(("key:", "key-target:", "use:"))]:
                 del self.ids[k]
 
             if not online:
@@ -836,6 +881,7 @@ def run_panel(socket_path, dev=False):
                 kstate = entry.get("state") or "ok"
                 kerr = entry.get("error") or ""
                 expires = entry.get("expires") or ""
+                key_target = entry.get("target") or ""
                 server_state = entry.get("serverState") or "unchecked"
 
                 card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
@@ -868,7 +914,17 @@ def run_panel(socket_path, dev=False):
                     path_lab.set_tooltip_text(path)
                 card.pack_start(path_lab, False, False, 0)
 
-                # Line 3: expiry + state (+ serverState only when accepted or refused)
+                # Line 3: per-key local target
+                target_text, target_set = format_key_target(key_target)
+                target_lab = self.label(
+                    target_text,
+                    None if target_set else "dim",
+                    ("key-target:" + key_id) if key_id else None,
+                    ellipsize=True,
+                )
+                card.pack_start(target_lab, False, False, 0)
+
+                # Line 4: expiry + state (+ serverState only when accepted or refused)
                 meta_parts = []
                 exp_text, exp_warn = format_expiry(expires)
                 if exp_text:
@@ -909,9 +965,12 @@ def run_panel(socket_path, dev=False):
                 self.refresh()
 
         def on_use_key(self, key_id):
+            entry = next((k for k in self.client.identities if str(k.get("id") or "") == key_id), None)
+            self.pending_use_no_target = bool(entry is not None and not (entry.get("target") or "").strip())
             self.set_msg("Switching key …", "dim")
             ok, err = self.client.send_cmd({"cmd": "use-identity", "id": key_id})
             if not ok:
+                self.pending_use_no_target = False
                 self.set_msg(err, "err")
 
         def on_add_key(self):

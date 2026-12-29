@@ -69,6 +69,7 @@ class FakeMenuServer:
                 "error": "",
                 "name": "app1",
                 "server": "t.example.com:9443",
+                "target": "localhost:3000",
                 "domains": ["app1.example.com"],
                 "expires": "2027-12-28T00:00:00Z",
                 "serial": "0123456789abcdef0123456789abcdef",
@@ -221,6 +222,7 @@ class FakeMenuServer:
                     "error": "",
                     "name": os.path.splitext(os.path.basename(path))[0],
                     "server": "t2.example.com:9443",
+                    "target": "",
                     "domains": ["app2.example.com"],
                     "expires": "2028-01-01T00:00:00Z",
                     "serial": "fedcba9876543210fedcba9876543210",
@@ -231,6 +233,7 @@ class FakeMenuServer:
             self.broadcast_state()
         elif cmd == "use-identity":
             target_id = msg.get("id")
+            new_target = (msg.get("target") or "").strip()
             found = None
             for e in self.identities:
                 if e["id"] == target_id:
@@ -239,10 +242,23 @@ class FakeMenuServer:
             if not found:
                 self._send(conn, {"error": "unknown key id"})
                 return
+            eff_target = new_target or (found.get("target") or "").strip()
+            if self.status.get("state") in ("connected", "connecting", "reconnecting") and not eff_target:
+                self._send(
+                    conn,
+                    {
+                        "error": "Set the local target for %s first: open settings and choose Use there."
+                        % (found.get("name") or target_id)
+                    },
+                )
+                return
+            if new_target:
+                found["target"] = new_target
             for e in self.identities:
                 e["active"] = e["id"] == target_id
             self.status["name"] = found["name"]
             self.status["server"] = found["server"]
+            self.status["target"] = eff_target
             self.status["domains"] = found["domains"]
             self.broadcast_state()
         else:
@@ -365,6 +381,20 @@ class BarFormattingTests(unittest.TestCase):
         self.assertEqual(MOD.parse_menu_line("[1,2]")[0], "invalid")
         self.assertEqual(MOD.parse_menu_line('{"foo":1}')[0], "unknown")
 
+    def test_key_target_formatting_and_settings_offer(self):
+        self.assertEqual(MOD.format_key_target("127.0.0.1:3000"), ("Target: 127.0.0.1:3000", True))
+        self.assertEqual(MOD.format_key_target("  localhost:8080  "), ("Target: localhost:8080", True))
+        self.assertEqual(MOD.format_key_target(""), ("Target: not set", False))
+        self.assertEqual(MOD.format_key_target(None), ("Target: not set", False))
+
+        self.assertTrue(
+            MOD.error_needs_settings("Set the local target for beta first: open settings and choose Use there.")
+        )
+        self.assertTrue(MOD.error_needs_settings("Set the local target first."))
+        self.assertTrue(MOD.error_needs_settings("missing target", pending_use_no_target=True))
+        self.assertFalse(MOD.error_needs_settings("chmod 600 /home/me/beta.okproxy"))
+        self.assertFalse(MOD.error_needs_settings("Cannot switch to this key: File not found"))
+
 
 class ProtocolAndReconnectTests(unittest.TestCase):
     def setUp(self):
@@ -418,7 +448,14 @@ class ProtocolAndReconnectTests(unittest.TestCase):
             return False
 
         def step3():
+            # While connected, switching to a key without a target is refused without stopping.
             ok, err = client.send_cmd({"cmd": "use-identity", "id": "id-2"})
+            self.assertTrue(ok, err)
+            return False
+
+        def step4():
+            # Passing target in use-identity succeeds and updates the key's target.
+            ok, err = client.send_cmd({"cmd": "use-identity", "id": "id-2", "target": "127.0.0.1:4000"})
             self.assertTrue(ok, err)
             return False
 
@@ -429,7 +466,8 @@ class ProtocolAndReconnectTests(unittest.TestCase):
         GLib.timeout_add(120, step1)
         GLib.timeout_add(240, step2)
         GLib.timeout_add(360, step3)
-        GLib.timeout_add(520, finish)
+        GLib.timeout_add(480, step4)
+        GLib.timeout_add(640, finish)
         loop.run()
         client.close()
 
@@ -437,8 +475,15 @@ class ProtocolAndReconnectTests(unittest.TestCase):
         self.assertIn(("state", "stopped", False, 1, "app1"), events)
         self.assertIn(("state", "connected", False, 1, "app1"), events)
         self.assertIn(("state", "connected", True, 2, "app1"), events)
+        self.assertIn(
+            ("error", "Set the local target for app2 first: open settings and choose Use there."),
+            events,
+        )
         self.assertIn(("state", "connected", True, 2, "app2"), events)
         self.assertIn(("error", "chmod 600 /tmp/world.bad"), events)
+        self.assertEqual(client.status.get("target"), "127.0.0.1:4000")
+        id2 = next(k for k in client.identities if k["id"] == "id-2")
+        self.assertEqual(id2.get("target"), "127.0.0.1:4000")
 
     def test_bar_subprocess_states_and_reconnect(self):
         # Start --bar before server exists -> should report offline first.
