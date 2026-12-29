@@ -161,55 +161,86 @@ func TestIdentityPathRules(t *testing.T) {
 	}
 }
 
-func TestMigrationFromExistingStateDir(t *testing.T) {
+func TestLegacyIdentityDiscoveredNotMigratedAndMissingBindingRefused(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
 	dir := t.TempDir()
 	k := pkitest.New(t)
 	k.ServerAddr = "edge.example.com:9443"
-	idBytes := file(t, k, k.Client("legacy-laptop", "a.example.com", "b.example.com"))
-	idPath := writeKeyFile(t, filepath.Join(dir, "identity.okproxy"), idBytes, 0o600)
+	idAData := file(t, k, k.Client("legacy-laptop", "a.example.com", "b.example.com"))
+	idBData := file(t, k, k.Client("other-client", "c.example.com"))
+	idPath := writeKeyFile(t, filepath.Join(dir, "identity.okproxy"), idAData, 0o600)
 
-	// Write an old-format settings.json with no identities field.
-	oldSettings := `{"server":"custom.example.com:9443","target":"localhost:4100","domains":["a.example.com"],"preserveHost":true,"multipath":true,"parallelSockets":2,"targetTimeoutMs":15000,"targetKeepaliveMs":60000,"autostart":true}`
+	// Old-build settings.json with top-level target and autostart, plus identity.okproxy.
+	oldSettings := `{"server":"custom.example.com:9443","target":"localhost:1111","domains":["a.example.com"],"preserveHost":true,"multipath":true,"parallelSockets":2,"targetTimeoutMs":15000,"targetKeepaliveMs":60000,"autostart":true}`
 	must(t, os.WriteFile(filepath.Join(dir, "settings.json"), []byte(oldSettings), 0o600))
 
-	a, _ := open(t, dir)
+	a, f := open(t, dir)
 	st := a.state()
-	if len(st.Identities) != 1 {
-		t.Fatalf("expected 1 migrated identity, got %+v", st.Identities)
+	// B3: identity.okproxy is NOT auto-migrated and top-level target is NOT carried over.
+	if len(st.Identities) != 0 {
+		t.Fatalf("legacy identity.okproxy must not be auto-migrated, got %+v", st.Identities)
 	}
-	entry := st.Identities[0]
-	if entry.ID != legacyManagedID || entry.Path != idPath || !entry.Managed || !entry.Active ||
-		entry.State != keyStateOK || entry.Name != "legacy-laptop" || entry.Target != "localhost:4100" || entry.ServerState != serverStateUnchecked {
-		t.Fatalf("bad migrated entry: %+v", entry)
+	if st.Settings.Target != "" || st.Settings.Server != "" || len(st.Settings.Domains) != 0 || st.Autostart {
+		t.Fatalf("legacy routing/autostart must not carry over: target=%q server=%q domains=%v autostart=%v", st.Settings.Target, st.Settings.Server, st.Settings.Domains, st.Autostart)
 	}
-	if st.Settings.Server != "custom.example.com:9443" || st.Settings.Target != "localhost:4100" ||
-		!slices.Equal(st.Settings.Domains, []string{"a.example.com"}) || !st.Settings.Multipath || !st.Autostart {
-		t.Fatalf("settings not preserved: %+v", st.Settings)
-	}
-
-	// Adding a second key by path must not steal the migrated settings or active state.
-	secondPath := writeKeyFile(t, filepath.Join(t.TempDir(), "second.okproxy"), file(t, k, k.Client("second", "c.example.com")), 0o600)
-	must(t, a.addIdentity(secondPath))
-	st = a.state()
-	if len(st.Identities) != 2 || !st.Identities[0].Active || st.Identities[1].Active {
-		t.Fatalf("active changed unexpectedly: %+v", st.Identities)
-	}
-	// Switching to second key while stopped stays allowed even without a target,
-	// giving blank per-key target/server/domains while global settings remain.
-	must(t, a.useIdentity(st.Identities[1].ID, ""))
-	st = a.state()
-	if st.Settings.Target != "" || st.Settings.Server != "" || len(st.Settings.Domains) != 0 ||
-		!st.Settings.Multipath || !st.Settings.PreserveHost || st.Settings.ParallelSockets != 2 {
-		t.Fatalf("per-key/global split wrong: %+v", st.Settings)
+	// Must not autostart by itself.
+	a.autostart()
+	if f.count() != 0 {
+		t.Fatalf("legacy identity auto-started unexpectedly: count=%d", f.count())
 	}
 
-	// Reopening from disk preserves migration, both keys, and per-key settings.
-	b, _ := open(t, dir)
-	must(t, b.useIdentity(legacyManagedID, ""))
-	st = b.state()
-	if st.Settings.Server != "custom.example.com:9443" || st.Settings.Target != "localhost:4100" ||
-		!slices.Equal(st.Settings.Domains, []string{"a.example.com"}) {
-		t.Fatalf("migrated per-key settings lost on reopen: %+v", st.Settings)
+	// Older identity.okproxy in the state directory is listed under found key files for one-click Add.
+	found := a.discoverIdentities()
+	if len(found) != 1 || found[0].Path != idPath || found[0].Name != "legacy-laptop" || found[0].State != keyStateOK {
+		t.Fatalf("expected state-dir identity.okproxy in found list, got %+v", found)
+	}
+
+	// One-click Add registers it by path with empty target (user must set target) and records clientName+CA.
+	must(t, a.addIdentity(idPath))
+	st = a.state()
+	if len(st.Identities) != 1 || st.Identities[0].Managed || !st.Identities[0].Active || st.Identities[0].Target != "" || st.Settings.Target != "" {
+		t.Fatalf("unexpected state after adding legacy identity.okproxy: %+v settings=%+v", st.Identities, st.Settings)
+	}
+	if !st.Settings.Multipath || !st.Settings.PreserveHost || st.Settings.ParallelSockets != 2 {
+		t.Fatalf("global settings lost: %+v", st.Settings)
+	}
+	// Once added, it is no longer listed in found.
+	if rem := a.discoverIdentities(); len(rem) != 0 {
+		t.Fatalf("registered identity.okproxy still in found: %+v", rem)
+	}
+	// User explicitly sets target and starts; swapping the file to another client is refused.
+	idKey := st.Identities[0].ID
+	must(t, a.updateSettings([]byte(`{"identityId":"`+idKey+`","target":"localhost:4100"}`)))
+	must(t, a.start())
+	must(t, a.stop())
+	writeKeyFile(t, idPath, idBData, 0o600)
+	if err := a.start(); err == nil || !strings.Contains(err.Error(), `"other-client"`) {
+		t.Fatalf("swapped client at legacy path should be refused: %v", err)
+	}
+
+	// B3 recheck: a registration in settings.json missing clientName/CA MUST be
+	// refused from routing even when the file on disk is valid and a target is set.
+	dirNoBind := t.TempDir()
+	keyA := writeKeyFile(t, filepath.Join(t.TempDir(), "a.okproxy"), idAData, 0o600)
+	unpinned := fmt.Sprintf(`{"activeIdentity":"u1","identities":[{"id":"u1","path":%q,"managed":false,"target":"localhost:1111"}]}`, keyA)
+	must(t, os.WriteFile(filepath.Join(dirNoBind, "settings.json"), []byte(unpinned), 0o600))
+	b, fb := open(t, dirNoBind)
+	bst := b.state()
+	if len(bst.Identities) != 1 || bst.Identities[0].State != keyStateInvalid || !strings.Contains(bst.Identities[0].Error, "missing its recorded client name or certificate authority") {
+		t.Fatalf("B3 regression: unpinned registration should be invalid: %+v", bst.Identities)
+	}
+	if _, _, _, _, err := b.config(); err == nil {
+		t.Fatal("B3 regression: config() allowed routing without recorded clientName/CA")
+	}
+	if err := b.start(); err == nil {
+		t.Fatal("B3 regression: start() allowed routing without recorded clientName/CA")
+	}
+	if err := b.useIdentity("u1", ""); err == nil {
+		t.Fatal("B3 regression: useIdentity() allowed switching to unpinned registration")
+	}
+	if fb.count() != 0 {
+		t.Fatalf("unpinned registration started a tunnel: count=%d", fb.count())
 	}
 }
 
@@ -753,33 +784,89 @@ func TestM1CopiedStateDirNeverModifiesOriginal(t *testing.T) {
 	}
 
 	// Legacy 47423f1 settings.json with absolute path pointing at dir1/identities/...
-	// must rebase cleanly into dir3 and never touch dir1!
+	// plus recorded clientName/CA must rebase cleanly into dir3 and never touch dir1!
 	dir3 := t.TempDir()
 	copyFile(origKeyPath, filepath.Join(dir3, "identities", filepath.Base(origKeyPath)))
-	legacyJSON := fmt.Sprintf(`{"activeIdentity":"old1","identities":[{"id":"old1","path":%q,"managed":true}]}`, origKeyPath)
+	parsedOrig, err := pki.ParseIdentity(origData)
+	must(t, err)
+	caPQ, caClassic := caFingerprints(parsedOrig)
+	legacyJSON := fmt.Sprintf(`{"activeIdentity":"old1","identities":[{"id":"old1","path":%q,"managed":true,"clientName":"alice","caPq":%q,"caClassic":%q}]}`, origKeyPath, caPQ, caClassic)
 	writeKeyFile(t, filepath.Join(dir3, "settings.json"), []byte(legacyJSON), 0o600)
 	a3, _ := open(t, dir3)
 	if e3 := a3.state().Identities[0]; e3.State != keyStateOK || filepath.Dir(e3.Path) != filepath.Join(dir3, "identities") {
 		t.Fatalf("M1 rebase failed: %+v", e3)
 	}
-	_, err = a3.importIdentity(renewedData)
+	view3, err := a3.importIdentity(renewedData)
 	must(t, err)
+	// Old rebased entry had no recorded contentSha256, so dir3's old copy is left untouched and reported.
+	if !strings.Contains(view3.Warning, filepath.Join(dir3, "identities", filepath.Base(origKeyPath))) {
+		t.Fatalf("expected leftover path warning when digest absent, got %+v", view3)
+	}
 	gotOrigAfter3, err := os.ReadFile(origKeyPath)
 	must(t, err)
 	if !bytes.Equal(gotOrigAfter3, origData) {
 		t.Fatal("M1 regression: rebased legacy state dir modified original dir1")
 	}
 
+	// M1 recheck: copied state dir whose identities/ is a symlink to dir1/identities
+	// MUST reject reads and NEVER delete files in dir1/identities on removeIdentity!
+	dirLink := t.TempDir()
+	copyFile(filepath.Join(dir1, "settings.json"), filepath.Join(dirLink, "settings.json"))
+	must(t, os.Symlink(filepath.Join(dir1, "identities"), filepath.Join(dirLink, "identities")))
+	aLink, _ := open(t, dirLink)
+	eLink := aLink.state().Identities[0]
+	if eLink.State != keyStateInsecure || !strings.Contains(eLink.Error, "symbolic link") {
+		t.Fatalf("M1 symlinked identities/ should be rejected on read: %+v", eLink)
+	}
+	if err := aLink.start(); err == nil {
+		t.Fatal("M1 symlinked identities/ allowed start()")
+	}
+	expectedLeftPath := filepath.Join(dirLink, "identities", filepath.Base(origKeyPath))
+	err = aLink.removeIdentity(eLink.ID)
+	if err == nil || !strings.Contains(err.Error(), expectedLeftPath) {
+		t.Fatalf("M1 regression: removeIdentity on symlinked identities/ must report left path %s, got: %v", expectedLeftPath, err)
+	}
+	if len(aLink.state().Identities) != 0 {
+		t.Fatalf("removeIdentity should still finish unregistering: %+v", aLink.state().Identities)
+	}
+	if !strings.Contains(aLink.state().Warning, expectedLeftPath) {
+		t.Fatalf("state warning missing left path %s: %q", expectedLeftPath, aLink.state().Warning)
+	}
+	gotOrigAfterLink, err := os.ReadFile(origKeyPath)
+	must(t, err)
+	if !bytes.Equal(gotOrigAfterLink, origData) {
+		t.Fatal("M1 regression: removeIdentity through symlinked identities/ deleted or altered original key in dir1")
+	}
+
+	// M1 recheck: internal relative symlink (dirRel/identities -> realdir) MUST also be rejected.
+	dirRel := t.TempDir()
+	copyFile(filepath.Join(dir1, "settings.json"), filepath.Join(dirRel, "settings.json"))
+	relReal := filepath.Join(dirRel, "realdir", filepath.Base(origKeyPath))
+	copyFile(origKeyPath, relReal)
+	must(t, os.Symlink("realdir", filepath.Join(dirRel, "identities")))
+	aRel, _ := open(t, dirRel)
+	if eRel := aRel.state().Identities[0]; eRel.State != keyStateInsecure {
+		t.Fatalf("internal relative symlink identities/ should be rejected on read: %+v", eRel)
+	}
+	if err := aRel.removeIdentity(origEntry.ID); err == nil || !strings.Contains(err.Error(), filepath.Join(dirRel, "identities", filepath.Base(origKeyPath))) {
+		t.Fatalf("removeIdentity on internal relative symlink should leave file and report path: %v", err)
+	}
+	if _, err := os.Stat(relReal); err != nil {
+		t.Fatalf("internal relative symlink target was deleted: %v", err)
+	}
+
 	// Ambiguous external path marked managed=true must be refused and never deleted!
 	dir4 := t.TempDir()
 	extPath := writeKeyFile(t, filepath.Join(t.TempDir(), "external.okproxy"), origData, 0o600)
-	ambigJSON := fmt.Sprintf(`{"activeIdentity":"amb1","identities":[{"id":"amb1","path":%q,"managed":true}]}`, extPath)
+	ambigJSON := fmt.Sprintf(`{"activeIdentity":"amb1","identities":[{"id":"amb1","path":%q,"managed":true,"clientName":"alice","caPq":%q,"caClassic":%q}]}`, extPath, caPQ, caClassic)
 	writeKeyFile(t, filepath.Join(dir4, "settings.json"), []byte(ambigJSON), 0o600)
 	a4, _ := open(t, dir4)
 	if e4 := a4.state().Identities[0]; e4.State != keyStateInvalid {
 		t.Fatalf("ambiguous external managed path should be invalid: %+v", e4)
 	}
-	must(t, a4.removeIdentity("amb1"))
+	if err := a4.removeIdentity("amb1"); err == nil || !strings.Contains(err.Error(), extPath) {
+		t.Fatalf("removing ambiguous external managed path should report untouched path %s: %v", extPath, err)
+	}
 	if _, err := os.Stat(extPath); err != nil {
 		t.Fatalf("ambiguous external path was deleted by removeIdentity: %v", err)
 	}
@@ -861,59 +948,133 @@ func TestM2ManagedRenewalChecksBeforeWriteAndPreservesOnSaveFail(t *testing.T) {
 	}
 }
 
-func TestM3RemoveManagedCopyFailureTrackedAndRetriable(t *testing.T) {
+func TestM3AndRecheckGuardedManagedDeletion(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("chmod 0500 does not prevent root from unlinking files")
 	}
 	k := pkitest.New(t)
 	k.ServerAddr = "edge.example.com:9443"
-	dir := t.TempDir()
+
+	// 1. M3 + New Blocker 1: 0500 unlink failure leaves file alone, finishes
+	// unregistering, reports exact path, does NOT record pendingDeletes, has no
+	// /api/identities/cleanup endpoint, and reopening after replacing the file
+	// with a new by-path key NEVER deletes the new key.
+	dir1 := t.TempDir()
 	s, _ := page(t)
 	s.app.logs.close()
-	s.app, _ = open(t, dir)
+	s.app, _ = open(t, dir1)
 
-	_, err := s.app.importIdentity(file(t, k, k.Client("alice", "a.example.com")))
+	aliceData := file(t, k, k.Client("alice", "a.example.com"))
+	bobData := file(t, k, k.Client("bob", "b.example.com"))
+	charlieData := file(t, k, k.Client("charlie", "c.example.com"))
+	_, err := s.app.importIdentity(aliceData)
 	must(t, err)
-	_, err = s.app.importIdentity(file(t, k, k.Client("bob", "b.example.com")))
+	_, err = s.app.importIdentity(bobData)
 	must(t, err)
 	st := s.app.state()
 	idB, pathB := st.Identities[1].ID, st.Identities[1].Path
 
-	identitiesDir := filepath.Join(dir, "identities")
+	identitiesDir := filepath.Join(dir1, "identities")
 	must(t, os.Chmod(identitiesDir, 0o500))
 	t.Cleanup(func() { _ = os.Chmod(identitiesDir, 0o700) })
 
-	// Removing bob while identities/ is read-only MUST return an error naming pathB
-	// and record pendingDeletes durably.
 	err = s.app.removeIdentity(idB)
 	if err == nil || !strings.Contains(err.Error(), pathB) {
-		t.Fatalf("M3 regression: removeIdentity did not report unlink failure with path: %v", err)
+		t.Fatalf("M3 regression: removeIdentity did not report left file path %s: %v", pathB, err)
 	}
 	if _, statErr := os.Stat(pathB); statErr != nil {
 		t.Fatalf("expected file to still exist while dir is 0500: %v", statErr)
 	}
 	after := s.app.state()
-	if len(after.Identities) != 1 || !slices.Equal(after.PendingDeletes, []string{pathB}) || !strings.Contains(after.Warning, pathB) {
-		t.Fatalf("M3 regression: pending delete not surfaced: identities=%d pending=%v warning=%q", len(after.Identities), after.PendingDeletes, after.Warning)
+	if len(after.Identities) != 1 || !strings.Contains(after.Warning, pathB) {
+		t.Fatalf("M3 regression: remove did not finish or warn with path: identities=%d warning=%q", len(after.Identities), after.Warning)
+	}
+	// settings.json must NOT contain pendingDeletes, and /api/identities/cleanup must be gone.
+	rawSettings, err := os.ReadFile(filepath.Join(dir1, "settings.json"))
+	must(t, err)
+	if strings.Contains(string(rawSettings), "pendingDeletes") {
+		t.Fatalf("pendingDeletes should be removed from settings.json: %s", rawSettings)
+	}
+	if w := call(s, "POST", "/api/identities/cleanup", `{}`, nil); w.Code != http.StatusNotFound {
+		t.Fatalf("/api/identities/cleanup should be removed (404), got %d", w.Code)
 	}
 
-	// Reopening while still 0500 preserves the pending deletion record!
-	reopened, _ := open(t, dir)
-	if !slices.Equal(reopened.state().PendingDeletes, []string{pathB}) {
-		t.Fatalf("pendingDeletes lost across restart: %+v", reopened.state().PendingDeletes)
-	}
-
-	// Restoring directory permissions allows HTTP cleanup retry to remove the file.
+	// Restore permissions, replace pathB with charlie, register pathB by path, and reopen:
+	// charlie MUST remain on disk (no startup pending-delete!).
 	must(t, os.Chmod(identitiesDir, 0o700))
-	w := call(s, "POST", "/api/identities/cleanup", `{}`, nil)
-	if w.Code != http.StatusOK {
-		t.Fatalf("cleanup endpoint failed: %d %s", w.Code, w.Body)
+	writeKeyFile(t, pathB, charlieData, 0o600)
+	must(t, s.app.addIdentity(pathB))
+	reopened, _ := open(t, dir1)
+	if got, rerr := os.ReadFile(pathB); rerr != nil || !bytes.Equal(got, charlieData) {
+		t.Fatalf("New blocker 1 regression: reopening deleted or altered later by-path key at %s: err=%v", pathB, rerr)
 	}
-	if _, statErr := os.Stat(pathB); !errors.Is(statErr, os.ErrNotExist) {
-		t.Fatalf("cleanup did not delete pending file: %v", statErr)
+	if rst := reopened.state(); len(rst.Identities) != 2 || rst.Identities[1].State != keyStateOK || rst.Identities[1].Name != "charlie" {
+		t.Fatalf("later by-path key not intact after reopen: %+v", rst.Identities)
 	}
-	if len(s.app.state().PendingDeletes) != 0 {
-		t.Fatalf("pendingDeletes not cleared: %+v", s.app.state().PendingDeletes)
+
+	// 2. New Blocker 2: renewal MUST NOT delete a different occupant at the old managed file.
+	dir2 := t.TempDir()
+	a2, _ := open(t, dir2)
+	_, err = a2.importIdentity(aliceData)
+	must(t, err)
+	oldPathA := a2.state().Identities[0].Path
+	// Replace alice's managed file on disk with bob.
+	writeKeyFile(t, oldPathA, bobData, 0o600)
+	// Re-import original alice (renewal).
+	view, err := a2.importIdentity(aliceData)
+	must(t, err)
+	// Renewal finished with a fresh managed file, bob's file at oldPathA is untouched,
+	// and BOTH view.Warning and state.Warning tell the user the exact path left behind.
+	newPathA := a2.state().Identities[0].Path
+	if newPathA == oldPathA || a2.state().Identities[0].State != keyStateOK {
+		t.Fatalf("renewal did not switch to a fresh managed copy: old=%s new=%s state=%+v", oldPathA, newPathA, a2.state().Identities[0])
+	}
+	if got, rerr := os.ReadFile(oldPathA); rerr != nil || !bytes.Equal(got, bobData) {
+		t.Fatalf("New blocker 2 regression: renewal deleted or altered different occupant at %s: err=%v", oldPathA, rerr)
+	}
+	if !strings.Contains(view.Warning, oldPathA) || !strings.Contains(a2.state().Warning, oldPathA) {
+		t.Fatalf("renewal did not report left path %s: view.Warning=%q state.Warning=%q", oldPathA, view.Warning, a2.state().Warning)
+	}
+
+	// 3. Removing a managed copy whose contents changed or that is referenced by another
+	// registration (via hardlink) or replaced by a symlink leaves it alone and reports exact path.
+	dir3 := t.TempDir()
+	a3, _ := open(t, dir3)
+	_, err = a3.importIdentity(aliceData)
+	must(t, err)
+	managedPath := a3.state().Identities[0].Path
+	managedID := a3.state().Identities[0].ID
+	// Add a hardlink to the same file as a separate by-path registration.
+	aliasPath := filepath.Join(t.TempDir(), "alias.okproxy")
+	must(t, os.Link(managedPath, aliasPath))
+	must(t, a3.addIdentity(aliasPath))
+	err = a3.removeIdentity(managedID)
+	if err == nil || !strings.Contains(err.Error(), managedPath) {
+		t.Fatalf("removing managed copy shared with another registration should leave it and report %s: %v", managedPath, err)
+	}
+	if got, rerr := os.ReadFile(managedPath); rerr != nil || !bytes.Equal(got, aliceData) {
+		t.Fatalf("shared managed copy was deleted: err=%v", rerr)
+	}
+
+	// Replace a managed copy with a symlink -> remove must leave both symlink and target untouched.
+	dir4 := t.TempDir()
+	a4, _ := open(t, dir4)
+	_, err = a4.importIdentity(aliceData)
+	must(t, err)
+	symManagedPath := a4.state().Identities[0].Path
+	symID := a4.state().Identities[0].ID
+	victim := writeKeyFile(t, filepath.Join(t.TempDir(), "victim.okproxy"), bobData, 0o600)
+	must(t, os.Remove(symManagedPath))
+	must(t, os.Symlink(victim, symManagedPath))
+	err = a4.removeIdentity(symID)
+	if err == nil || !strings.Contains(err.Error(), symManagedPath) {
+		t.Fatalf("removing symlinked managed file should leave it and report %s: %v", symManagedPath, err)
+	}
+	if _, lerr := os.Lstat(symManagedPath); lerr != nil {
+		t.Fatalf("symlink at managed path was removed: %v", lerr)
+	}
+	if got, rerr := os.ReadFile(victim); rerr != nil || !bytes.Equal(got, bobData) {
+		t.Fatalf("symlink target victim was affected: err=%v", rerr)
 	}
 }
 

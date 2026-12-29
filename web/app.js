@@ -11,10 +11,10 @@ import {
   keyTitle,
   list,
   logLine,
-  pendingDeletesText,
   settingsDraftConflict,
   setupStep,
   shortFingerprint,
+  syncSetupTargetDraft,
   toMs,
   toSeconds,
   useTargetPromptText,
@@ -75,22 +75,18 @@ function render() {
     inSetup = true;
   }
 
-  const pendingDeletes = state.pendingDeletes ?? [];
-  $("pending-deletes").hidden = pendingDeletes.length === 0;
-  put("pending-deletes-text", pendingDeletesText(pendingDeletes));
-  if (pendingDeletes.length === 0) put("pending-deletes-error", "");
-
-  const nonDeleteWarning = pendingDeletes.length > 0 && state.warning?.startsWith("Old imported private key copy")
-    ? ""
-    : state.warning;
-  const warning = [nonDeleteWarning, inSetup && state.identityError].filter(Boolean).join(" ");
+  const warning = [state.warning, inSetup && state.identityError].filter(Boolean).join(" ");
   $("warning").hidden = !warning;
   put("warning", warning);
   $("setup").hidden = !inSetup;
   $("hero").hidden = inSetup;
   $("settings-card").hidden = inSetup;
   $("identity-card").hidden = inSetup;
-  if (inSetup) renderSetup();
+  if (inSetup) {
+    renderSetup();
+  } else {
+    syncSetupTarget(activeIdentityEntry(state), state.settings.target);
+  }
   renderHero();
   renderLanes();
   renderSettings();
@@ -353,7 +349,11 @@ function buildKeyItem(entry, now) {
       renderClientKeys();
       return;
     }
-    const ok = await act(useBtn, () => post("/api/identities/use", { id: entry.id }), (error) => {
+    const ok = await act(useBtn, async () => {
+      const answer = await post("/api/identities/use", { id: entry.id });
+      dirty = false;
+      return answer;
+    }, (error) => {
       if (error) {
         keyErrors.set(entry.id, error);
         renderClientKeys();
@@ -362,7 +362,6 @@ function buildKeyItem(entry, now) {
     if (ok) {
       clearPendingUse();
       keyErrors.delete(entry.id);
-      dirty = false;
       renderSettings();
       renderClientKeys();
     }
@@ -397,7 +396,11 @@ function buildKeyItem(entry, now) {
         return;
       }
       pendingUseDraft = target;
-      const ok = await act(useConfirmBtn, () => post("/api/identities/use", { id: entry.id, target }), (error) => {
+      const ok = await act(useConfirmBtn, async () => {
+        const answer = await post("/api/identities/use", { id: entry.id, target });
+        dirty = false;
+        return answer;
+      }, (error) => {
         if (error) {
           pendingUseError = error;
           setFieldError(useInput, useErrEl, error);
@@ -407,7 +410,6 @@ function buildKeyItem(entry, now) {
       if (ok) {
         clearPendingUse();
         keyErrors.delete(entry.id);
-        dirty = false;
         renderSettings();
         renderClientKeys();
       }
@@ -435,12 +437,13 @@ function buildKeyItem(entry, now) {
       keyErrors.delete(entry.id);
       void refreshFound();
     } else {
-      // Unregister may have succeeded while deleting the managed copy failed;
-      // refresh state so the pending-delete banner and retry button appear.
+      // Unregister may have succeeded while the managed file was left untouched;
+      // refresh state and found list so the warning banner and keys list update.
       try {
         const fresh = await client.get("/api/state");
         if (fresh?.status) { state = fresh; render(); }
       } catch { /* ignore */ }
+      void refreshFound();
     }
   });
 
@@ -559,6 +562,19 @@ $("refresh-found").addEventListener("click", () => {
 let setupTargetIdentityId = "";
 let setupTargetDirty = false;
 
+function syncSetupTarget(active, settingsTarget) {
+  const target = $("setup-target");
+  const next = syncSetupTargetDraft(
+    { identityId: setupTargetIdentityId, dirty: setupTargetDirty, value: target.value },
+    active?.id ?? "",
+    settingsTarget ?? "",
+  );
+  setupTargetIdentityId = next.identityId;
+  setupTargetDirty = next.dirty;
+  if (target.value !== next.value) target.value = next.value;
+  if (next.reset) setFieldError(target, $("setup-target-error"), "");
+}
+
 function renderSetup() {
   const step = setupStep(state);
   const order = ["identity", "target", "start"];
@@ -573,11 +589,7 @@ function renderSetup() {
   const active = activeIdentityEntry(state);
   put("setup-identity", id ? `${id.name}, for ${list(id.domains)}` : "");
   put("setup-server", id ? `The tunnel goes to ${state.status.server}.` : "");
-  const target = $("setup-target");
-  if (!setupTargetDirty) {
-    setupTargetIdentityId = active?.id ?? "";
-    if (document.activeElement !== target && !target.value) target.value = state.settings.target;
-  }
+  syncSetupTarget(active, state.settings.target);
 }
 
 $("setup-target").addEventListener("input", () => {
@@ -592,15 +604,27 @@ $("setup-target-form").addEventListener("submit", async (event) => {
     input.focus();
     return;
   }
+  let conflictMsg = "";
   const ok = await act(
     event.submitter,
-    () => post("/api/settings", { target, identityId: setupTargetIdentityId }),
-    (error) => setFieldError(input, $("setup-target-error"), error),
+    async () => {
+      const answer = await post("/api/settings", { target, identityId: setupTargetIdentityId });
+      setupTargetDirty = false;
+      return answer;
+    },
+    (error, _field, status) => {
+      if (status === 409) conflictMsg = error;
+      setFieldError(input, $("setup-target-error"), error);
+    },
   );
-  if (ok) {
-    setupTargetDirty = false;
-    if (inSetup && setupStep(state) === "start") $("setup-start").focus();
+  if (conflictMsg) {
+    try {
+      const fresh = await client.get("/api/state");
+      if (fresh?.status) { state = fresh; render(); }
+    } catch { /* ignore */ }
+    setFieldError(input, $("setup-target-error"), conflictMsg);
   }
+  if (ok && inSetup && setupStep(state) === "start") $("setup-start").focus();
 });
 $("setup-start").addEventListener("click", (event) => act(event.currentTarget, () => post("/api/start"), (error) => put("setup-start-error", error)));
 
@@ -623,9 +647,6 @@ async function act(button, change, showError) {
   }
 }
 
-$("retry-deletes").addEventListener("click", (event) => {
-  void act(event.currentTarget, () => post("/api/identities/cleanup"), (error) => put("pending-deletes-error", error));
-});
 $("import-replacement").addEventListener("click", () => {
   $("card-drop").scrollIntoView({ behavior: "smooth", block: "nearest" });
   drops[1]?.input.focus();
@@ -679,13 +700,17 @@ function renderSettings() {
   put("settings-conflict", "");
   $("save").disabled = true;
   $("discard").disabled = true;
-  field("target").value = s.target;
-  field("server").value = s.server;
-  field("domains").value = s.domains.join("\n");
-  field("parallelSockets").value = s.parallelSockets;
+  const setVal = (input, val) => {
+    const str = String(val);
+    if (input.value !== str) input.value = str;
+  };
+  setVal(field("target"), s.target);
+  setVal(field("server"), s.server);
+  setVal(field("domains"), s.domains.join("\n"));
+  setVal(field("parallelSockets"), s.parallelSockets);
   field("preserveHost").checked = s.preserveHost;
   field("multipath").checked = s.multipath;
-  for (const name of TIMES) field(name).value = toSeconds(s[name]);
+  for (const name of TIMES) setVal(field(name), toSeconds(s[name]));
 }
 
 function clearSettingErrors() {
@@ -732,10 +757,12 @@ form.addEventListener("submit", async (event) => {
   }
   const wasRunning = state.running;
   let conflict = false;
-  dirty = false; // so that the answer fills the form; an error brings it back
-  const ok = await act($("save"), () => post("/api/settings", change), (error, name, status) => {
+  const ok = await act($("save"), async () => {
+    const answer = await post("/api/settings", change);
+    dirty = false;
+    return answer;
+  }, (error, name, status) => {
     if (error) {
-      dirty = true;
       conflict = status === 409;
       settingError(name, error);
     }
