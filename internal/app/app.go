@@ -1,6 +1,7 @@
 // Package app is the desktop app without its window: a loopback HTTP server
-// with the web UI, the settings, the identity and one supervised tunnel. The
-// menu bar app starts it as a child process and talks to it over a pipe.
+// with the web UI, the settings, the registered client keys and one supervised
+// tunnel. Menu bar apps talk to it over a pipe (--menu) or a Unix stream socket
+// (--menu-socket).
 package app
 
 import (
@@ -27,7 +28,7 @@ import (
 	"github.com/okbrainhq/okproxy/internal/pki"
 )
 
-// Options connect the app to the outside. Only MenuIn, MenuOut and Ready are optional.
+// Options connect the app to the outside. Only MenuIn, MenuOut, MenuSocket and Ready are optional.
 type Options struct {
 	Dir     string // state directory, created if missing
 	Port    int    // 0 picks a free one
@@ -43,9 +44,10 @@ type Options struct {
 
 	NewRunner func(client.Config, *slog.Logger) (Runner, error)
 
-	MenuIn  io.Reader // both nil without a menu bar app
-	MenuOut io.Writer
-	Ready   func(url string)
+	MenuIn     io.Reader // both nil without a menu pipe
+	MenuOut    io.Writer
+	MenuSocket string // Unix stream socket path; cannot be combined with MenuIn/MenuOut
+	Ready      func(url string)
 }
 
 func (o Options) name() string {
@@ -69,14 +71,21 @@ type App struct {
 
 	mu            sync.Mutex // guards the fields below, never held for long
 	settings      Settings
+	identities    []storedIdentity
+	activeID      string
 	identity      *pki.Identity
 	identityError string
+	cache         map[string]cachedIdentity
+	serverStates  map[string]serverVerdict
 	warning       string
 	saved         bool // settings.json exists
 }
 
 // Run serves until ctx ends or, with a menu pipe, until its input ends.
 func Run(ctx context.Context, o Options) error {
+	if (o.MenuIn != nil || o.MenuOut != nil) && strings.TrimSpace(o.MenuSocket) != "" {
+		return errors.New("--menu and --menu-socket cannot be combined")
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	if err := os.MkdirAll(o.Dir, 0o700); err != nil {
@@ -87,6 +96,17 @@ func Run(ctx context.Context, o Options) error {
 		return err
 	}
 	defer unlock()
+
+	var sockLn *net.UnixListener
+	if strings.TrimSpace(o.MenuSocket) != "" {
+		var closeSock func()
+		sockLn, closeSock, err = listenMenuSocket(o.MenuSocket)
+		if err != nil {
+			return err
+		}
+		defer closeSock()
+	}
+
 	a, err := newApp(o)
 	if err != nil {
 		return err
@@ -115,6 +135,10 @@ func Run(ctx context.Context, o Options) error {
 		go m.write(ctx, cancel, web.url())
 		go m.read(o.MenuIn, cancel)
 	}
+	var waitSock func()
+	if sockLn != nil {
+		waitSock = serveMenuSocket(ctx, a, sockLn, web.url())
+	}
 	a.autostart()
 
 	select {
@@ -124,6 +148,9 @@ func Run(ctx context.Context, o Options) error {
 	}
 	cancel()
 	server.Close()
+	if waitSock != nil {
+		waitSock()
+	}
 	a.op.Lock() // wait for a change in progress; later ones are refused
 	defer a.op.Unlock()
 	a.closed = true
@@ -133,24 +160,57 @@ func Run(ctx context.Context, o Options) error {
 }
 
 func newApp(o Options) (*App, error) {
-	a := &App{opts: o, launch: time.Now().UnixMilli()}
+	a := &App{
+		opts:         o,
+		launch:       time.Now().UnixMilli(),
+		cache:        map[string]cachedIdentity{},
+		serverStates: map[string]serverVerdict{},
+	}
 	var err error
 	if a.logs, err = openLogBook(filepath.Join(o.Dir, "logs", "okproxy.log"), a.hub.notify); err != nil {
 		return nil, err
 	}
 	a.log = a.logs.logger()
-	a.tunnel = &tunnel{newRunner: o.NewRunner, log: a.log, changed: a.hub.notify,
-		ended: client.Status{State: client.StateStopped, Since: time.Now()}}
-	a.settings, a.saved, a.warning = loadSettings(a.settingsPath(), o.NormalizeDomain)
+	a.tunnel = &tunnel{
+		newRunner: o.NewRunner,
+		log:       a.log,
+		changed:   a.hub.notify,
+		onStatus:  a.observeTunnelStatus,
+		ended:     client.Status{State: client.StateStopped, Since: time.Now()},
+	}
+
+	var hasIdentities bool
+	a.settings, a.activeID, a.identities, hasIdentities, a.saved, a.warning = loadStoredSettings(a.settingsPath(), o.NormalizeDomain)
 	if a.warning != "" {
 		a.log.Warn(a.warning)
 	}
-	switch id, err := o.LoadIdentity(a.identityPath()); {
-	case err == nil:
-		a.identity = id
-	case !errors.Is(err, fs.ErrNotExist):
-		a.identityError = "The saved identity cannot be used: " + err.Error()
-		a.log.Error("cannot load the identity", "error", err)
+	if !hasIdentities {
+		a.identities = []storedIdentity{}
+		// Migrate an existing identity.okproxy from an older version without losing it.
+		if _, statErr := os.Lstat(a.identityPath()); statErr == nil {
+			migrated := storedIdentity{
+				ID:      legacyManagedID,
+				Path:    a.identityPath(),
+				Managed: true,
+				Server:  a.settings.Server,
+				Target:  a.settings.Target,
+				Domains: slices.Clone(a.settings.Domains),
+			}
+			if migrated.Domains == nil {
+				migrated.Domains = []string{}
+			}
+			a.identities = []storedIdentity{migrated}
+			a.activeID = migrated.ID
+			if a.saved {
+				if err := saveStoredSettings(a.settingsPath(), a.settings, a.activeID, a.identities); err != nil {
+					a.log.Warn("cannot save migrated settings", "error", err)
+				}
+			}
+		}
+	}
+	a.probeAll(false)
+	if a.identityError != "" {
+		a.log.Error("cannot load the active identity", "error", a.identityError)
 	}
 	return a, nil
 }
@@ -166,26 +226,156 @@ type userError struct {
 
 func (e *userError) Error() string { return e.message }
 
-// config checks that the tunnel can start and returns its configuration.
-func (a *App) config() (client.Config, error) {
+func (a *App) observeTunnelStatus(identityID, serial string, st client.Status) {
+	var nextState string
+	switch {
+	case st.State == client.StateConnected:
+		nextState = serverStateAccepted
+	case isServerRefusedIdentity(st.Error):
+		nextState = serverStateRefused
+	default:
+		return
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	id, s := a.identity, a.settings
-	switch {
-	case id == nil:
-		return client.Config{}, &userError{"Import an identity file first.", "identity"}
-	case !id.NotAfter.After(time.Now()):
-		return client.Config{}, &userError{"The identity has expired. Import a new identity file.", "identity"}
-	case s.Target == "":
-		return client.Config{}, &userError{"Set the local target first.", "target"}
+	if slices.ContainsFunc(a.identities, func(item storedIdentity) bool { return item.ID == identityID }) {
+		a.serverStates[identityID] = serverVerdict{serial: serial, state: nextState}
+	}
+}
+
+// probeAll inspects every registered identity file once and returns the public entries.
+// File I/O runs without holding a.mu so concurrent readers never stall.
+func (a *App) probeAll(forceRead bool) []IdentityEntry {
+	a.mu.Lock()
+	items := cloneStoredIdentities(a.identities)
+	activeID := a.activeID
+	cacheSnap := make(map[string]cachedIdentity, len(a.cache))
+	for k, v := range a.cache {
+		cacheSnap[k] = v
+	}
+	verdicts := make(map[string]serverVerdict, len(a.serverStates))
+	for k, v := range a.serverStates {
+		verdicts[k] = v
+	}
+	a.mu.Unlock()
+
+	now := time.Now()
+	type probed struct {
+		stored storedIdentity
+		id     *pki.Identity
+		meta   fileMeta
+		state  string
+		errMsg string
+	}
+	results := make([]probed, len(items))
+	for i, item := range items {
+		var prev *cachedIdentity
+		if c, ok := cacheSnap[item.ID]; ok {
+			prev = &c
+		}
+		id, meta, st, errMsg := probeIdentityFile(item.Path, a.opts.ParseIdentity, prev, forceRead, now)
+		results[i] = probed{item, id, meta, st, errMsg}
+	}
+
+	entries := make([]IdentityEntry, 0, len(results))
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var activeIdentity *pki.Identity
+	var activeErr string
+	foundActive := false
+	for _, r := range results {
+		stillExists := slices.ContainsFunc(a.identities, func(it storedIdentity) bool { return it.ID == r.stored.ID })
+		if stillExists {
+			if r.id != nil {
+				a.cache[r.stored.ID] = cachedIdentity{meta: r.meta, id: r.id}
+			} else {
+				delete(a.cache, r.stored.ID)
+			}
+		}
+		isActive := r.stored.ID == activeID
+		if isActive {
+			foundActive = true
+			if r.state == keyStateOK || r.state == keyStateExpired {
+				activeIdentity = r.id
+			}
+			activeErr = r.errMsg
+		}
+		entries = append(entries, makeIdentityEntry(r.stored, isActive, r.id, r.state, r.errMsg, verdicts[r.stored.ID]))
+	}
+	if a.activeID == activeID {
+		if foundActive {
+			a.identity = activeIdentity
+			a.identityError = activeErr
+		} else {
+			a.identity = nil
+			a.identityError = ""
+		}
+	}
+	return entries
+}
+
+// reloadActive re-reads the active identity file from disk without caching.
+// A key added by path is read again on every start so renewals take effect.
+func (a *App) reloadActive() (activeID string, id *pki.Identity, err error) {
+	a.mu.Lock()
+	activeID = a.activeID
+	var activeItem storedIdentity
+	found := false
+	for _, item := range a.identities {
+		if item.ID == activeID {
+			activeItem = item
+			found = true
+			break
+		}
+	}
+	a.mu.Unlock()
+	if !found {
+		return "", nil, &userError{"Import or add a client key file first.", "identity"}
+	}
+
+	parsed, meta, st, errMsg := probeIdentityFile(activeItem.Path, a.opts.ParseIdentity, nil, true, time.Now())
+	a.mu.Lock()
+	if a.activeID == activeID {
+		if parsed != nil {
+			a.cache[activeID] = cachedIdentity{meta: meta, id: parsed}
+		} else {
+			delete(a.cache, activeID)
+		}
+		if st == keyStateOK || st == keyStateExpired {
+			a.identity = parsed
+		} else {
+			a.identity = nil
+		}
+		a.identityError = errMsg
+	}
+	a.mu.Unlock()
+	if st != keyStateOK {
+		a.hub.notify()
+		return activeID, nil, &userError{errMsg, "identity"}
+	}
+	return activeID, parsed, nil
+}
+
+// config re-reads the active key file, checks that the tunnel can start, and
+// returns its configuration together with the active identity id and serial.
+func (a *App) config() (activeID, serial string, cfg client.Config, err error) {
+	activeID, id, err := a.reloadActive()
+	if err != nil {
+		return "", "", client.Config{}, err
+	}
+	a.mu.Lock()
+	s := a.settings
+	a.mu.Unlock()
+	if s.Target == "" {
+		return "", "", client.Config{}, &userError{"Set the local target first.", "target"}
 	}
 	if err := checkDomains(s, id); err != nil {
-		return client.Config{}, err
+		return "", "", client.Config{}, err
 	}
 	c := client.DefaultConfig()
 	c.Identity, c.Owner = id, a.opts.name()
 	s.apply(&c)
-	return c, nil
+	return activeID, id.Serial, c, nil
 }
 
 func checkDomains(s Settings, id *pki.Identity) error {
@@ -212,14 +402,14 @@ func (a *App) start() error {
 		return err
 	}
 	defer a.op.Unlock()
-	c, err := a.config()
+	activeID, serial, c, err := a.config()
 	if err != nil {
 		return err
 	}
 	if _, live, _ := a.tunnel.status(); live {
 		return nil
 	}
-	a.tunnel.start(c) // its error is part of the status
+	a.tunnel.start(activeID, serial, c) // its error is part of the status
 	return nil
 }
 
@@ -240,9 +430,9 @@ func (a *App) restart() {
 
 // up starts the tunnel with the current configuration, or shows why it cannot.
 func (a *App) up() {
-	c, err := a.config()
+	activeID, serial, c, err := a.config()
 	if err == nil {
-		a.tunnel.start(c) // its error is part of the status
+		a.tunnel.start(activeID, serial, c) // its error is part of the status
 		return
 	}
 	a.log.Warn("tunnel cannot start", "reason", err)
@@ -268,7 +458,10 @@ func (a *App) change(edit func(*Settings) error) error {
 func (a *App) changeLocked(edit func(*Settings) error) error {
 	a.mu.Lock()
 	old, id := a.settings, a.identity
+	activeID := a.activeID
+	identities := cloneStoredIdentities(a.identities)
 	a.mu.Unlock()
+
 	next := old
 	next.Domains = slices.Clone(old.Domains)
 	if err := edit(&next); err != nil {
@@ -282,11 +475,19 @@ func (a *App) changeLocked(edit func(*Settings) error) error {
 			return err
 		}
 	}
-	if err := saveSettings(a.settingsPath(), next); err != nil {
+	for i := range identities {
+		if identities[i].ID == activeID {
+			identities[i].Server = next.Server
+			identities[i].Target = next.Target
+			identities[i].Domains = slices.Clone(next.Domains)
+			break
+		}
+	}
+	if err := saveStoredSettings(a.settingsPath(), next, activeID, identities); err != nil {
 		return fmt.Errorf("cannot save the settings: %w", err)
 	}
 	a.mu.Lock()
-	a.settings, a.saved, a.warning = next, true, ""
+	a.settings, a.identities, a.saved, a.warning = next, identities, true, ""
 	a.mu.Unlock()
 	if !next.sameTunnel(old) {
 		a.log.Info("settings changed")
@@ -316,7 +517,7 @@ func (a *App) checkAutostart(data []byte, s *Settings) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if asked.Autostart != nil && *asked.Autostart && a.identity == nil {
-		return &userError{"Import an identity file before you switch this on.", "autostart"}
+		return &userError{"Import or add a client key file before you switch this on.", "autostart"}
 	}
 	return nil
 }
@@ -373,7 +574,217 @@ func (a *App) importLegacy(l legacySettings) error {
 	})
 }
 
-// importIdentity checks and stores an identity file and starts using it.
+// addIdentity registers an existing client key file in place by path.
+func (a *App) addIdentity(rawPath string) error {
+	path, err := expandIdentityPath(rawPath)
+	if err != nil {
+		return err
+	}
+	id, meta, st, errMsg := probeIdentityFile(path, a.opts.ParseIdentity, nil, true, time.Now())
+	if st != keyStateOK {
+		return &userError{message: errMsg, field: "path"}
+	}
+	if err := a.begin(); err != nil {
+		return err
+	}
+	defer a.op.Unlock()
+
+	a.mu.Lock()
+	identities := cloneStoredIdentities(a.identities)
+	activeID := a.activeID
+	nextSettings := a.settings
+	nextSettings.Domains = slices.Clone(a.settings.Domains)
+	a.mu.Unlock()
+
+	for _, existing := range identities {
+		if filepath.Clean(existing.Path) == path {
+			return &userError{"This key file is already registered.", "path"}
+		}
+	}
+
+	entry := storedIdentity{
+		ID:      newIdentityID(),
+		Path:    path,
+		Managed: false,
+		Domains: []string{},
+	}
+	makeActive := len(identities) == 0
+	if makeActive {
+		entry.Server = nextSettings.Server
+		entry.Target = nextSettings.Target
+		entry.Domains = slices.Clone(nextSettings.Domains)
+		if entry.Domains == nil {
+			entry.Domains = []string{}
+		}
+		activeID = entry.ID
+	}
+	identities = append(identities, entry)
+	if err := saveStoredSettings(a.settingsPath(), nextSettings, activeID, identities); err != nil {
+		return fmt.Errorf("cannot save the settings: %w", err)
+	}
+
+	a.mu.Lock()
+	a.identities = identities
+	a.activeID = activeID
+	a.settings = nextSettings
+	a.saved = true
+	a.cache[entry.ID] = cachedIdentity{meta: meta, id: id}
+	if makeActive {
+		a.identity = id
+		a.identityError = ""
+	}
+	a.mu.Unlock()
+
+	a.log.Info("identity registered", "name", id.Name, "serial", id.Serial, "path", path, "active", makeActive)
+	a.hub.notify()
+	return nil
+}
+
+// useIdentity switches the active client key. If the new key cannot be loaded,
+// the switch is refused and any running tunnel is left alone.
+func (a *App) useIdentity(targetID string) error {
+	targetID = strings.TrimSpace(targetID)
+	if targetID == "" {
+		return &userError{"Choose a registered client key.", "identity"}
+	}
+	if err := a.begin(); err != nil {
+		return err
+	}
+	defer a.op.Unlock()
+
+	a.mu.Lock()
+	identities := cloneStoredIdentities(a.identities)
+	activeID := a.activeID
+	curSettings := a.settings
+	a.mu.Unlock()
+
+	idx := slices.IndexFunc(identities, func(item storedIdentity) bool { return item.ID == targetID })
+	if idx < 0 {
+		return &userError{"That client key is not registered.", "identity"}
+	}
+	target := identities[idx]
+
+	id, meta, st, errMsg := probeIdentityFile(target.Path, a.opts.ParseIdentity, nil, true, time.Now())
+	if st != keyStateOK {
+		a.mu.Lock()
+		if id != nil {
+			a.cache[target.ID] = cachedIdentity{meta: meta, id: id}
+		} else {
+			delete(a.cache, target.ID)
+		}
+		a.mu.Unlock()
+		a.hub.notify()
+		return &userError{message: "Cannot switch to this key: " + errMsg, field: "identity"}
+	}
+
+	if target.ID == activeID {
+		a.mu.Lock()
+		a.cache[target.ID] = cachedIdentity{meta: meta, id: id}
+		a.identity = id
+		a.identityError = ""
+		a.mu.Unlock()
+		a.hub.notify()
+		return nil
+	}
+
+	nextSettings := curSettings
+	nextSettings.Server = target.Server
+	nextSettings.Target = target.Target
+	nextSettings.Domains = slices.Clone(target.Domains)
+	if nextSettings.Domains == nil {
+		nextSettings.Domains = []string{}
+	}
+	if err := saveStoredSettings(a.settingsPath(), nextSettings, target.ID, identities); err != nil {
+		return fmt.Errorf("cannot save the settings: %w", err)
+	}
+
+	a.mu.Lock()
+	a.activeID = target.ID
+	a.settings = nextSettings
+	a.identity = id
+	a.identityError = ""
+	a.cache[target.ID] = cachedIdentity{meta: meta, id: id}
+	a.saved = true
+	a.mu.Unlock()
+
+	a.log.Info("active identity changed", "name", id.Name, "serial", id.Serial, "path", target.Path)
+	a.restart()
+	a.hub.notify()
+	return nil
+}
+
+// removeIdentity unregisters a key. Files added by path are never deleted or
+// changed; managed copies inside the state directory are removed on disk.
+func (a *App) removeIdentity(targetID string) error {
+	targetID = strings.TrimSpace(targetID)
+	if targetID == "" {
+		return &userError{"Choose a registered client key to remove.", "identity"}
+	}
+	if err := a.begin(); err != nil {
+		return err
+	}
+	defer a.op.Unlock()
+
+	a.mu.Lock()
+	identities := cloneStoredIdentities(a.identities)
+	activeID := a.activeID
+	nextSettings := a.settings
+	nextSettings.Domains = slices.Clone(a.settings.Domains)
+	a.mu.Unlock()
+
+	idx := slices.IndexFunc(identities, func(item storedIdentity) bool { return item.ID == targetID })
+	if idx < 0 {
+		return &userError{"That client key is not registered.", "identity"}
+	}
+	target := identities[idx]
+	removingActive := target.ID == activeID
+	if removingActive {
+		if _, live, _ := a.tunnel.status(); live {
+			return &userError{"Stop the tunnel before removing the active key.", "identity"}
+		}
+	}
+
+	identities = slices.Delete(identities, idx, idx+1)
+	if removingActive {
+		activeID = ""
+		nextSettings.Server = ""
+		nextSettings.Target = ""
+		nextSettings.Domains = []string{}
+	}
+	if err := saveStoredSettings(a.settingsPath(), nextSettings, activeID, identities); err != nil {
+		return fmt.Errorf("cannot save the settings: %w", err)
+	}
+
+	if target.Managed && isInsideDir(a.opts.Dir, target.Path) {
+		if err := os.Remove(target.Path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			a.log.Warn("cannot remove managed identity copy", "path", target.Path, "error", err)
+		}
+	}
+
+	a.mu.Lock()
+	a.identities = identities
+	a.activeID = activeID
+	a.settings = nextSettings
+	a.saved = true
+	delete(a.cache, target.ID)
+	delete(a.serverStates, target.ID)
+	if removingActive {
+		a.identity = nil
+		a.identityError = ""
+	}
+	a.mu.Unlock()
+
+	if removingActive {
+		_ = a.tunnel.stop()
+	}
+	a.log.Info("identity removed", "id", target.ID, "managed", target.Managed, "path", target.Path)
+	a.hub.notify()
+	return nil
+}
+
+// importIdentity checks and stores an uploaded identity file inside the state
+// directory. Replacing an existing managed copy with the same identity updates
+// it in place; otherwise the first key becomes active and later ones register.
 func (a *App) importIdentity(data []byte) (*identityView, error) {
 	id, err := a.opts.ParseIdentity(data)
 	if err != nil {
@@ -389,14 +800,99 @@ func (a *App) importIdentity(data []byte) (*identityView, error) {
 		return nil, err
 	}
 	defer a.op.Unlock()
-	if err := writeFile(a.identityPath(), data); err != nil {
-		return nil, fmt.Errorf("cannot save the identity: %w", err)
+
+	a.mu.Lock()
+	identities := cloneStoredIdentities(a.identities)
+	activeID := a.activeID
+	nextSettings := a.settings
+	nextSettings.Domains = slices.Clone(a.settings.Domains)
+	cacheSnap := make(map[string]cachedIdentity, len(a.cache))
+	for k, v := range a.cache {
+		cacheSnap[k] = v
+	}
+	a.mu.Unlock()
+
+	// Check if this replaces an existing managed identity with the same (CA, name).
+	replaceIdx := -1
+	for i, item := range identities {
+		if !item.Managed {
+			continue
+		}
+		existing := cacheSnap[item.ID].id
+		if existing == nil {
+			existing, _, _, _ = probeIdentityFile(item.Path, a.opts.ParseIdentity, nil, false, time.Now())
+		}
+		if sameLogicalIdentity(existing, id) {
+			replaceIdx = i
+			break
+		}
+	}
+
+	var entryID, destPath string
+	var isActive bool
+	if replaceIdx >= 0 {
+		entryID = identities[replaceIdx].ID
+		destPath = identities[replaceIdx].Path
+		isActive = entryID == activeID
+		if err := writeFile(destPath, data); err != nil {
+			return nil, fmt.Errorf("cannot save the identity: %w", err)
+		}
+	} else {
+		entryID = newIdentityID()
+		destPath = a.identityPath()
+		if slices.ContainsFunc(identities, func(item storedIdentity) bool { return filepath.Clean(item.Path) == filepath.Clean(destPath) }) {
+			dir := filepath.Join(a.opts.Dir, "identities")
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				return nil, fmt.Errorf("cannot create the identities directory: %w", err)
+			}
+			destPath = filepath.Join(dir, entryID+".okproxy")
+		}
+		if err := writeFile(destPath, data); err != nil {
+			return nil, fmt.Errorf("cannot save the identity: %w", err)
+		}
+		entry := storedIdentity{
+			ID:      entryID,
+			Path:    destPath,
+			Managed: true,
+			Domains: []string{},
+		}
+		if len(identities) == 0 {
+			isActive = true
+			activeID = entryID
+			entry.Server = nextSettings.Server
+			entry.Target = nextSettings.Target
+			entry.Domains = slices.Clone(nextSettings.Domains)
+			if entry.Domains == nil {
+				entry.Domains = []string{}
+			}
+		}
+		identities = append(identities, entry)
+	}
+
+	if err := saveStoredSettings(a.settingsPath(), nextSettings, activeID, identities); err != nil {
+		return nil, fmt.Errorf("cannot save the settings: %w", err)
+	}
+
+	parsed, meta, _, _ := probeIdentityFile(destPath, a.opts.ParseIdentity, nil, true, time.Now())
+	if parsed != nil {
+		id = parsed
 	}
 	a.mu.Lock()
-	a.identity, a.identityError = id, ""
+	a.identities = identities
+	a.activeID = activeID
+	a.settings = nextSettings
+	a.saved = true
+	a.cache[entryID] = cachedIdentity{meta: meta, id: id}
+	if isActive {
+		a.identity = id
+		a.identityError = ""
+	}
 	a.mu.Unlock()
-	a.log.Info("identity imported", "name", id.Name, "serial", id.Serial, "expires", id.NotAfter.UTC().Format(time.RFC3339))
-	a.restart()
+
+	a.log.Info("identity imported", "name", id.Name, "serial", id.Serial, "expires", id.NotAfter.UTC().Format(time.RFC3339), "active", isActive)
+	if isActive {
+		a.restart()
+	}
 	a.hub.notify()
 	return viewIdentity(id), nil
 }
@@ -438,16 +934,18 @@ type State struct {
 		LogFile string `json:"logFile"`
 		Launch  int64  `json:"launch"` // differs after a restart: the page must reload for a new token
 	} `json:"app"`
-	Status        client.Status `json:"status"`
-	Running       bool          `json:"running"` // false after a failure
-	Autostart     bool          `json:"autostart"`
-	Settings      Settings      `json:"settings"`
-	Identity      *identityView `json:"identity"`
-	IdentityError string        `json:"identityError,omitempty"`
-	Warning       string        `json:"warning,omitempty"`
+	Status        client.Status   `json:"status"`
+	Running       bool            `json:"running"` // false after a failure
+	Autostart     bool            `json:"autostart"`
+	Settings      Settings        `json:"settings"`
+	Identity      *identityView   `json:"identity"`
+	IdentityError string          `json:"identityError,omitempty"`
+	Identities    []IdentityEntry `json:"identities"`
+	Warning       string          `json:"warning,omitempty"`
 }
 
 func (a *App) state() State {
+	entries := a.probeAll(false)
 	var s State
 	s.Status, s.Running, _ = a.tunnel.status()
 	a.mu.Lock()
@@ -456,6 +954,7 @@ func (a *App) state() State {
 	s.App.Dev, s.App.Mock, s.App.LogFile = a.opts.Dev, a.opts.Mock, a.logs.path
 	s.App.Launch = a.launch
 	s.Settings, s.Identity = a.settings, viewIdentity(a.identity)
+	s.Identities = entries
 	s.Autostart = a.settings.Autostart && a.identity != nil
 	s.Settings.Autostart = s.Autostart
 	s.IdentityError, s.Warning = a.identityError, a.warning

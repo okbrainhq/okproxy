@@ -121,33 +121,103 @@ func (s Settings) apply(c *client.Config) {
 	c.TargetKeepAlive = time.Duration(s.TargetKeepaliveMs) * time.Millisecond
 }
 
-// loadSettings reads the settings file. A damaged file must not stop the app
-// from opening: it is moved aside, the defaults apply and the warning says so.
-// Unknown fields are ignored, so that going back to an older version works.
-func loadSettings(path string, normalizeDomain func(string) (string, error)) (s Settings, exists bool, warning string) {
-	data, err := os.ReadFile(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return defaultSettings(), false, ""
-	}
-	s = defaultSettings()
-	if err == nil {
-		err = json.Unmarshal(data, &s)
-	}
-	if err == nil {
-		err = s.normalize(normalizeDomain)
-	}
-	if err == nil {
-		return s, true, ""
-	}
-	kept := path + ".damaged"
-	if os.Rename(path, kept) != nil {
-		kept = path
-	}
-	return defaultSettings(), true, fmt.Sprintf("The saved settings could not be read, so the defaults are used. The old file is %s.", kept)
+type storedSettings struct {
+	Settings
+	ActiveIdentity string            `json:"activeIdentity,omitempty"`
+	Identities     *[]storedIdentity `json:"identities,omitempty"`
 }
 
-func saveSettings(path string, s Settings) error {
-	data, err := json.Marshal(s, jsontext.WithIndent("  "))
+// loadStoredSettings reads settings.json including any registered client keys.
+// A damaged file must not stop the app from opening: it is moved aside, the
+// defaults apply and the warning says so. Unknown fields are ignored, so that
+// going back to an older version works.
+func loadStoredSettings(path string, normalizeDomain func(string) (string, error)) (s Settings, activeID string, identities []storedIdentity, hasIdentities, exists bool, warning string) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return defaultSettings(), "", nil, false, false, ""
+	}
+	raw := storedSettings{Settings: defaultSettings()}
+	if err == nil {
+		err = json.Unmarshal(data, &raw)
+	}
+	if err == nil {
+		err = raw.Settings.normalize(normalizeDomain)
+	}
+	if err != nil {
+		kept := path + ".damaged"
+		if os.Rename(path, kept) != nil {
+			kept = path
+		}
+		return defaultSettings(), "", nil, false, true, fmt.Sprintf("The saved settings could not be read, so the defaults are used. The old file is %s.", kept)
+	}
+
+	s = raw.Settings
+	if raw.Identities == nil {
+		return s, "", nil, false, true, ""
+	}
+
+	hasIdentities = true
+	seenID := map[string]bool{}
+	seenPath := map[string]bool{}
+	identities = make([]storedIdentity, 0, len(*raw.Identities))
+	for _, item := range *raw.Identities {
+		item.ID = strings.TrimSpace(item.ID)
+		item.Path = strings.TrimSpace(item.Path)
+		if item.ID == "" || item.Path == "" || seenID[item.ID] || seenPath[item.Path] {
+			continue
+		}
+		seenID[item.ID] = true
+		seenPath[item.Path] = true
+		normalizeStoredIdentity(&item, normalizeDomain)
+		identities = append(identities, item)
+	}
+	for _, item := range identities {
+		if item.ID == raw.ActiveIdentity {
+			activeID = item.ID
+			s.Server = item.Server
+			s.Target = item.Target
+			s.Domains = slices.Clone(item.Domains)
+			if s.Domains == nil {
+				s.Domains = []string{}
+			}
+			break
+		}
+	}
+	return s, activeID, identities, hasIdentities, true, ""
+}
+
+func normalizeStoredIdentity(item *storedIdentity, normalizeDomain func(string) (string, error)) {
+	item.Server = strings.TrimSpace(item.Server)
+	if item.Server != "" && checkHostPort(item.Server) != nil {
+		item.Server = ""
+	}
+	item.Target = strings.TrimSpace(item.Target)
+	if item.Target != "" && checkHostPort(item.Target) != nil {
+		item.Target = ""
+	}
+	domains := []string{}
+	for _, d := range item.Domains {
+		if strings.TrimSpace(d) == "" {
+			continue
+		}
+		if norm, err := normalizeDomain(d); err == nil && !slices.Contains(domains, norm) {
+			domains = append(domains, norm)
+		}
+	}
+	if len(domains) > maxDomains {
+		domains = domains[:maxDomains]
+	}
+	item.Domains = domains
+}
+
+func saveStoredSettings(path string, s Settings, activeID string, identities []storedIdentity) error {
+	list := cloneStoredIdentities(identities)
+	raw := storedSettings{
+		Settings:       s,
+		ActiveIdentity: activeID,
+		Identities:     &list,
+	}
+	data, err := json.Marshal(raw, jsontext.WithIndent("  "))
 	if err != nil {
 		return err
 	}

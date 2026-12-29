@@ -1,0 +1,387 @@
+package app
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/okbrainhq/okproxy/internal/pki"
+)
+
+const (
+	keyStateOK       = "ok"
+	keyStateMissing  = "missing"
+	keyStateInsecure = "insecure"
+	keyStateInvalid  = "invalid"
+	keyStateExpired  = "expired"
+
+	serverStateAccepted  = "accepted"
+	serverStateRefused   = "refused"
+	serverStateUnchecked = "unchecked"
+
+	legacyManagedID = "managed-default"
+
+	maxDiscoverPerDir = 256
+	maxDiscoverTotal  = 32
+)
+
+// currentEuid is overridden only in unit tests to simulate another owner.
+var currentEuid = os.Geteuid
+
+// IdentityKey describes one public key inside a client .okproxy file.
+type IdentityKey struct {
+	Algorithm   string `json:"algorithm"`
+	Fingerprint string `json:"fingerprint"` // SHA-384 hex of SubjectPublicKeyInfo
+}
+
+// IdentityEntry is one registered client key file as exposed over HTTP and the menu protocol.
+type IdentityEntry struct {
+	ID          string        `json:"id"`
+	Path        string        `json:"path"`
+	Managed     bool          `json:"managed"`
+	Active      bool          `json:"active"`
+	State       string        `json:"state"`
+	Error       string        `json:"error"`
+	Name        string        `json:"name"`
+	Server      string        `json:"server"`
+	Domains     []string      `json:"domains"`
+	Expires     string        `json:"expires"`
+	Serial      string        `json:"serial"`
+	Keys        []IdentityKey `json:"keys"`
+	ServerState string        `json:"serverState"`
+}
+
+// FoundIdentity is an unregistered key file found in ~/ or ~/.okproxy-keys/.
+type FoundIdentity struct {
+	Path    string        `json:"path"`
+	State   string        `json:"state"`
+	Error   string        `json:"error"`
+	Name    string        `json:"name"`
+	Server  string        `json:"server"`
+	Domains []string      `json:"domains"`
+	Expires string        `json:"expires"`
+	Serial  string        `json:"serial"`
+	Keys    []IdentityKey `json:"keys"`
+}
+
+// storedIdentity is the persisted registration and per-key overrides in settings.json.
+type storedIdentity struct {
+	ID      string   `json:"id"`
+	Path    string   `json:"path"`
+	Managed bool     `json:"managed"`
+	Server  string   `json:"server,omitempty"`
+	Target  string   `json:"target,omitempty"`
+	Domains []string `json:"domains,omitempty"`
+}
+
+func (s storedIdentity) clone() storedIdentity {
+	s.Domains = slices.Clone(s.Domains)
+	if s.Domains == nil {
+		s.Domains = []string{}
+	}
+	return s
+}
+
+func cloneStoredIdentities(in []storedIdentity) []storedIdentity {
+	out := make([]storedIdentity, len(in))
+	for i, item := range in {
+		out[i] = item.clone()
+	}
+	return out
+}
+
+type fileMeta struct {
+	dev   uint64
+	ino   uint64
+	size  int64
+	mtime int64
+	mode  fs.FileMode
+	uid   uint32
+}
+
+type cachedIdentity struct {
+	meta fileMeta
+	id   *pki.Identity
+}
+
+type serverVerdict struct {
+	serial string
+	state  string
+}
+
+func newIdentityID() string {
+	var b [8]byte
+	rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+func expandIdentityPath(raw string) (string, error) {
+	p := strings.TrimSpace(raw)
+	if p == "" {
+		return "", &userError{"Enter the path to a client key file (for example ~/laptop.okproxy).", "path"}
+	}
+	if strings.ContainsRune(p, 0) {
+		return "", &userError{"The path is not valid.", "path"}
+	}
+	if p == "~" || strings.HasPrefix(p, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", &userError{"Cannot find your home directory to expand ~/.", "path"}
+		}
+		p = filepath.Join(home, strings.TrimPrefix(p, "~"))
+	}
+	if !filepath.IsAbs(p) {
+		return "", &userError{"Use an absolute path or a path starting with ~/ (for example ~/laptop.okproxy).", "path"}
+	}
+	return filepath.Clean(p), nil
+}
+
+// shellQuote formats path for copy-pasteable commands in error messages.
+func shellQuote(path string) string {
+	if path != "" && !strings.ContainsAny(path, " \t\n\r'\"\\$`!&;|<>()*?[]{}~#") {
+		return path
+	}
+	return "'" + strings.ReplaceAll(path, "'", `'\''`) + "'"
+}
+
+// probeIdentityFile opens path once with O_NOFOLLOW|O_NONBLOCK, checks the
+// opened file descriptor for type, owner, mode and size, and parses it as a
+// client identity. Error strings never contain file contents.
+func probeIdentityFile(path string, parse func([]byte) (*pki.Identity, error), cache *cachedIdentity, forceRead bool, now time.Time) (id *pki.Identity, meta fileMeta, state, errMsg string) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		switch {
+		case errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR):
+			return nil, fileMeta{}, keyStateMissing, fmt.Sprintf("File not found at %s. Check the path, or restore the file.", path)
+		case errors.Is(err, syscall.ELOOP):
+			return nil, fileMeta{}, keyStateInsecure, fmt.Sprintf("%s is a symbolic link. Use the real path to the key file instead.", path)
+		case errors.Is(err, fs.ErrPermission):
+			return nil, fileMeta{}, keyStateInsecure, fmt.Sprintf("Permission denied reading %s. Make sure you own it and run: chmod 600 %s", path, shellQuote(path))
+		case errors.Is(err, syscall.ENXIO):
+			return nil, fileMeta{}, keyStateInvalid, fmt.Sprintf("%s is not a regular file. Choose a .okproxy client key file.", path)
+		default:
+			return nil, fileMeta{}, keyStateInvalid, fmt.Sprintf("Cannot open %s: %v. Check the path and file permissions.", path, err)
+		}
+	}
+	defer f.Close()
+
+	st, err := f.Stat()
+	if err != nil {
+		return nil, fileMeta{}, keyStateInvalid, fmt.Sprintf("Cannot inspect %s: %v.", path, err)
+	}
+	if !st.Mode().IsRegular() {
+		return nil, fileMeta{}, keyStateInvalid, fmt.Sprintf("%s is not a regular file. Choose a .okproxy client key file.", path)
+	}
+	sys, ok := st.Sys().(*syscall.Stat_t)
+	euid := currentEuid()
+	if !ok || int(sys.Uid) != euid {
+		return nil, fileMeta{}, keyStateInsecure, fmt.Sprintf("%s is not owned by your user. Fix ownership with: chown %d %s", path, euid, shellQuote(path))
+	}
+	if perm := st.Mode().Perm(); perm&0o077 != 0 {
+		return nil, fileMeta{}, keyStateInsecure, fmt.Sprintf("%s is readable by group or others (mode %04o). Restrict it with: chmod 600 %s", path, perm, shellQuote(path))
+	}
+	if st.Size() > identityMax {
+		return nil, fileMeta{}, keyStateInvalid, fmt.Sprintf("%s is too large to be a client key file (limit %d KiB). Choose a valid .okproxy client key file.", path, identityMax>>10)
+	}
+
+	meta = fileMeta{
+		dev:   uint64(sys.Dev),
+		ino:   uint64(sys.Ino),
+		size:  st.Size(),
+		mtime: st.ModTime().UnixNano(),
+		mode:  st.Mode(),
+		uid:   sys.Uid,
+	}
+	if !forceRead && cache != nil && cache.id != nil && cache.meta == meta {
+		id = cache.id
+	} else {
+		data, err := io.ReadAll(io.LimitReader(f, identityMax+1))
+		if err != nil {
+			return nil, fileMeta{}, keyStateInvalid, fmt.Sprintf("Cannot read %s: %v.", path, err)
+		}
+		if len(data) > identityMax {
+			return nil, fileMeta{}, keyStateInvalid, fmt.Sprintf("%s is too large to be a client key file (limit %d KiB). Choose a valid .okproxy client key file.", path, identityMax>>10)
+		}
+		id, err = parse(data)
+		if err != nil {
+			return nil, fileMeta{}, keyStateInvalid, fmt.Sprintf("This file is not a valid OkProxy identity: %s. Choose a .okproxy file made with okproxy ca issue-client.", err.Error())
+		}
+		if id.Server == "" {
+			return nil, fileMeta{}, keyStateInvalid, "This is a server identity file, not a client key file. Choose a client .okproxy file made with okproxy ca issue-client."
+		}
+	}
+
+	if !id.NotAfter.After(now) {
+		return id, meta, keyStateExpired, fmt.Sprintf("This identity expired at %s. Issue a replacement with okproxy ca issue-client --replace and update the file.", id.NotAfter.UTC().Format("2006-01-02 15:04:05 UTC"))
+	}
+	return id, meta, keyStateOK, ""
+}
+
+func identityKeys(id *pki.Identity) []IdentityKey {
+	if id == nil || id.Pair == nil || id.Pair.PQ.Leaf == nil || id.Pair.Classic.Leaf == nil {
+		return []IdentityKey{}
+	}
+	pq := pki.KeyHash(id.Pair.PQ.Leaf)
+	classic := pki.KeyHash(id.Pair.Classic.Leaf)
+	return []IdentityKey{
+		{Algorithm: "ML-DSA-87", Fingerprint: hex.EncodeToString(pq[:])},
+		{Algorithm: "ECDSA P-384", Fingerprint: hex.EncodeToString(classic[:])},
+	}
+}
+
+func makeIdentityEntry(stored storedIdentity, active bool, id *pki.Identity, state, errMsg string, verdict serverVerdict) IdentityEntry {
+	e := IdentityEntry{
+		ID:          stored.ID,
+		Path:        stored.Path,
+		Managed:     stored.Managed,
+		Active:      active,
+		State:       state,
+		Error:       errMsg,
+		Domains:     []string{},
+		Keys:        []IdentityKey{},
+		ServerState: serverStateUnchecked,
+	}
+	if id != nil {
+		e.Name = id.Name
+		e.Server = id.Server
+		if len(id.Domains) > 0 {
+			e.Domains = slices.Clone(id.Domains)
+		}
+		if !id.NotAfter.IsZero() {
+			e.Expires = id.NotAfter.UTC().Format(time.RFC3339)
+		}
+		e.Serial = id.Serial
+		e.Keys = identityKeys(id)
+		if state == keyStateOK && verdict.serial == id.Serial && (verdict.state == serverStateAccepted || verdict.state == serverStateRefused) {
+			e.ServerState = verdict.state
+		}
+	}
+	return e
+}
+
+func sameLogicalIdentity(a, b *pki.Identity) bool {
+	if a == nil || b == nil || a.Name != b.Name {
+		return false
+	}
+	if a.Trust == nil || b.Trust == nil || a.Trust.PQRoot == nil || b.Trust.PQRoot == nil ||
+		a.Trust.ClassicRoot == nil || b.Trust.ClassicRoot == nil {
+		return true
+	}
+	return a.Trust.PQRoot.Equal(b.Trust.PQRoot) && a.Trust.ClassicRoot.Equal(b.Trust.ClassicRoot)
+}
+
+func isServerRefusedIdentity(errText string) bool {
+	if errText == "" {
+		return false
+	}
+	low := strings.ToLower(errText)
+	if strings.Contains(low, "revoked") {
+		return true
+	}
+	if strings.Contains(low, "unknown to the server") || strings.Contains(low, "init rejected: unknown") {
+		return true
+	}
+	return strings.Contains(low, "refused this identity") && strings.Contains(low, "unknown")
+}
+
+func isInsideDir(dir, target string) bool {
+	rel, err := filepath.Rel(filepath.Clean(dir), filepath.Clean(target))
+	if err != nil {
+		return false
+	}
+	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// discoverIdentities scans ~/ and ~/.okproxy-keys/ (non-recursively, bounded)
+// for unregistered *.okproxy client key files. It never touches Downloads,
+// Desktop or Documents so macOS never raises a TCC prompt.
+func (a *App) discoverIdentities() []FoundIdentity {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return []FoundIdentity{}
+	}
+	a.mu.Lock()
+	registered := make(map[string]bool, len(a.identities))
+	for _, item := range a.identities {
+		registered[filepath.Clean(item.Path)] = true
+	}
+	a.mu.Unlock()
+
+	now := time.Now()
+	found := []FoundIdentity{}
+	seen := map[string]bool{}
+	dirs := []string{filepath.Clean(home), filepath.Join(filepath.Clean(home), ".okproxy-keys")}
+	for _, dir := range dirs {
+		if len(found) >= maxDiscoverTotal {
+			break
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		scanned := 0
+		for _, de := range entries {
+			if scanned >= maxDiscoverPerDir || len(found) >= maxDiscoverTotal {
+				break
+			}
+			scanned++
+			name := de.Name()
+			if len(name) <= len(".okproxy") || strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".okproxy") {
+				continue
+			}
+			if de.IsDir() || de.Type()&fs.ModeSymlink != 0 {
+				continue
+			}
+			full := filepath.Clean(filepath.Join(dir, name))
+			if registered[full] || seen[full] {
+				continue
+			}
+			seen[full] = true
+
+			id, _, state, errMsg := probeIdentityFile(full, a.opts.ParseIdentity, nil, false, now)
+			switch state {
+			case keyStateOK, keyStateExpired:
+				item := FoundIdentity{
+					Path:    full,
+					State:   state,
+					Error:   errMsg,
+					Name:    id.Name,
+					Server:  id.Server,
+					Domains: slices.Clone(id.Domains),
+					Serial:  id.Serial,
+					Keys:    identityKeys(id),
+				}
+				if item.Domains == nil {
+					item.Domains = []string{}
+				}
+				if !id.NotAfter.IsZero() {
+					item.Expires = id.NotAfter.UTC().Format(time.RFC3339)
+				}
+				found = append(found, item)
+			case keyStateInsecure:
+				// Include regular *.okproxy files with overly open permissions so the
+				// user sees how to fix them, while skipping symlinks/other-owner files
+				// that might not belong to this user.
+				if strings.Contains(errMsg, "chmod 600") {
+					found = append(found, FoundIdentity{
+						Path:    full,
+						State:   state,
+						Error:   errMsg,
+						Domains: []string{},
+						Keys:    []IdentityKey{},
+					})
+				}
+			}
+		}
+	}
+	return found
+}
