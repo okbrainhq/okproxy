@@ -1,0 +1,14 @@
+[Unit]
+Description=OkProxy Go tunnel client and local settings UI (dev)
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/okproxy-dev app --dev --menu-socket %t/okproxy-go-dev/menu.sock
+Restart=on-failure
+RestartSec=3
+RestartPreventExitStatus=2 3
+TimeoutStopSec=15
+
+[Install]
+WantedBy=default.target
