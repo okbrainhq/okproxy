@@ -454,6 +454,12 @@ def main():
         assert any("3000" in t for t in added_targets) and any("not set" in t for t in added_targets), (
             f"expected both configured and unset key targets, got {added_targets!r}"
         )
+        added_metas = [
+            v.get("text", "") for k, v in g_added.get("widgets", {}).items() if k.startswith("key-meta:")
+        ]
+        assert any("File OK, not checked by the server yet" in t for t in added_metas), (
+            f"expected clarified unchecked key state, got {added_metas!r}"
+        )
         time.sleep(0.5)
         capture(sway_env, os.path.join(args.out, "03-key-added-connected.png"))
 

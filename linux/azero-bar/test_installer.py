@@ -54,7 +54,11 @@ class InstallerTests(unittest.TestCase):
 
         # Fake systemctl in PATH so we never touch the host's real systemd.
         # Touching self.systemctl_fail makes systemctl fail with exit 1.
+        # Writing text to self.systemctl_disable_fail makes `disable` fail with that message.
+        # Writing text to self.systemctl_show_out sets output of `systemctl --user show`.
         self.systemctl_fail = os.path.join(self.tmp, "systemctl.fail")
+        self.systemctl_disable_fail = os.path.join(self.tmp, "systemctl.disable.fail")
+        self.systemctl_show_out = os.path.join(self.tmp, "systemctl.show.out")
         fake_systemctl = os.path.join(self.fake_tools, "systemctl")
         with open(fake_systemctl, "w", encoding="utf-8") as fh:
             fh.write(
@@ -63,6 +67,19 @@ class InstallerTests(unittest.TestCase):
                 f'if [ -f "{self.systemctl_fail}" ]; then\n'
                 '  echo "Failed to connect to user scope bus" >&2\n'
                 "  exit 1\n"
+                "fi\n"
+                'if [ "$1" = "--user" ] && [ "$2" = "disable" ] && '
+                f'[ -f "{self.systemctl_disable_fail}" ]; then\n'
+                f'  cat "{self.systemctl_disable_fail}" >&2\n'
+                "  exit 1\n"
+                "fi\n"
+                'if [ "$1" = "--user" ] && [ "$2" = "show" ]; then\n'
+                f'  if [ -f "{self.systemctl_show_out}" ]; then\n'
+                f'    cat "{self.systemctl_show_out}"\n'
+                "    exit 0\n"
+                "  fi\n"
+                '  printf "LoadState=loaded\\nActiveState=active\\nUnitFileState=enabled\\n"\n'
+                "  exit 0\n"
                 "fi\n"
                 'if [ "$1" = "--user" ] && [ "$2" = "is-active" ]; then echo active; fi\n'
                 "exit 0\n"
@@ -475,12 +492,21 @@ class InstallerTests(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.home, ".local", "bin", "azero-okproxy")))
         self.assertFalse(os.path.exists(os.path.join(self.home, ".config", "systemd", "user", "okproxy-app.service")))
 
-        # Case B: fresh install fails at systemctl -> uninstall cleans up even while systemctl still fails
+        # Case B: fresh install fails at systemctl -> while systemctl still fails,
+        # uninstall refuses to delete owned files/manifest (M5); once systemctl recovers,
+        # uninstall cleans up everything cleanly.
         with open(self.systemctl_fail, "w", encoding="utf-8") as fh:
             fh.write("fail\n")
         res = self.run_inst("install", "--binary", self.fake_bin, check=False)
         self.assertNotEqual(res.returncode, 0)
 
+        ures_fail = self.run_inst("uninstall", check=False)
+        self.assertNotEqual(ures_fail.returncode, 0)
+        self.assertIn("Failed to connect to user scope bus", ures_fail.stderr)
+        self.assertTrue(os.path.exists(os.path.join(self.home, ".local", "bin", "okproxy")))
+        self.assertTrue(os.path.exists(os.path.join(self.home, ".local", "share", "azero-okproxy", "prod", "manifest.json")))
+
+        os.unlink(self.systemctl_fail)
         self.run_inst("uninstall")
         self.assertEqual(self.read_bytes(self.cfg_path), orig_cfg)
         self.assertEqual(self.read_bytes(self.css_path), orig_css)
@@ -490,8 +516,8 @@ class InstallerTests(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.home, ".local", "share", "azero-okproxy")))
 
         # Case C: re-install fails at systemctl after user edited waybar config ->
-        # uninstall still preserves user edit and removes all owned files cleanly.
-        os.unlink(self.systemctl_fail)
+        # while systemctl fails, uninstall refuses and keeps files; once systemctl recovers,
+        # uninstall preserves user edit and removes all owned files cleanly.
         self.run_inst("install", "--binary", self.fake_bin)
         cfg_text = self.read_bytes(self.cfg_path).decode("utf-8")
         marker = "  // edited before failing reinstall\n"
@@ -503,6 +529,11 @@ class InstallerTests(unittest.TestCase):
         res = self.run_inst("install", "--binary", self.fake_bin, check=False)
         self.assertNotEqual(res.returncode, 0)
 
+        ures_fail = self.run_inst("uninstall", check=False)
+        self.assertNotEqual(ures_fail.returncode, 0)
+        self.assertIn("Failed to connect to user scope bus", ures_fail.stderr)
+
+        os.unlink(self.systemctl_fail)
         self.run_inst("uninstall")
         final_cfg = self.read_bytes(self.cfg_path).decode("utf-8")
         self.assertIn(marker, final_cfg)
@@ -510,6 +541,178 @@ class InstallerTests(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.home, ".local", "bin", "okproxy")))
         self.assertFalse(os.path.exists(os.path.join(self.home, ".local", "bin", "azero-okproxy")))
         self.assertFalse(os.path.exists(os.path.join(self.home, ".config", "systemd", "user", "okproxy-app.service")))
+
+    def test_m4_refuses_edited_waybar_blocks_on_uninstall_and_reinstall(self):
+        self.run_inst("install", "--binary", self.fake_bin)
+        orig_installed_cfg = self.read_bytes(self.cfg_path)
+        orig_installed_css = self.read_bytes(self.css_path)
+        okproxy_bin = os.path.join(self.home, ".local", "bin", "okproxy")
+        unit_file = os.path.join(self.home, ".config", "systemd", "user", "okproxy-app.service")
+
+        # Insert an unrelated entry inside our marked config block (just above end marker)
+        cfg_text = orig_installed_cfg.decode("utf-8")
+        custom_entry = '  "custom/battery": { "format": "{capacity}%" },\n'
+        edited_cfg = cfg_text.replace("  // azero-okproxy:end prod\n", custom_entry + "  // azero-okproxy:end prod\n", 1)
+        self.assertNotEqual(edited_cfg, cfg_text)
+        with open(self.cfg_path, "w", encoding="utf-8") as fh:
+            fh.write(edited_cfg)
+
+        # Uninstall MUST refuse before changing anything and say what to remove by hand
+        ures = self.run_inst("uninstall", check=False)
+        self.assertNotEqual(ures.returncode, 0, "uninstall should refuse edited config block")
+        self.assertEqual(self.read_bytes(self.cfg_path).decode("utf-8"), edited_cfg)
+        self.assertIn("custom/okproxy", ures.stderr)
+        self.assertTrue(os.path.isfile(okproxy_bin))
+        self.assertTrue(os.path.isfile(unit_file))
+
+        # Re-install MUST also refuse before wiping the user's edit inside the block
+        ires = self.run_inst("install", "--binary", self.fake_bin, check=False)
+        self.assertNotEqual(ires.returncode, 0, "reinstall should refuse edited config block")
+        self.assertEqual(self.read_bytes(self.cfg_path).decode("utf-8"), edited_cfg)
+
+        # Restore clean config, now edit inside our marked style.css block
+        with open(self.cfg_path, "wb") as fh:
+            fh.write(orig_installed_cfg)
+        css_text = orig_installed_css.decode("utf-8")
+        edited_css = css_text.replace(
+            "/* azero-okproxy:end prod */\n",
+            "#custom-battery { color: #ffffff; }\n/* azero-okproxy:end prod */\n",
+            1,
+        )
+        self.assertNotEqual(edited_css, css_text)
+        with open(self.css_path, "w", encoding="utf-8") as fh:
+            fh.write(edited_css)
+
+        ures = self.run_inst("uninstall", check=False)
+        self.assertNotEqual(ures.returncode, 0, "uninstall should refuse edited style block")
+        self.assertEqual(self.read_bytes(self.css_path).decode("utf-8"), edited_css)
+        self.assertIn("#custom-okproxy", ures.stderr)
+        self.assertTrue(os.path.isfile(okproxy_bin))
+
+        ires = self.run_inst("install", "--binary", self.fake_bin, check=False)
+        self.assertNotEqual(ires.returncode, 0, "reinstall should refuse edited style block")
+        self.assertEqual(self.read_bytes(self.css_path).decode("utf-8"), edited_css)
+
+    def test_m4_never_deletes_unowned_or_modified_safety_backups(self):
+        meta_dir = os.path.join(self.home, ".local", "share", "azero-okproxy", "prod")
+        os.makedirs(meta_dir, exist_ok=True)
+        cfg_orig = os.path.join(meta_dir, "waybar-config.orig")
+        css_orig = os.path.join(meta_dir, "waybar-style.css.orig")
+        unowned_cfg = b"// precious pre-existing user backup\n"
+        unowned_css = b"/* precious pre-existing css backup */\n"
+        with open(cfg_orig, "wb") as fh:
+            fh.write(unowned_cfg)
+        with open(css_orig, "wb") as fh:
+            fh.write(unowned_css)
+
+        # Uninstall with no manifest must NOT delete unowned backups even when live files exist
+        self.run_inst("uninstall")
+        self.assertEqual(self.read_bytes(cfg_orig), unowned_cfg)
+        self.assertEqual(self.read_bytes(css_orig), unowned_css)
+
+        # Install when backups already exist (not created by this install), then uninstall:
+        # those pre-existing backups must still NOT be deleted!
+        self.run_inst("install", "--binary", self.fake_bin)
+        ures = self.run_inst("uninstall")
+        self.assertEqual(self.read_bytes(cfg_orig), unowned_cfg)
+        self.assertEqual(self.read_bytes(css_orig), unowned_css)
+        self.assertIn("waybar-config.orig", ures.stdout)
+
+        # Clean up pre-existing backups, do a fresh install, then modify our backup ->
+        # uninstall must NOT delete a modified backup.
+        os.unlink(cfg_orig)
+        os.unlink(css_orig)
+        self.run_inst("install", "--binary", self.fake_bin)
+        modified_backup = b"// user edited the backup file\n"
+        with open(cfg_orig, "wb") as fh:
+            fh.write(modified_backup)
+        ures = self.run_inst("uninstall")
+        self.assertEqual(self.read_bytes(cfg_orig), modified_backup)
+        self.assertFalse(os.path.exists(css_orig))
+
+    def test_m5_uninstall_fails_and_keeps_files_when_service_cannot_stop(self):
+        orig_cfg = self.read_bytes(self.cfg_path)
+        self.run_inst("install", "--binary", self.fake_bin)
+        installed_cfg = self.read_bytes(self.cfg_path)
+        okproxy_bin = os.path.join(self.home, ".local", "bin", "okproxy")
+        bar_bin = os.path.join(self.home, ".local", "bin", "azero-okproxy")
+        unit_file = os.path.join(self.home, ".config", "systemd", "user", "okproxy-app.service")
+        manifest_file = os.path.join(self.home, ".local", "share", "azero-okproxy", "prod", "manifest.json")
+
+        # Make systemctl disable --now fail while service is still active
+        with open(self.systemctl_disable_fail, "w", encoding="utf-8") as fh:
+            fh.write("Failed to stop okproxy-app.service: unit busy\n")
+
+        ures = self.run_inst("uninstall", check=False)
+        self.assertNotEqual(ures.returncode, 0, "uninstall must fail when service cannot be stopped")
+        self.assertIn("unit busy", ures.stderr)
+        self.assertNotIn("Uninstalled", ures.stdout)
+        # All files, manifest, and waybar edits must remain intact for retry
+        self.assertTrue(os.path.isfile(okproxy_bin))
+        self.assertTrue(os.path.isfile(bar_bin))
+        self.assertTrue(os.path.isfile(unit_file))
+        self.assertTrue(os.path.isfile(manifest_file))
+        self.assertEqual(self.read_bytes(self.cfg_path), installed_cfg)
+
+        # Once systemctl succeeds, retry uninstall removes everything cleanly
+        os.unlink(self.systemctl_disable_fail)
+        self.run_inst("uninstall")
+        self.assertEqual(self.read_bytes(self.cfg_path), orig_cfg)
+        self.assertFalse(os.path.exists(okproxy_bin))
+        self.assertFalse(os.path.exists(bar_bin))
+        self.assertFalse(os.path.exists(unit_file))
+        self.assertFalse(os.path.exists(manifest_file))
+
+        # Positive absent/inactive unit case: unit file removed manually, disable fails
+        # with not-found, but `systemctl --user show` confirms LoadState=not-found & ActiveState=inactive
+        self.run_inst("install", "--binary", self.fake_bin)
+        os.unlink(unit_file)
+        with open(self.systemctl_disable_fail, "w", encoding="utf-8") as fh:
+            fh.write("Failed to disable unit: Unit file okproxy-app.service does not exist.\n")
+        with open(self.systemctl_show_out, "w", encoding="utf-8") as fh:
+            fh.write("LoadState=not-found\nActiveState=inactive\nUnitFileState=\n")
+        self.run_inst("uninstall")
+        self.assertEqual(self.read_bytes(self.cfg_path), orig_cfg)
+        self.assertFalse(os.path.exists(okproxy_bin))
+
+    def test_n1_refuses_uninstall_when_multiline_modules_right_leaves_entry(self):
+        self.run_inst("install", "--binary", self.fake_bin)
+        okproxy_bin = os.path.join(self.home, ".local", "bin", "okproxy")
+        unit_file = os.path.join(self.home, ".config", "systemd", "user", "okproxy-app.service")
+
+        # Wrap modules-right across two lines after install
+        cfg_text = self.read_bytes(self.cfg_path).decode("utf-8")
+        wrapped_cfg = cfg_text.replace(
+            '"custom/net", "custom/okproxy",',
+            '"custom/net",\n    "custom/okproxy",',
+            1,
+        )
+        self.assertNotEqual(wrapped_cfg, cfg_text)
+        with open(self.cfg_path, "w", encoding="utf-8") as fh:
+            fh.write(wrapped_cfg)
+
+        # Uninstall MUST fail before modifying waybar config or removing files,
+        # and report the exact entry to remove manually
+        ures = self.run_inst("uninstall", check=False)
+        self.assertNotEqual(ures.returncode, 0, "uninstall must fail if module stays in multiline modules-right")
+        self.assertIn("custom/okproxy", ures.stderr)
+        self.assertIn("modules-right", ures.stderr)
+        self.assertEqual(self.read_bytes(self.cfg_path).decode("utf-8"), wrapped_cfg)
+        self.assertTrue(os.path.isfile(okproxy_bin))
+        self.assertTrue(os.path.isfile(unit_file))
+
+        # Also test module moved into modules-left: uninstall must refuse before changing anything
+        moved_cfg = cfg_text.replace(', "custom/okproxy"', "", 1).replace(
+            '"modules-left": [',
+            '"modules-left": ["custom/okproxy", ',
+            1,
+        )
+        with open(self.cfg_path, "w", encoding="utf-8") as fh:
+            fh.write(moved_cfg)
+        ures2 = self.run_inst("uninstall", check=False)
+        self.assertNotEqual(ures2.returncode, 0, "uninstall must fail if module remains in modules-left")
+        self.assertIn("modules-left", ures2.stderr)
+        self.assertEqual(self.read_bytes(self.cfg_path).decode("utf-8"), moved_cfg)
 
 
 if __name__ == "__main__":

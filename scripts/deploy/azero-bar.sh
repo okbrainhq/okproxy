@@ -361,24 +361,73 @@ def build_css_block_body():
     )
 
 
-def strip_cfg_edits(text):
-    """Remove only this mode's managed edits from waybar config."""
-    has_begin = CFG_BEGIN in text
-    has_end = CFG_END in text
-    if has_begin != has_end:
-        fail(f"{cfg_path} has mismatched {mode} markers; refusing to edit")
-    if not has_begin:
+def manual_cfg_removal_hint(reason):
+    return (
+        f"{cfg_path}: {reason}; refusing to modify {cfg_path}. "
+        f'Remove by hand: delete "{module_name}" from "modules-right" (or any other modules-* list) '
+        f'and delete only the "{module_name}": {{ ... }} entry and {mode} markers '
+        f"('{CFG_BEGIN.strip()}' / '{CFG_END.strip()}'), keeping any custom entries you added."
+    )
+
+
+def manual_css_removal_hint(reason):
+    return (
+        f"{css_path}: {reason}; refusing to modify {css_path}. "
+        f"Remove by hand: delete only the #{css_id} rules and {mode} markers "
+        f"('{CSS_BEGIN}' / '{CSS_END}'), keeping any custom styles you added."
+    )
+
+
+def check_cfg_module_absent(text, label):
+    parsed = parse_jsonc(text, label)
+    leftover_lists = [
+        k for k, v in parsed.items()
+        if k.startswith("modules-") and isinstance(v, list) and module_name in v
+    ]
+    has_def = module_name in parsed
+    if leftover_lists or has_def:
+        parts = []
+        if leftover_lists:
+            lists_s = ", ".join(f'"{k}"' for k in sorted(leftover_lists))
+            parts.append(f'remove "{module_name}" from {lists_s}')
+        if has_def:
+            parts.append(f'remove the "{module_name}" definition')
+        fail(
+            f"{cfg_path}: uninstall would leave '{module_name}' behind; refusing to modify {cfg_path}. "
+            f"Remove by hand in {cfg_path}: {' and '.join(parts)}."
+        )
+
+
+def strip_cfg_edits(text, manifest):
+    """Remove only this mode's verified managed edits from waybar config."""
+    begin_cnt = text.count(CFG_BEGIN)
+    end_cnt = text.count(CFG_END)
+    if begin_cnt == 0 and end_cnt == 0:
         return text, 0
+    if begin_cnt != 1 or end_cnt != 1:
+        fail(manual_cfg_removal_hint(f"has mismatched or duplicate {mode} markers"))
 
     block_re = re.compile(
         r"^" + re.escape(CFG_BEGIN) + r"\n.*?^" + re.escape(CFG_END) + r"\n",
         re.MULTILINE | re.DOTALL,
     )
-    text2, count = block_re.subn("", text, count=1)
-    if count == 0:
-        fail(f"{cfg_path} has malformed {mode} markers; refusing to edit")
+    m_block = block_re.search(text)
+    if not m_block:
+        fail(manual_cfg_removal_hint(f"has malformed {mode} markers"))
 
-    # Remove module from modules-right line
+    recorded_hash = manifest.get("config_block_sha256")
+    actual_hash = sha256_bytes(m_block.group(0).encode("utf-8"))
+    if not isinstance(recorded_hash, str) or actual_hash != recorded_hash:
+        fail(
+            manual_cfg_removal_hint(
+                f"managed {mode} block between markers was modified or is not recorded in {MANIFEST}"
+            )
+        )
+
+    text2 = text[:m_block.start()] + text[m_block.end():]
+    count = 1
+
+    # Remove module from single-line modules-right
     mod_token = f'"{module_name}"'
     mr_re = re.compile(r'^([ \t]*"modules-right"[ \t]*:[ \t]*\[)([^\n\]]*)(\][ \t]*,?[ \t]*)$', re.MULTILINE)
     m = mr_re.search(text2)
@@ -396,7 +445,7 @@ def strip_cfg_edits(text):
     return text2, count
 
 
-def apply_cfg_edits(text):
+def apply_cfg_edits(text, manifest):
     parsed = parse_jsonc(text, cfg_path)
     mr = parsed.get("modules-right")
     if not isinstance(mr, list) or not all(isinstance(x, str) for x in mr):
@@ -415,8 +464,8 @@ def apply_cfg_edits(text):
 
     working = text
     if already_managed:
-        working, _ = strip_cfg_edits(working)
-        parse_jsonc(working, f"{cfg_path} (after stripping previous managed block)")
+        working, _ = strip_cfg_edits(working, manifest)
+        check_cfg_module_absent(working, f"{cfg_path} (after stripping previous managed block)")
 
     mr_re = re.compile(r'^([ \t]*"modules-right"[ \t]*:[ \t]*\[)([^\n\]]*)(\][ \t]*,?[ \t]*)$', re.MULTILINE)
     m = mr_re.search(working)
@@ -430,43 +479,49 @@ def apply_cfg_edits(text):
     nm = net_re.search(working)
     if not nm:
         fail(f"{cfg_path}: expected single-line '\"custom/net\": {{ ... }},' definition; refusing to edit")
-    working = working[:nm.end()] + build_cfg_block() + working[nm.end():]
+    cfg_block = build_cfg_block()
+    working = working[:nm.end()] + cfg_block + working[nm.end():]
 
     final_parsed = parse_jsonc(working, f"{cfg_path} (proposed)")
     if module_name not in final_parsed.get("modules-right", []) or module_name not in final_parsed:
         fail("internal validation failed: proposed waybar config missing module")
-    return working, already_managed
+    return working, already_managed, cfg_block
 
 
-def strip_css_edits(text):
-    """Remove only this mode's managed block from style.css, preserving EOF newlines byte-for-byte."""
-    has_begin = CSS_BEGIN in text
-    has_end = CSS_END in text
-    if has_begin != has_end:
-        fail(f"{css_path} has mismatched {mode} markers; refusing to edit")
-    if not has_begin:
+def strip_css_edits(text, manifest):
+    """Remove only this mode's verified managed block from style.css, preserving EOF newlines byte-for-byte."""
+    begin_cnt = text.count(CSS_BEGIN)
+    end_cnt = text.count(CSS_END)
+    if begin_cnt == 0 and end_cnt == 0:
         return text, 0
+    if begin_cnt != 1 or end_cnt != 1:
+        fail(manual_css_removal_hint(f"has mismatched or duplicate {mode} markers"))
 
-    # Exact match for the leading newline + block + trailing newline we appended.
-    exact_re = re.compile(
-        r"\n" + re.escape(CSS_BEGIN) + r"\n.*?" + re.escape(CSS_END) + r"\n",
+    body_re = re.compile(
+        re.escape(CSS_BEGIN) + r"\n.*?" + re.escape(CSS_END) + r"\n",
         re.DOTALL,
     )
-    text2, count = exact_re.subn("", text, count=1)
-    if count:
-        return text2, count
+    m_body = body_re.search(text)
+    if not m_body:
+        fail(manual_css_removal_hint(f"has malformed {mode} markers"))
 
-    fallback_re = re.compile(
-        r"\n?" + re.escape(CSS_BEGIN) + r"\n.*?" + re.escape(CSS_END) + r"\n?",
-        re.DOTALL,
-    )
-    text2, count = fallback_re.subn("", text, count=1)
-    if count == 0:
-        fail(f"{css_path} has malformed {mode} markers; refusing to edit")
-    return text2, count
+    recorded_hash = manifest.get("style_block_sha256")
+    actual_hash = sha256_bytes(m_body.group(0).encode("utf-8"))
+    if not isinstance(recorded_hash, str) or actual_hash != recorded_hash:
+        fail(
+            manual_css_removal_hint(
+                f"managed {mode} block between markers was modified or is not recorded in {MANIFEST}"
+            )
+        )
+
+    start = m_body.start()
+    end = m_body.end()
+    if start > 0 and text[start - 1] == "\n":
+        start -= 1
+    return text[:start] + text[end:], 1
 
 
-def apply_css_edits(text):
+def apply_css_edits(text, manifest):
     has_begin = CSS_BEGIN in text
     has_end = CSS_END in text
     if has_begin != has_end:
@@ -476,21 +531,22 @@ def apply_css_edits(text):
         fail(f"{css_path} already styles '#{css_id}' without azero-bar.sh markers; refusing to overwrite")
     working = text
     if already_managed:
-        working, _ = strip_css_edits(working)
+        working, _ = strip_css_edits(working, manifest)
     body = build_css_block_body()
     if working == "":
-        return body, already_managed
-    return working + "\n" + body, already_managed
+        return body, already_managed, body
+    return working + "\n" + body, already_managed, body
 
 
 if subcmd == "preflight-install":
     check_waybar_not_symlink(require_exist=True)
+    manifest = load_manifest(MANIFEST)
     with open(cfg_path, "rb") as fh:
         cfg_bytes = fh.read()
     with open(css_path, "rb") as fh:
         css_bytes = fh.read()
-    apply_cfg_edits(cfg_bytes.decode("utf-8"))
-    apply_css_edits(css_bytes.decode("utf-8"))
+    apply_cfg_edits(cfg_bytes.decode("utf-8"), manifest)
+    apply_css_edits(css_bytes.decode("utf-8"), manifest)
     check_install_targets()
 
 elif subcmd == "record-file":
@@ -516,13 +572,14 @@ elif subcmd == "record-file":
 
 elif subcmd == "install-waybar":
     check_waybar_not_symlink(require_exist=True)
+    manifest = load_manifest(MANIFEST)
     with open(cfg_path, "rb") as fh:
         cfg_bytes = fh.read()
     with open(css_path, "rb") as fh:
         css_bytes = fh.read()
 
-    new_cfg_text, cfg_managed = apply_cfg_edits(cfg_bytes.decode("utf-8"))
-    new_css_text, css_managed = apply_css_edits(css_bytes.decode("utf-8"))
+    new_cfg_text, cfg_managed, cfg_block = apply_cfg_edits(cfg_bytes.decode("utf-8"), manifest)
+    new_css_text, css_managed, css_block = apply_css_edits(css_bytes.decode("utf-8"), manifest)
     new_cfg_bytes = new_cfg_text.encode("utf-8")
     new_css_bytes = new_css_text.encode("utf-8")
 
@@ -532,10 +589,10 @@ elif subcmd == "install-waybar":
         sys.exit(0)
 
     os.makedirs(meta_dir, exist_ok=True)
-    manifest = load_manifest(MANIFEST)
     manifest.setdefault("version", 2)
 
-    # Keep initial safety backups only; never overwrite an existing safety copy.
+    # Keep initial safety backups only; never overwrite an existing safety copy
+    # and never claim ownership of a pre-existing backup we did not write.
     if not os.path.lexists(CFG_ORIG):
         atomic_write(CFG_ORIG, cfg_bytes)
         manifest["config_orig_sha256"] = sha256_bytes(cfg_bytes)
@@ -554,21 +611,27 @@ elif subcmd == "install-waybar":
         "css_id": css_id,
         "config_path": cfg_path,
         "style_path": css_path,
+        "config_block_sha256": sha256_bytes(cfg_block.encode("utf-8")),
+        "style_block_sha256": sha256_bytes(css_block.encode("utf-8")),
     })
     save_manifest(manifest, MANIFEST)
     print(f"Updated {cfg_path} and {css_path} (safety backup in {meta_dir})")
 
 elif subcmd == "preflight-uninstall":
     check_waybar_not_symlink(require_exist=False)
+    manifest = load_manifest(MANIFEST)
     if os.path.isfile(cfg_path):
         with open(cfg_path, "r", encoding="utf-8") as fh:
             cfg_txt = fh.read()
-        new_cfg, changes = strip_cfg_edits(cfg_txt)
-        if changes:
-            parse_jsonc(new_cfg, f"{cfg_path} (after uninstall)")
+        new_cfg, changes = strip_cfg_edits(cfg_txt, manifest)
+        if changes or isinstance(manifest.get("config_block_sha256"), str):
+            check_cfg_module_absent(new_cfg, f"{cfg_path} (after uninstall)")
     if os.path.isfile(css_path):
         with open(css_path, "r", encoding="utf-8") as fh:
-            strip_css_edits(fh.read())
+            css_txt = fh.read()
+        new_css, changes = strip_css_edits(css_txt, manifest)
+        if changes and (CSS_BEGIN in new_css or CSS_END in new_css):
+            fail(manual_css_removal_hint(f"uninstall would leave {mode} markers behind"))
 
 elif subcmd == "check-file":
     if len(extra_args) != 2:
@@ -578,42 +641,73 @@ elif subcmd == "check-file":
 
 elif subcmd == "uninstall-waybar":
     check_waybar_not_symlink(require_exist=False)
+    manifest = load_manifest(MANIFEST)
 
-    def strip_one(path, strip_fn, validate_jsonc=False):
-        if not os.path.isfile(path):
+    def strip_cfg_file():
+        if not os.path.isfile(cfg_path):
             return "missing"
-        with open(path, "rb") as fh:
+        with open(cfg_path, "rb") as fh:
             cur_bytes = fh.read()
         cur_text = cur_bytes.decode("utf-8")
-        new_text, changes = strip_fn(cur_text)
+        new_text, changes = strip_cfg_edits(cur_text, manifest)
+        if changes or isinstance(manifest.get("config_block_sha256"), str):
+            check_cfg_module_absent(new_text, f"{cfg_path} (after uninstall)")
         if changes == 0:
-            return f"unchanged ({path})"
-        if validate_jsonc:
-            parse_jsonc(new_text, f"{path} (after uninstall)")
+            return f"unchanged ({cfg_path})"
         if dry_run:
-            return f"remove managed block ({path})"
-        atomic_write(path, new_text.encode("utf-8"))
-        return f"removed managed block ({path})"
+            return f"remove managed block ({cfg_path})"
+        atomic_write(cfg_path, new_text.encode("utf-8"))
+        return f"removed managed block ({cfg_path})"
 
-    r_cfg = strip_one(cfg_path, strip_cfg_edits, validate_jsonc=True)
-    r_css = strip_one(css_path, strip_css_edits, validate_jsonc=False)
+    def strip_css_file():
+        if not os.path.isfile(css_path):
+            return "missing"
+        with open(css_path, "rb") as fh:
+            cur_bytes = fh.read()
+        cur_text = cur_bytes.decode("utf-8")
+        new_text, changes = strip_css_edits(cur_text, manifest)
+        if changes and (CSS_BEGIN in new_text or CSS_END in new_text):
+            fail(manual_css_removal_hint(f"uninstall would leave {mode} markers behind"))
+        if changes == 0:
+            return f"unchanged ({css_path})"
+        if dry_run:
+            return f"remove managed block ({css_path})"
+        atomic_write(css_path, new_text.encode("utf-8"))
+        return f"removed managed block ({css_path})"
+
+    r_cfg = strip_cfg_file()
+    r_css = strip_css_file()
     prefix = "[dry-run] " if dry_run else ""
     print(f"{prefix}waybar config: {r_cfg}")
     print(f"{prefix}waybar style:  {r_css}")
 
 elif subcmd == "cleanup-meta":
+    manifest = load_manifest(MANIFEST)
+    for orig, live, hash_key in (
+        (CFG_ORIG, cfg_path, "config_orig_sha256"),
+        (CSS_ORIG, css_path, "style_orig_sha256"),
+    ):
+        if not os.path.lexists(orig):
+            continue
+        expected = manifest.get(hash_key)
+        if os.path.islink(orig) or not os.path.isfile(orig):
+            print(f"Keeping backup {orig} (not a regular file recorded by this installation)")
+        elif not isinstance(expected, str):
+            print(f"Keeping backup {orig} (not recorded as owned by this installation)")
+        elif sha256_file(orig) != expected:
+            print(f"Keeping backup {orig} (modified since it was recorded)")
+        elif not os.path.exists(live):
+            print(f"Keeping safety backup {orig} ({live} is missing)")
+        elif dry_run:
+            print(f"[dry-run] remove safety backup {orig}")
+        else:
+            os.unlink(orig)
     if dry_run:
-        if os.path.isdir(meta_dir):
-            print(f"[dry-run] remove {meta_dir}")
+        if os.path.lexists(MANIFEST):
+            print(f"[dry-run] remove {MANIFEST}")
         sys.exit(0)
     if os.path.lexists(MANIFEST):
         os.unlink(MANIFEST)
-    for orig, live in ((CFG_ORIG, cfg_path), (CSS_ORIG, css_path)):
-        if os.path.lexists(orig):
-            if os.path.exists(live):
-                os.unlink(orig)
-            else:
-                print(f"Keeping safety backup {orig} ({live} is missing)")
     for d in (meta_dir, os.path.dirname(meta_dir)):
         try:
             os.rmdir(d)
@@ -866,16 +960,30 @@ do_uninstall() {
             if [ "$DRY_RUN" -eq 1 ]; then
                 say "[dry-run] stop/disable $UNIT_NAME and remove $UNIT_PATH"
             else
-                if command -v systemctl >/dev/null 2>&1; then
-                    systemctl --user disable --now "$UNIT_NAME" 2>/dev/null || true
+                command -v systemctl >/dev/null 2>&1 || die "systemctl not found; cannot stop $UNIT_NAME (leaving installed files and manifest intact)"
+                local sc_out=""
+                if sc_out=$(systemctl --user disable --now "$UNIT_NAME" 2>&1); then
+                    [ -n "$sc_out" ] && say "$sc_out"
+                else
+                    local show_out="" load_state="" active_state=""
+                    if show_out=$(systemctl --user show -p LoadState -p ActiveState -p UnitFileState "$UNIT_NAME" 2>/dev/null); then
+                        load_state=$(printf '%s\n' "$show_out" | sed -n 's/^LoadState=//p' | head -n1)
+                        active_state=$(printf '%s\n' "$show_out" | sed -n 's/^ActiveState=//p' | head -n1)
+                    fi
+                    if [ "$load_state" = "not-found" ] && [ "$active_state" = "inactive" ]; then
+                        say "Unit $UNIT_NAME is already absent and inactive."
+                    else
+                        if [ -n "$sc_out" ]; then
+                            printf '%s\n' "$sc_out" >&2
+                        fi
+                        die "failed to stop/disable $UNIT_NAME; leaving installed files and manifest intact so you can retry"
+                    fi
                 fi
                 if [ "$unit_state" = "owned" ]; then
                     rm -f "$UNIT_PATH"
                     say "Removed $UNIT_PATH"
                 fi
-                if command -v systemctl >/dev/null 2>&1; then
-                    systemctl --user daemon-reload 2>/dev/null || true
-                fi
+                systemctl --user daemon-reload || say "Warning: systemctl --user daemon-reload failed"
             fi
             ;;
         missing)

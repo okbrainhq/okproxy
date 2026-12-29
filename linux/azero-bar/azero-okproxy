@@ -43,7 +43,8 @@ ICON_FAILED = "\U000F0EE2"         # shield-alert
 ICON_OFFLINE = "\U000F099F"        # shield-off-outline
 
 WIDTH = 440
-MAX_LINE_BYTES = 64 * 1024
+MAX_CMD_BYTES = 64 * 1024
+MAX_STATUS_LINE_BYTES = 2 * 1024 * 1024
 RECONNECT_BACKOFF_MS = (1000, 2000, 5000)
 
 CSS = b"""
@@ -98,6 +99,51 @@ def format_key_target(target):
     if t:
         return "Target: %s" % t, True
     return "Target: not set", False
+
+
+def format_key_meta(entry, now=None):
+    """Return (display_text, is_error_or_warning) for a key's expiry and state line."""
+    kstate = entry.get("state") or "ok"
+    expires = entry.get("expires") or ""
+    server_state = entry.get("serverState") or "unchecked"
+
+    parts = []
+    exp_text, exp_warn = format_expiry(expires, now=now)
+    if exp_text:
+        parts.append(exp_text)
+    if kstate != "ok":
+        parts.append("State: %s" % kstate)
+        if server_state == "accepted":
+            parts.append("server accepted")
+        elif server_state == "refused":
+            parts.append("server refused")
+    else:
+        if server_state == "accepted":
+            parts.append("File OK")
+            parts.append("server accepted")
+        elif server_state == "refused":
+            parts.append("File OK")
+            parts.append("server refused")
+        else:
+            parts.append("File OK, not checked by the server yet")
+    is_err = bool(kstate != "ok" or server_state == "refused" or exp_warn)
+    return " · ".join(parts), is_err
+
+
+def format_limit_size(n):
+    if n >= 1024 * 1024 and n % (1024 * 1024) == 0:
+        return "%d MiB" % (n // (1024 * 1024))
+    if n >= 1024 and n % 1024 == 0:
+        return "%d KiB" % (n // 1024)
+    return "%d bytes" % n
+
+
+def oversized_status_message(limit_bytes=None):
+    lim = MAX_STATUS_LINE_BYTES if limit_bytes is None else limit_bytes
+    return (
+        "Status update from OkProxy is too large for the menu (over %s). "
+        "Open settings to manage keys." % format_limit_size(lim)
+    )
 
 
 def error_needs_settings(message, pending_use_no_target=False):
@@ -167,9 +213,16 @@ def state_label(state, reconnects=0):
     return "App not running"
 
 
-def bar_state(connected, status, identities=None, dev=False, socket_path=""):
+def bar_state(connected, status, identities=None, dev=False, socket_path="", protocol_error=""):
     """Compute (icon, tooltip, css_class) for waybar from the latest backend state."""
     title = "OkProxy (dev)" if dev else "OkProxy"
+    if connected and protocol_error:
+        lines = [
+            "%s: Status update too large" % title,
+            protocol_error,
+            "Click: %s panel" % title,
+        ]
+        return ICON_FAILED, "\n".join(lines), "failed"
     if not connected or not status:
         lines = ["%s: App not running" % title]
         if socket_path:
@@ -258,18 +311,29 @@ def parse_menu_line(raw_line):
 class MenuSocketClient:
     """Async Unix stream socket client driven by GLib.MainLoop with auto-reconnect."""
 
-    def __init__(self, socket_path, on_state=None, on_url=None, on_error=None, on_disconnect=None):
+    def __init__(
+        self,
+        socket_path,
+        on_state=None,
+        on_url=None,
+        on_error=None,
+        on_disconnect=None,
+        on_protocol_error=None,
+    ):
         self.socket_path = socket_path
         self.on_state = on_state
         self.on_url = on_url
         self.on_error = on_error
         self.on_disconnect = on_disconnect
+        self.on_protocol_error = on_protocol_error
 
         self.sock = None
         self.watch_id = 0
         self.reconnect_id = 0
         self.backoff_idx = 0
         self.buf = b""
+        self.discarding_overlong = False
+        self.protocol_error = ""
         self.connected = False
         self.closed = False
 
@@ -326,6 +390,8 @@ class MenuSocketClient:
             return
         self.sock = s
         self.buf = b""
+        self.discarding_overlong = False
+        self.protocol_error = ""
         self.connected = True
         self.backoff_idx = 0
         self.watch_id = GLib.io_add_watch(
@@ -346,6 +412,8 @@ class MenuSocketClient:
                 pass
             self.sock = None
         self.buf = b""
+        self.discarding_overlong = False
+        self.protocol_error = ""
         was = self.connected
         self.connected = False
         if notify and was:
@@ -357,6 +425,11 @@ class MenuSocketClient:
     def _notify_disconnect(self):
         if self.on_disconnect:
             self.on_disconnect()
+
+    def _notify_protocol_error(self, message):
+        self.protocol_error = message
+        if self.on_protocol_error:
+            self.on_protocol_error(message)
 
     def _on_io(self, _fd, cond):
         if self.sock is None:
@@ -372,19 +445,26 @@ class MenuSocketClient:
                 self._drop_socket(notify=True)
                 self._schedule_reconnect()
                 return False
+            if self.discarding_overlong:
+                nl = chunk.find(b"\n")
+                if nl == -1:
+                    return True
+                chunk = chunk[nl + 1:]
+                self.discarding_overlong = False
             self.buf += chunk
             while b"\n" in self.buf:
                 raw, self.buf = self.buf.split(b"\n", 1)
-                if len(raw) > MAX_LINE_BYTES:
+                if len(raw) > MAX_STATUS_LINE_BYTES:
+                    self._notify_protocol_error(oversized_status_message())
                     continue
                 line = raw.decode("utf-8", errors="replace").strip()
                 if line:
                     self._handle_line(line)
-            if len(self.buf) > MAX_LINE_BYTES:
-                # Overlong line without newline; drop and reconnect cleanly.
-                self._drop_socket(notify=True)
-                self._schedule_reconnect()
-                return False
+            if len(self.buf) > MAX_STATUS_LINE_BYTES:
+                # Overlong line without newline yet; discard until '\n' without dropping the socket.
+                self.buf = b""
+                self.discarding_overlong = True
+                self._notify_protocol_error(oversized_status_message())
         if cond & (GLib.IO_ERR | GLib.IO_HUP):
             self._drop_socket(notify=True)
             self._schedule_reconnect()
@@ -398,6 +478,7 @@ class MenuSocketClient:
             if self.on_url:
                 self.on_url(payload)
         elif kind == "state":
+            self.protocol_error = ""
             self.status = payload["status"]
             self.autostart = payload["autostart"]
             self.identities = payload["identities"]
@@ -412,7 +493,7 @@ class MenuSocketClient:
         if not self.connected or self.sock is None:
             return False, "OkProxy app is not running."
         raw = (json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
-        if len(raw) > MAX_LINE_BYTES:
+        if len(raw) > MAX_CMD_BYTES:
             return False, "Command is too large."
         try:
             self.sock.sendall(raw)
@@ -434,8 +515,15 @@ def bar_main(socket_path, dev=False):
             sys.stdout.buffer.flush()
             initial_sent[0] = True
 
-    def emit(connected, status, identities):
-        icon, tip, cls = bar_state(connected, status, identities, dev=dev, socket_path=socket_path)
+    def emit(connected, status, identities, protocol_error=""):
+        icon, tip, cls = bar_state(
+            connected,
+            status,
+            identities,
+            dev=dev,
+            socket_path=socket_path,
+            protocol_error=protocol_error,
+        )
         try:
             write_line(format_bar_json(icon, tip, cls))
         except BrokenPipeError:
@@ -443,15 +531,19 @@ def bar_main(socket_path, dev=False):
 
     client = MenuSocketClient(
         socket_path,
-        on_state=lambda st, _auto, ids: emit(True, st, ids),
-        on_disconnect=lambda: emit(False, None, []),
+        on_state=lambda st, _auto, ids: emit(True, st, ids, ""),
+        on_protocol_error=lambda msg: emit(True, client.status, client.identities, msg),
+        on_disconnect=lambda: emit(False, None, [], ""),
     )
 
     loop = GLib.MainLoop()
 
     def ensure_initial():
         if not initial_sent[0]:
-            emit(client.connected and client.status is not None, client.status, client.identities)
+            connected_ready = client.connected and (
+                client.status is not None or bool(client.protocol_error)
+            )
+            emit(connected_ready, client.status, client.identities, client.protocol_error)
         return False
 
     GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, 15, lambda: (loop.quit(), False)[1])  # SIGTERM
@@ -563,6 +655,7 @@ def run_panel(socket_path, dev=False):
                 on_url=self.on_url,
                 on_error=self.on_backend_error,
                 on_disconnect=self.on_disconnect,
+                on_protocol_error=self.on_protocol_error,
             )
 
             self.build()
@@ -720,8 +813,13 @@ def run_panel(socket_path, dev=False):
 
         def on_state(self, _status, _autostart, _identities):
             self.pending_use_no_target = False
-            if self.last_action_msg[1] == "dim":
+            if self.last_action_msg[1] == "dim" or "too large for the menu" in self.last_action_msg[0]:
                 self.set_msg("", None)
+            self.refresh()
+
+        def on_protocol_error(self, message):
+            self.pending_use_no_target = False
+            self.set_msg(message, "err", offer_settings=True)
             self.refresh()
 
         def on_backend_error(self, message):
@@ -772,6 +870,26 @@ def run_panel(socket_path, dev=False):
             reconnects = int(st.get("reconnects") or 0)
             active_name = st.get("name") or ""
             err_text = st.get("error") or ""
+
+            if self.client.connected and self.client.protocol_error:
+                has_url = bool(self.client.url)
+                self.status_line.set_text("Status update too large")
+                self._set_label_class(self.status_line, "err")
+                self.status_err.set_text(self.client.protocol_error)
+                self.status_err.show()
+                self.server_val.set_text("—")
+                self.domains_val.set_text("—")
+                self.target_val.set_text("—")
+                self.toggle_btn.set_label("Start")
+                self.toggle_btn.set_sensitive(False)
+                self.autostart_btn.set_sensitive(False)
+                self.add_key_btn.set_sensitive(False)
+                self.settings_btn.set_sensitive(has_url)
+                self.msg_action_btn.set_sensitive(has_url)
+                self.url_hint.set_text(self.client.url.replace("http://", "").rstrip("/") if has_url else "")
+                self._refresh_keys([], online=False, protocol_error=self.client.protocol_error)
+                self.dump_geometry()
+                return
 
             if not online:
                 self.status_line.set_text("App not running")
@@ -845,16 +963,24 @@ def run_panel(socket_path, dev=False):
             self._refresh_keys(self.client.identities, online=True)
             self.dump_geometry()
 
-        def _refresh_keys(self, identities, online=True):
-            sig = (online, json.dumps(identities, sort_keys=True))
+        def _refresh_keys(self, identities, online=True, protocol_error=""):
+            sig = (online, protocol_error, json.dumps(identities, sort_keys=True))
             if sig == self.keys_signature and self.key_list_box.get_children():
                 return
             self.keys_signature = sig
 
             for child in self.key_list_box.get_children():
                 self.key_list_box.remove(child)
-            for k in [k for k in self.ids if k.startswith(("key:", "key-target:", "use:"))]:
+            for k in [k for k in self.ids if k.startswith(("key:", "key-target:", "key-meta:", "use:"))]:
                 del self.ids[k]
+
+            if protocol_error:
+                self.key_list_box.pack_start(
+                    self.label("Status update is too large for the menu. Open settings to view and manage keys.", "dim", wrap=True),
+                    False, False, 6,
+                )
+                self.key_list_box.show_all()
+                return
 
             if not online:
                 self.key_list_box.pack_start(
@@ -924,21 +1050,20 @@ def run_panel(socket_path, dev=False):
                 )
                 card.pack_start(target_lab, False, False, 0)
 
-                # Line 4: expiry + state (+ serverState only when accepted or refused)
-                meta_parts = []
-                exp_text, exp_warn = format_expiry(expires)
-                if exp_text:
-                    meta_parts.append(exp_text)
-                if kstate != "ok":
-                    meta_parts.append("State: %s" % kstate)
-                else:
-                    meta_parts.append("ok")
-                if server_state == "accepted":
-                    meta_parts.append("server accepted")
-                elif server_state == "refused":
-                    meta_parts.append("server refused")
-                meta_cls = "err" if (kstate != "ok" or server_state == "refused" or exp_warn) else "dim"
-                card.pack_start(self.label(" · ".join(meta_parts), meta_cls, wrap=True), False, False, 0)
+                # Line 4: expiry + file/server state
+                meta_text, meta_is_err = format_key_meta(entry)
+                meta_cls = "err" if meta_is_err else "dim"
+                card.pack_start(
+                    self.label(
+                        meta_text,
+                        meta_cls,
+                        ("key-meta:" + key_id) if key_id else None,
+                        wrap=True,
+                    ),
+                    False,
+                    False,
+                    0,
+                )
 
                 if kerr:
                     card.pack_start(self.label(kerr, "err", wrap=True), False, False, 0)
