@@ -253,7 +253,7 @@ Once `app1.new.example.com` is live:
 
 For macOS clients, follow [docs/mac-fresh.md](mac-fresh.md) to install
 `OkProxy Go.app` side by side in `~/Applications` (`~/.okproxy-go`, no `sudo`),
-or embed `okproxy client` in OkBrainCC (see [README.md](../README.md#okbraincc-integration)).
+or run the standalone `okproxy client` / `okproxy app` CLI (see [docs/client.md](client.md#macos)).
 
 ## 6. How to Update
 
