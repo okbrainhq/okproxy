@@ -74,7 +74,7 @@ or the legacy macOS app:
   lanes, expiry, traffic, errors), and `--exit-on-stdin-eof` ensures the tunnel
   stops cleanly whenever OkBrainCC exits. See [docs/client.md](docs/client.md#status-for-other-programs).
 - **Same CA & lock safety:** Issue OkBrainCC its own `.okproxy` identity from
-  your new server's CA (`okproxy ca issue-client`). Because `okproxy client` and
+  your new server's CA (`./okproxy.sh ca issue-client`). Because `okproxy client` and
   `OkProxy Go.app` share the per-identity lock (`~/.okproxy-locks/`), two
   processes on the same Mac cannot accidentally use the same identity at once.
 
@@ -83,30 +83,30 @@ or the legacy macOS app:
 You need Go 1.27.4 or newer, and any local web app (here on port 3000):
 
 ```bash
-CGO_ENABLED=0 go build -o okproxy ./cmd/okproxy
+scripts/build-go.sh
 mkdir demo
 ```
 
 **1. Create a fresh CA, server identity, client identity, and registry:**
 
 ```bash
-./okproxy ca init         --dir demo/ca
-./okproxy ca issue-server --dir demo/ca --host 127.0.0.1 --out demo/server.okproxy
-./okproxy ca issue-client --dir demo/ca --name laptop --domain app.example.test \
-                          --server 127.0.0.1:9443 --out demo/laptop.okproxy
-./okproxy ca export       --dir demo/ca --install demo/registry.json
+./okproxy.sh ca init         --dir demo/ca
+./okproxy.sh ca issue-server --dir demo/ca --host 127.0.0.1 --out demo/server.okproxy
+./okproxy.sh ca issue-client --dir demo/ca --name laptop --domain app.example.test \
+                             --server 127.0.0.1:9443 --out demo/laptop.okproxy
+./okproxy.sh ca export       --dir demo/ca --install demo/registry.json
 ```
 
 **2. Start the server** (port 9443 for clients, 127.0.0.1:8080 for local HTTP):
 
 ```bash
-./okproxy server --identity demo/server.okproxy --registry demo/registry.json
+./okproxy.sh server --identity demo/server.okproxy --registry demo/registry.json
 ```
 
 **3. Start the client** in another terminal:
 
 ```bash
-./okproxy client --identity demo/laptop.okproxy --target localhost:3000
+./okproxy.sh client --identity demo/laptop.okproxy --target localhost:3000
 ```
 
 **4. Test it** in a third terminal:
@@ -115,7 +115,7 @@ mkdir demo
 curl -H 'Host: app.example.test' http://127.0.0.1:8080/
 ```
 
-`./okproxy app` runs the same client with its embedded OkCore web UI at
+`./okproxy.sh app` runs the same client with its embedded OkCore web UI at
 `http://127.0.0.1:4781/` (storing state in `~/.okproxy-go`, separate from any
 legacy `~/.okproxy`). Delete `demo/` when done — it holds private keys.
 
@@ -123,7 +123,7 @@ legacy `~/.okproxy`). Delete `demo/` when done — it holds private keys.
 
 | | Where | State |
 |---|---|---|
-| **Go (active)** | `cmd/`, `internal/`, `web/`, `macos/`, `scripts/build-go.sh`, `scripts/deploy/{server,client,lib}-go.sh`, `scripts/deploy/mac-fresh.sh` | current version; use the fresh-server guides above |
+| **Go (active)** | `cmd/`, `internal/`, `web/`, `macos/`, `okproxy.sh`, `scripts/build-go.sh`, `scripts/deploy/{server,client,lib}-go.sh`, `scripts/deploy/mac-fresh.sh` | current version; use the fresh-server guides above |
 | **Legacy Node (untouched)** | `apps/`, `packages/`, `macos-client/`, `scripts/deploy/setup-*.sh` | kept untouched until the old deployment is retired: [docs/legacy-node.md](docs/legacy-node.md) |
 
 **Do not delete or modify the Node code before retiring the old deployment.**
@@ -148,12 +148,14 @@ Old in-place migration instructions (`docs/deploy.md` sections 4–5) and
 
 ```bash
 scripts/build-go.sh               # dist/: static Linux & macOS binaries (amd64/arm64) + SHA256SUMS
+./okproxy.sh version              # run the matching dist/ binary for this host (Linux/macOS, amd64/arm64)
 macos/scripts/build.sh --prod     # macos/dist/OkProxy Go.app (on macOS, Swift + AppKit only)
 macos/scripts/build.sh --dev      # macos/dist/OkProxy Go-Dev.app
 
 gofmt -l cmd internal tests web   # formatting check
 go vet ./...                      # static analysis
 go test -race -count=1 ./...      # full Go test suite (temp dirs + loopback only)
+sh tests/okproxy_sh_test.sh       # root ./okproxy.sh launcher tests (temp copies + fake uname)
 node --test tests/web/*.mjs       # web UI view logic tests
 macos/scripts/test.sh             # Swift unit + bundle isolation tests (on macOS)
 ```

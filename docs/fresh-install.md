@@ -35,22 +35,17 @@ tunnel server):
 # Build static Linux and macOS binaries + SHA256SUMS into dist/
 scripts/build-go.sh
 
-# Helper pointing to the binary for your admin computer (adjust OS/arch)
-okproxy() { "$PWD/dist/okproxy-linux-amd64" "$@"; }
-# On Apple Silicon macOS:
-# okproxy() { "$PWD/dist/okproxy-darwin-arm64" "$@"; }
-
 # 1. Initialize a new CA (writes unencrypted ca.key by default;
 #    pass --passphrase to encrypt it in ca.sealed with >= 16 characters)
-okproxy ca init
+./okproxy.sh ca init
 
 # 2. Issue the server identity for the new tunnel hostname
-okproxy ca issue-server \
+./okproxy.sh ca issue-server \
   --host new-tunnel.example.com \
   --out ~/new-server.okproxy
 
 # 3. Export the initial registry (generation 2 after issue-server)
-okproxy ca export --install ~/new-registry.json
+./okproxy.sh ca export --install ~/new-registry.json
 ```
 
 Back up `~/.okproxy-ca/` (`ca.key` or `ca.sealed`, plus `registry.json`) to an
@@ -61,7 +56,7 @@ directory private and never copy it to a server or client.
 **Deleting the CA keys after setup (supported option).** If you do not want this
 CA to ever issue additional identities, you can delete `ca.key` (or `ca.sealed`)
 once the server and all clients are set up and verified. Keep `registry.json`
-(it holds no secrets) if you still want `okproxy ca list`, `ca revoke`, and
+(it holds no secrets) if you still want `./okproxy.sh ca list`, `ca revoke`, and
 `ca export` to work. Consequence: once the CA keys are deleted, identities
 cannot be renewed, so they stop working when they expire (365 days), and
 replacing them requires creating a new CA and new files for the server and every
@@ -177,14 +172,14 @@ Add one client at a time so each service is verified independently.
 On your admin machine:
 
 ```bash
-okproxy ca issue-client \
+./okproxy.sh ca issue-client \
   --name app1 \
   --domain app1.new.example.com \
   --server new-tunnel.example.com:9443 \
   --out ~/app1.okproxy
 
 # If using Option A (no SSH), export and copy the updated registry to the server:
-okproxy ca export --install ~/new-registry.json
+./okproxy.sh ca export --install ~/new-registry.json
 ```
 
 Publish the updated registry to the new server (this reloads live within 5 s
@@ -305,14 +300,14 @@ copy after first install.)
 
 ## 7. Renewal and Revocation
 
-Identities are valid for 365 days (`okproxy ca list` flags those with < 30 days
+Identities are valid for 365 days (`./okproxy.sh ca list` flags those with < 30 days
 left; `server-go.sh status` prints the server expiry date).
 
 **Renew the server identity** (keys stay unchanged, so clients need no changes):
 
 ```bash
 # Copy current /var/lib/okproxy/server.okproxy to your admin machine (mode 0600), then:
-okproxy ca issue-server --host new-tunnel.example.com --renew --current ~/server.okproxy --out ~/server-renewed.okproxy
+./okproxy.sh ca issue-server --host new-tunnel.example.com --renew --current ~/server.okproxy --out ~/server-renewed.okproxy
 # Set SERVER_IDENTITY=~/server-renewed.okproxy in .deploy.server-go, then:
 scripts/deploy/server-go.sh update --local   # or: update
 rm -f ~/server.okproxy ~/server-renewed.okproxy
@@ -322,7 +317,7 @@ rm -f ~/server.okproxy ~/server-renewed.okproxy
 immediately — do not run this through the client tunnel being replaced):
 
 ```bash
-okproxy ca issue-client --name app1 --domain app1.new.example.com \
+./okproxy.sh ca issue-client --name app1 --domain app1.new.example.com \
   --server new-tunnel.example.com:9443 --replace --out ~/app1.okproxy
 scripts/deploy/server-go.sh registry --local && scripts/deploy/client-go.sh update --local
 rm -f ~/app1.okproxy
@@ -331,7 +326,7 @@ rm -f ~/app1.okproxy
 **Revoke a client**:
 
 ```bash
-okproxy ca revoke app1
+./okproxy.sh ca revoke app1
 scripts/deploy/server-go.sh registry --local
 ```
 

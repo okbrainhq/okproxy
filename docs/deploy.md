@@ -85,21 +85,16 @@ cp .deploy.server-go.example .deploy.server-go   # then edit it
 cp .deploy.client-go.example .deploy.client-go   # only for Linux clients
 ```
 
-`okproxy` below is the binary for your computer, for example:
-
-```bash
-okproxy() { "$PWD/dist/okproxy-darwin-arm64" "$@"; }
-```
-
-Create the CA once, on a computer that is not the server. Read
+Create the CA once, on a computer that is not the server (`./okproxy.sh` runs
+the matching `dist/` binary for your host). Read
 [pq-security.md](pq-security.md) for what it protects.
 
 ```bash
-okproxy ca init
-okproxy ca issue-server --host tunnel.example.com --out ~/server.okproxy
+./okproxy.sh ca init
+./okproxy.sh ca issue-server --host tunnel.example.com --out ~/server.okproxy
 ```
 
-`--host` is the name that clients connect to. `okproxy ca init` writes an
+`--host` is the name that clients connect to. `./okproxy.sh ca init` writes an
 unencrypted CA (`ca.key`) by default, relying on file permissions and disk
 encryption; pass `--passphrase` to encrypt it in `ca.sealed`. Keep the directory
 private and never put it on the server. Copy `~/.okproxy-ca` to an offline place
@@ -133,7 +128,7 @@ Summary for a brand-new server (no Node or Caddy):
    the registry separately:
 
    ```bash
-   okproxy ca issue-client --name nas --domain nas.new.example.com \
+   ./okproxy.sh ca issue-client --name nas --domain nas.new.example.com \
      --server new-tunnel.example.com:9443 --out ~/nas.okproxy
    scripts/deploy/server-go.sh registry --local       # or: registry
    ```
@@ -272,7 +267,7 @@ scripts/deploy/server-go.sh end-legacy
 
 After some days, remove the rest. **From here there is no way back to Node.**
 
-1. Canary: quit the dev app, then `okproxy ca revoke canary` and
+1. Canary: quit the dev app, then `./okproxy.sh ca revoke canary` and
    `scripts/deploy/server-go.sh registry`.
 2. Mac: `rm -rf ~/.okproxy/{node,repo,certs,rollback}`.
 3. Server: `sudo rm -rf /etc/systemd/system/okproxy.service /opt/okproxy` and
@@ -335,7 +330,7 @@ scripts/deploy/mac-fresh.sh install --restart
 
 ## 7. Renewal
 
-Identities last 365 days. `okproxy ca list` marks those with less than 30 days
+Identities last 365 days. `./okproxy.sh ca list` marks those with less than 30 days
 left, and `server-go.sh status` shows the date of the server. Put it in your
 calendar: nothing renews them for you.
 
@@ -345,7 +340,7 @@ file first:
 ```bash
 ssh -t deploy@tunnel.example.com 'sudo install -m 600 -o "$USER" /var/lib/okproxy/server.okproxy server.okproxy'
 scp deploy@tunnel.example.com:server.okproxy . && ssh deploy@tunnel.example.com rm server.okproxy
-okproxy ca issue-server --host tunnel.example.com --renew --current server.okproxy
+./okproxy.sh ca issue-server --host tunnel.example.com --renew --current server.okproxy
 ```
 
 Set `SERVER_IDENTITY=server-renewed.okproxy`, then:
@@ -360,7 +355,7 @@ file, its domain is offline.** So do both steps directly after each other, and n
 through the tunnel that you are renewing.
 
 ```bash
-okproxy ca issue-client --name nas --domain nas.example.com \
+./okproxy.sh ca issue-client --name nas --domain nas.example.com \
   --server tunnel.example.com:9443 --replace --out ~/nas.okproxy
 scripts/deploy/server-go.sh registry && scripts/deploy/client-go.sh update
 ```
@@ -373,7 +368,7 @@ OkProxy from its menu on the Mac and import the file.
 A lost or stolen client:
 
 ```bash
-okproxy ca revoke nas
+./okproxy.sh ca revoke nas
 scripts/deploy/server-go.sh registry
 ```
 

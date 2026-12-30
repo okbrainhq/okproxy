@@ -28,9 +28,9 @@ version and `--legacy-dir` clients do not have these properties.
 - **The server and the client themselves.** The server decrypts public traffic
   and passes it into the tunnel. Whoever controls the server sees everything.
   The client talks plain HTTP to its target.
-- **Unencrypted CA files.** By default, `okproxy ca init` writes unencrypted CA
+- **Unencrypted CA files.** By default, `./okproxy.sh ca init` writes unencrypted CA
   private keys to `ca.key`, relying on file permissions (`0700` directory, `0600`
-  file) and disk encryption. Use `okproxy ca init --passphrase` to encrypt the CA
+  file) and disk encryption. Use `./okproxy.sh ca init --passphrase` to encrypt the CA
   keys into `ca.sealed` instead.
 - **Stolen identity files.** `*.okproxy` holds both private keys, unencrypted,
   because the service has to start on its own. Having two algorithms does not
@@ -117,7 +117,7 @@ certification.
 | `server.okproxy` | Tunnel server | **Yes** |
 | `NAME.okproxy` | The client's computer | **Yes** |
 
-- Keep the CA off the public server. By default, `okproxy ca init` creates an
+- Keep the CA off the public server. By default, `./okproxy.sh ca init` creates an
   unencrypted `ca.key`, which relies on file permissions (`0700` directory, `0600`
   file) and disk encryption. Pass `--passphrase` (or `--passphrase-fd N`) to
   encrypt the CA in `ca.sealed` with a passphrase of at least 16 characters.
@@ -133,7 +133,7 @@ certification.
   replacing them requires creating a new CA and issuing new files for the server
   and every client.
 - **Fresh server deployment.** When standing up a new Go server while leaving
-  an older system untouched, create a new, independent CA (`okproxy ca init` in
+  an older system untouched, create a new, independent CA (`./okproxy.sh ca init` in
   a fresh `--dir`), issue the new server identity first, then issue client
   identities against that new server host. Each client file embeds the new CA
   roots and pins the new server's ML-DSA-87 and P-384 public key hashes, so a
@@ -144,16 +144,16 @@ certification.
   The program refuses them otherwise.
 - Move an identity file over a trusted channel such as `scp`, then delete the
   original. It also tells the client which CA and which server keys to trust,
-  so compare them with `okproxy ca inspect FILE`.
+  so compare them with `./okproxy.sh ca inspect FILE`.
 - The CA lasts 5 years, identities 365 days. Renewal is manual. `ca list`
   marks identities with less than 30 days left.
 
 ```
-okproxy ca init
-okproxy ca issue-server --host tunnel.example.com
-okproxy ca issue-client --name mac --domain app.example.com --server tunnel.example.com:9443
-okproxy ca export --install registry.json      # copy to the server, replace by rename
-okproxy ca revoke mac                          # then export and install again
+./okproxy.sh ca init
+./okproxy.sh ca issue-server --host tunnel.example.com
+./okproxy.sh ca issue-client --name mac --domain app.example.com --server tunnel.example.com:9443
+./okproxy.sh ca export --install registry.json      # copy to the server, replace by rename
+./okproxy.sh ca revoke mac                          # then export and install again
 ```
 
 A change counts only after the exported registry is on the server. A running
@@ -165,7 +165,7 @@ restore an old registry.
 keys. Copy the current `server.okproxy` from the server to the CA computer, then:
 
 ```
-okproxy ca issue-server --host tunnel.example.com --renew --current server.okproxy
+./okproxy.sh ca issue-server --host tunnel.example.com --renew --current server.okproxy
 ```
 
 Install `server-renewed.okproxy` as the server's file, restart the server and
@@ -174,12 +174,12 @@ certificate is marked as revoked. That does not affect the keys.
 
 **Changing the server keys as planned.**
 
-1. `okproxy ca issue-server --host tunnel.example.com --replace --keep-old --out next.okproxy`.
+1. `./okproxy.sh ca issue-server --host tunnel.example.com --replace --keep-old --out next.okproxy`.
    It lists the clients that need a new file.
 2. Issue and install a new file for each of them. These files accept the current
    and the next server keys. `ca list` shows which clients still need one.
 3. Install `next.okproxy` on the server and restart it. Delete the old file.
-4. `okproxy ca revoke OLD-SERIAL`. Files issued from now on accept only the new
+4. `./okproxy.sh ca revoke OLD-SERIAL`. Files issued from now on accept only the new
    keys. `ca list` marks the clients that still accept the old ones. If nobody
    else had the old file, that can wait until they are renewed anyway.
 
