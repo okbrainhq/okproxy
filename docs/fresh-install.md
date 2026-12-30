@@ -40,7 +40,8 @@ okproxy() { "$PWD/dist/okproxy-linux-amd64" "$@"; }
 # On Apple Silicon macOS:
 # okproxy() { "$PWD/dist/okproxy-darwin-arm64" "$@"; }
 
-# 1. Initialize a new CA (prompts for a strong passphrase, >= 16 characters)
+# 1. Initialize a new CA (writes unencrypted ca.key by default;
+#    pass --passphrase to encrypt it in ca.sealed with >= 16 characters)
 okproxy ca init
 
 # 2. Issue the server identity for the new tunnel hostname
@@ -52,8 +53,19 @@ okproxy ca issue-server \
 okproxy ca export --install ~/new-registry.json
 ```
 
-Back up `~/.okproxy-ca/` (encrypted CA key + registry history) to an offline
-location now.
+Back up `~/.okproxy-ca/` (`ca.key` or `ca.sealed`, plus `registry.json`) to an
+offline location if you plan to add clients or renew identities later. An
+unencrypted `ca.key` relies on file permissions and disk encryption; keep the
+directory private and never copy it to a server or client.
+
+**Deleting the CA keys after setup (supported option).** If you do not want this
+CA to ever issue additional identities, you can delete `ca.key` (or `ca.sealed`)
+once the server and all clients are set up and verified. Keep `registry.json`
+(it holds no secrets) if you still want `okproxy ca list`, `ca revoke`, and
+`ca export` to work. Consequence: once the CA keys are deleted, identities
+cannot be renewed, so they stop working when they expire (365 days), and
+replacing them requires creating a new CA and new files for the server and every
+client.
 
 ## 3. File Transfer Boundaries
 
@@ -61,7 +73,7 @@ Keep secret boundaries strict across machines:
 
 | File | Created on | Copy to new server? | Copy to client? | After install |
 |---|---|---|---|---|
-| `~/.okproxy-ca/ca.sealed` | Admin machine | **NEVER** | **NEVER** | Keep offline / admin machine only |
+| `~/.okproxy-ca/ca.key` or `ca.sealed` | Admin machine | **NEVER** | **NEVER** | Keep offline / admin machine only, or delete after setup |
 | `~/new-server.okproxy` | Admin machine | **Yes** (`/var/lib/okproxy/server.okproxy`, mode `0600`) | **NEVER** | Delete local copy on admin machine |
 | `~/new-registry.json` (or `~/.okproxy-ca/registry.json`) | Admin machine | **Yes** (`/var/lib/okproxy/registry.json`, mode `0644`, public metadata only) | No | Keep updated via `registry` action |
 | `~/app1.okproxy` | Admin machine | **NEVER** | **Yes** (only to the `app1` client host, mode `0600`) | Delete local copy on admin machine |

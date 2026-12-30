@@ -508,6 +508,9 @@ func TestSealedCA(t *testing.T) {
 	t.Parallel()
 	w := shared()
 	const pass = "correct horse battery staple"
+	if _, err := SealCA(w.ca, ""); err == nil {
+		t.Fatal("empty passphrase accepted")
+	}
 	if _, err := SealCA(w.ca, "only 15 letters"); err == nil {
 		t.Fatal("short passphrase accepted")
 	}
@@ -530,6 +533,10 @@ func TestSealedCA(t *testing.T) {
 		if bytes.Equal(sealed, must(SealCA(w.ca, pass))) {
 			t.Error("salt and nonce are not random")
 		}
+	})
+	wg.Go(func() {
+		_, err := OpenCA(sealed, "")
+		wantErr(t, "empty passphrase", err, "wrong passphrase")
 	})
 	wg.Go(func() {
 		_, err := OpenCA(sealed, pass+"x")
@@ -578,6 +585,7 @@ func TestSealedCA(t *testing.T) {
 		"truncated":        sealed[:len(sealed)/2],
 		"far too large":    append(slices.Clone(sealed), make([]byte, maxSealedSize)...),
 		"an identity file": must(encodeIdentity(w.client)),
+		"unencrypted CA":   must(EncodeUnencryptedCA(w.ca)),
 	} {
 		_, err := OpenCA(data, pass)
 		wantErr(t, name, err, "not an okproxy CA file")
@@ -599,6 +607,119 @@ func TestSealedCA(t *testing.T) {
 	}
 	if !strings.HasSuffix(sealedHeader["Kdf"], ":1000000") || kdfRounds != 1_000_000 {
 		t.Error("the header does not state the real number of rounds")
+	}
+}
+
+func TestUnencryptedCA(t *testing.T) {
+	t.Parallel()
+	w := shared()
+	plain := must(EncodeUnencryptedCA(w.ca))
+	if !IsUnencryptedCA(plain) {
+		t.Fatal("IsUnencryptedCA returned false")
+	}
+	if IsSealedCA(plain) {
+		t.Fatal("IsSealedCA returned true for unencrypted CA")
+	}
+	ca := must(OpenUnencryptedCA(plain))
+	if !ca.PQ.Leaf.Equal(w.ca.PQ.Leaf) || !ca.Classic.Leaf.Equal(w.ca.Classic.Leaf) {
+		t.Fatal("CA changed")
+	}
+	must(ca.IssueServer("t.example.test", w.now))
+
+	b, _ := pem.Decode(plain)
+	header := func(edit func(map[string]string)) []byte {
+		c := *b
+		c.Headers = maps.Clone(b.Headers)
+		edit(c.Headers)
+		return pem.EncodeToMemory(&c)
+	}
+	block := func(edit func(*pem.Block)) []byte {
+		c := *b
+		edit(&c)
+		return pem.EncodeToMemory(&c)
+	}
+	wrap := func(raw []byte) []byte {
+		return pem.EncodeToMemory(&pem.Block{Type: plainType, Headers: plainHeader, Bytes: raw})
+	}
+	editCA := func(edit func(*caFile)) []byte {
+		f := caFile{1, must(encodeHalf(w.ca.PQ)), must(encodeHalf(w.ca.Classic))}
+		edit(&f)
+		return wrap(must(json.Marshal(f)))
+	}
+	rename := func(old, new string) []byte {
+		return wrap(bytes.Replace(b.Bytes, []byte(old), []byte(new), 1))
+	}
+
+	// Outer PEM strictness.
+	for name, data := range map[string][]byte{
+		"empty":            nil,
+		"other type":       block(func(b *pem.Block) { b.Type = "PRIVATE KEY" }),
+		"sealed type":      block(func(b *pem.Block) { b.Type = sealedType }),
+		"other version":    header(func(h map[string]string) { h["Version"] = "2" }),
+		"extra header":     header(func(h map[string]string) { h["Comment"] = "x" }),
+		"missing header":   header(func(h map[string]string) { delete(h, "Version") }),
+		"no header":        block(func(b *pem.Block) { b.Headers = nil }),
+		"empty bytes":      block(func(b *pem.Block) { b.Bytes = nil }),
+		"text before":      append([]byte("x\n"), plain...),
+		"text after":       append(slices.Clone(plain), "x\n"...),
+		"newline after":    append(slices.Clone(plain), '\n'),
+		"second block":     append(slices.Clone(plain), plain...),
+		"header spacing":   bytes.Replace(plain, []byte("Version: 1"), []byte("Version:  1"), 1),
+		"CRLF":             bytes.ReplaceAll(plain, []byte("\n"), []byte("\r\n")),
+		"truncated":        plain[:len(plain)/2],
+		"far too large":    append(slices.Clone(plain), make([]byte, maxSealedSize)...),
+		"oversized block":  wrap(bytes.Repeat([]byte(" "), maxSealedSize)),
+		"an identity file": must(encodeIdentity(w.client)),
+		"a sealed CA":      must(SealCA(w.ca, "correct horse battery staple")),
+	} {
+		_, err := OpenUnencryptedCA(data)
+		wantErr(t, name, err, "not an okproxy CA file")
+	}
+
+	// Inner JSON and NewTrust strictness.
+	secrets := [][]byte{must(encodeHalf(w.ca.PQ)).Key, must(encodeHalf(w.ca.Classic)).Key}
+	for name, data := range map[string][]byte{
+		"not json":      wrap([]byte("not json")),
+		"empty object":  wrap([]byte("{}")),
+		"array":         wrap([]byte("[]")),
+		"other version": rename(`"okproxyCA":1`, `"okproxyCA":2`),
+		"unknown field": rename(`"okproxyCA":1`, `"okproxyCA":1,"extra":true`),
+		"dup field":     rename(`"okproxyCA":1`, `"okproxyCA":1,"okproxyCA":1`),
+		"wrong case":    rename(`"pq"`, `"PQ"`),
+		"trailing json": wrap(append(slices.Clone(b.Bytes), "{}"...)),
+		"swapped halves": editCA(func(f *caFile) {
+			f.PQ, f.Classic = f.Classic, f.PQ
+		}),
+		"swapped keys": editCA(func(f *caFile) {
+			f.PQ.Key, f.Classic.Key = f.Classic.Key, f.PQ.Key
+		}),
+		"mismatched key": editCA(func(f *caFile) {
+			f.PQ.Key = must(encodeHalf(w.evil.PQ)).Key
+		}),
+		"leaf as CA": editCA(func(f *caFile) {
+			f.PQ, f.Classic = must(encodeHalf(w.client.Pair.PQ)), must(encodeHalf(w.client.Pair.Classic))
+		}),
+		"not self-signed": editCA(func(f *caFile) {
+			nonSelf := certify(w.ca.Classic.Leaf, w.evil.Classic, w.ca.Classic.PrivateKey.(crypto.Signer), nil)
+			f.Classic = must(encodeHalf(nonSelf))
+		}),
+		"damaged cert": editCA(func(f *caFile) {
+			f.PQ.Cert = []byte("bad")
+		}),
+		"damaged key": editCA(func(f *caFile) {
+			f.Classic.Key = []byte("bad")
+		}),
+	} {
+		got, err := OpenUnencryptedCA(data)
+		if err == nil || got != nil {
+			t.Errorf("%s: accepted (%v)", name, err)
+			continue
+		}
+		for _, s := range secrets {
+			if strings.Contains(err.Error(), base64.StdEncoding.EncodeToString(s)[:24]) {
+				t.Errorf("%s: error contains key material", name)
+			}
+		}
 	}
 }
 

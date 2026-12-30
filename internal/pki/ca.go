@@ -193,19 +193,28 @@ func sign(tmpl, parent *x509.Certificate, key, caKey crypto.Signer) (tls.Certifi
 //
 // The key is PBKDF2-HMAC-SHA-512 of the passphrase. The parameters are fixed
 // by the version, so a changed file cannot choose weaker or very slow ones.
+//
+// The unencrypted CA file is one PEM block with its own type and version
+// header, holding the same caFile JSON without encryption.
 const (
 	sealedType    = "OKPROXY SEALED CA KEYS"
+	plainType     = "OKPROXY CA KEYS"
 	kdfRounds     = 1_000_000
 	saltLen       = 16
 	minPassphrase = 16
 	maxSealedSize = 64 << 10
 )
 
-var sealedHeader = map[string]string{
-	"Version": "1",
-	"Kdf":     "pbkdf2-hmac-sha512:1000000",
-	"Cipher":  "aes-256-gcm",
-}
+var (
+	sealedHeader = map[string]string{
+		"Version": "1",
+		"Kdf":     "pbkdf2-hmac-sha512:1000000",
+		"Cipher":  "aes-256-gcm",
+	}
+	plainHeader = map[string]string{
+		"Version": "1",
+	}
+)
 
 type caFile struct {
 	Version int      `json:"okproxyCA"`
@@ -213,11 +222,7 @@ type caFile struct {
 	Classic halfFile `json:"classic"`
 }
 
-// SealCA encrypts the CA under a passphrase of at least 16 characters.
-func SealCA(ca *CA, passphrase string) ([]byte, error) {
-	if len(passphrase) < minPassphrase {
-		return nil, errors.New("the CA passphrase must have at least 16 characters")
-	}
+func encodeCAJSON(ca *CA) ([]byte, error) {
 	pq, err := encodeHalf(ca.PQ)
 	if err != nil {
 		return nil, err
@@ -226,7 +231,34 @@ func SealCA(ca *CA, passphrase string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	plain, err := json.Marshal(caFile{1, pq, classic})
+	return json.Marshal(caFile{1, pq, classic})
+}
+
+func parseCAJSON(plain []byte) (*CA, error) {
+	var f caFile
+	if json.Unmarshal(plain, &f, json.RejectUnknownMembers(true)) != nil || f.Version != 1 {
+		return nil, errors.New("unknown CA file contents")
+	}
+	ca := &CA{}
+	var err error
+	if ca.PQ, err = decodeHalf(f.PQ); err != nil {
+		return nil, err
+	}
+	if ca.Classic, err = decodeHalf(f.Classic); err != nil {
+		return nil, err
+	}
+	if _, err := NewTrust(ca.PQ.Leaf, ca.Classic.Leaf); err != nil {
+		return nil, err
+	}
+	return ca, nil
+}
+
+// SealCA encrypts the CA under a passphrase of at least 16 characters.
+func SealCA(ca *CA, passphrase string) ([]byte, error) {
+	if len(passphrase) < minPassphrase {
+		return nil, errors.New("the CA passphrase must have at least 16 characters")
+	}
+	plain, err := encodeCAJSON(ca)
 	if err != nil {
 		return nil, err
 	}
@@ -255,21 +287,7 @@ func OpenCA(data []byte, passphrase string) (*CA, error) {
 	if err != nil {
 		return nil, errors.New("wrong passphrase or damaged CA file")
 	}
-	var f caFile
-	if json.Unmarshal(plain, &f, json.RejectUnknownMembers(true)) != nil || f.Version != 1 {
-		return nil, errors.New("unknown CA file contents")
-	}
-	ca := &CA{}
-	if ca.PQ, err = decodeHalf(f.PQ); err != nil {
-		return nil, err
-	}
-	if ca.Classic, err = decodeHalf(f.Classic); err != nil {
-		return nil, err
-	}
-	if _, err := NewTrust(ca.PQ.Leaf, ca.Classic.Leaf); err != nil {
-		return nil, err
-	}
-	return ca, nil
+	return parseCAJSON(plain)
 }
 
 // IsSealedCA checks the outer form without a passphrase. pem.Decode skips text
@@ -282,6 +300,40 @@ func IsSealedCA(data []byte) bool {
 	b, _ := pem.Decode(data)
 	return b != nil && b.Type == sealedType && maps.Equal(b.Headers, sealedHeader) &&
 		len(b.Bytes) > saltLen && bytes.Equal(pem.EncodeToMemory(b), data)
+}
+
+// EncodeUnencryptedCA encodes the CA without encryption. It writes only what
+// OpenUnencryptedCA accepts.
+func EncodeUnencryptedCA(ca *CA) ([]byte, error) {
+	plain, err := encodeCAJSON(ca)
+	if err != nil {
+		return nil, err
+	}
+	out := pem.EncodeToMemory(&pem.Block{Type: plainType, Headers: plainHeader, Bytes: plain})
+	if _, err := OpenUnencryptedCA(out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// OpenUnencryptedCA reverses EncodeUnencryptedCA.
+func OpenUnencryptedCA(data []byte) (*CA, error) {
+	if !IsUnencryptedCA(data) {
+		return nil, errors.New("not an okproxy CA file, or it was changed")
+	}
+	b, _ := pem.Decode(data)
+	return parseCAJSON(b.Bytes)
+}
+
+// IsUnencryptedCA checks the outer form of an unencrypted CA file. Like
+// IsSealedCA, re-encoding leaves exactly one accepted form.
+func IsUnencryptedCA(data []byte) bool {
+	if len(data) > maxSealedSize {
+		return false
+	}
+	b, _ := pem.Decode(data)
+	return b != nil && b.Type == plainType && maps.Equal(b.Headers, plainHeader) &&
+		len(b.Bytes) > 0 && bytes.Equal(pem.EncodeToMemory(b), data)
 }
 
 // sealedAAD authenticates everything outside the ciphertext.

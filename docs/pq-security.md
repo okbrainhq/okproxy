@@ -28,6 +28,10 @@ version and `--legacy-dir` clients do not have these properties.
 - **The server and the client themselves.** The server decrypts public traffic
   and passes it into the tunnel. Whoever controls the server sees everything.
   The client talks plain HTTP to its target.
+- **Unencrypted CA files.** By default, `okproxy ca init` writes unencrypted CA
+  private keys to `ca.key`, relying on file permissions (`0700` directory, `0600`
+  file) and disk encryption. Use `okproxy ca init --passphrase` to encrypt the CA
+  keys into `ca.sealed` instead.
 - **Stolen identity files.** `*.okproxy` holds both private keys, unencrypted,
   because the service has to start on its own. Having two algorithms does not
   help here. Only file permissions and revocation do.
@@ -48,7 +52,7 @@ version and `--legacy-dir` clients do not have these properties.
 | Key exchange | `SecP384r1MLKEM1024` only |
 | First authentication | ML-DSA-87 certificates from an ML-DSA-87 CA, mutual, inside TLS |
 | Second authentication | ECDSA P-384 with SHA-384, from a separate P-384 CA, mutual |
-| CA file | PBKDF2-HMAC-SHA-512 with 1,000,000 rounds, then AES-256-GCM |
+| CA file | Unencrypted PEM (`ca.key`) by default; with `--passphrase`, PBKDF2-HMAC-SHA-512 (1,000,000 rounds) + AES-256-GCM (`ca.sealed`) |
 
 Everything comes from the Go standard library. The only protocol of our own is
 the second authentication: each side signs a value that is unique to the TLS
@@ -107,13 +111,27 @@ certification.
 
 | File | Where | Secret |
 |---|---|---|
-| `ca.sealed` | CA directory (`~/.okproxy-ca`) on an admin computer, plus one offline copy | Yes, encrypted with the passphrase |
+| `ca.key` | CA directory (`~/.okproxy-ca`) on an admin computer, plus one offline copy | **Yes** (unencrypted; relies on file permissions and disk encryption) |
+| `ca.sealed` | CA directory (`~/.okproxy-ca`) when created with `--passphrase`, plus one offline copy | Yes, encrypted with the passphrase |
 | `registry.json` | CA directory; an exported copy on the server | No, but whoever can change the server's copy decides who gets in |
 | `server.okproxy` | Tunnel server | **Yes** |
 | `NAME.okproxy` | The client's computer | **Yes** |
 
-- Keep the CA off the public server. Use a long random passphrase. Without the
-  file and its passphrase nothing new can be issued.
+- Keep the CA off the public server. By default, `okproxy ca init` creates an
+  unencrypted `ca.key`, which relies on file permissions (`0700` directory, `0600`
+  file) and disk encryption. Pass `--passphrase` (or `--passphrase-fd N`) to
+  encrypt the CA in `ca.sealed` with a passphrase of at least 16 characters.
+  Keep an offline copy of the CA directory if you will need to add or renew
+  identities later: without the CA file (and its passphrase, if encrypted),
+  nothing new can be issued.
+- **Deleting the CA after setup.** As a supported alternative to keeping an
+  offline copy, you may delete `ca.key` (or `ca.sealed`) once the server and
+  every client are issued and working, so no new clients can ever be added.
+  `registry.json` holds no secrets, so keeping it still lets `ca list`,
+  `ca revoke`, and `ca export` work. Consequence: identities cannot be renewed
+  without the CA keys, so they stop working when they expire (365 days), and
+  replacing them requires creating a new CA and issuing new files for the server
+  and every client.
 - **Fresh server deployment.** When standing up a new Go server while leaving
   an older system untouched, create a new, independent CA (`okproxy ca init` in
   a fresh `--dir`), issue the new server identity first, then issue client
@@ -180,7 +198,7 @@ on its own.
   keys, makes new ones and lists the clients that need a new file. Install the
   new server file, then issue every listed client again. The tunnel is down for
   a client until it has its new file, and only then is it safe from the thief.
-- **CA file and passphrase:** the thief cannot connect as a client, because the
+- **CA file (`ca.key`, or `ca.sealed` and its passphrase):** the thief cannot connect as a client, because the
   registry does not list the forged keys, and cannot impersonate the server,
   because clients do not pin them. Still create a new CA and issue everything
   again: one of the two protections is gone on each side. If the server file

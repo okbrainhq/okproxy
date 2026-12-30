@@ -1,8 +1,11 @@
 # Certificate Authority files (keep private!)
 .ca/
+ca.key
+ca.sealed
 
 # Certificate files (contain private keys)
 .certs/
+*.okproxy
 
 # Any .deploy files
 .deploy*

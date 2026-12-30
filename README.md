@@ -48,7 +48,7 @@ leaving any existing legacy Node/Caddy server and legacy clients untouched:
 
 | Target | Fresh Go paths (legacy untouched) |
 |---|---|
-| Admin CA machine | `~/.okproxy-ca/` (`ca.sealed`, `registry.json`) — never put on the server |
+| Admin CA machine | `~/.okproxy-ca/` (`ca.key` or `ca.sealed`, `registry.json`) — never put on the server |
 | New Linux server | `/opt/okproxy-go/`, `/var/lib/okproxy/{server.okproxy,registry.json,acme/}`, unit `okproxy-go.service` |
 | Linux / aZero client (`SCOPE=system`) | `/opt/okproxy-client-go/<name>/`, `/var/lib/okproxy-client/<name>.okproxy`, unit `okproxy-client-go-<name>.service` |
 | Linux / aZero client (`SCOPE=user`, no sudo) | `~/.local/share/okproxy-client-go/<name>/`, `~/.okproxy-go/clients/<name>.okproxy`, user unit `okproxy-client-go-<name>.service` |
@@ -164,7 +164,7 @@ root or SSH, and never touch an installed okproxy.
 | Directory | Contents |
 |---|---|
 | `cmd/okproxy` | CLI entrypoints (`server`, `client`, `app`, `ca`, `status`, `version`) |
-| `internal/pki`, `internal/dualauth` | Sealed CA, `.okproxy` identity files, monotonic registry, PQ+P-384 mutual auth |
+| `internal/pki`, `internal/dualauth` | CA (`ca.key` / `ca.sealed`), `.okproxy` identity files, monotonic registry, PQ+P-384 mutual auth |
 | `internal/wire` | Frame protocol v2: multiplexed streams, multipath lanes, per-stream flow control |
 | `internal/server`, `internal/edge`, `internal/acme` | Tunnel server, router, native ACME HTTP-01 + TLS edge |
 | `internal/client`, `internal/app`, `web` | Tunnel client, loopback web backend, embedded OkCore web UI |

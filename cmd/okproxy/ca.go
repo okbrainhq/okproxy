@@ -22,7 +22,7 @@ import (
 
 const caUsage = `usage: okproxy ca <command> [flags]
 
-  init          [--name NAME]
+  init          [--name NAME] [--passphrase]
   issue-server  --host HOST [--out FILE]
                 --renew [--current FILE]    new certificates for the same keys
                 --replace [--keep-old]      new keys: clients need new files
@@ -35,11 +35,14 @@ const caUsage = `usage: okproxy ca <command> [flags]
 Clients accept only the server keys that were valid when their file was issued,
 so issue the server first.
 
-All commands except inspect take --dir DIR (default ~/.okproxy-ca). init and
-issue-* ask for the CA passphrase, or read one line from --passphrase-fd N.
+All commands except inspect take --dir DIR (default ~/.okproxy-ca). init creates
+an unencrypted CA (ca.key) by default; pass --passphrase or --passphrase-fd N to
+encrypt it (ca.sealed). issue-* asks for a passphrase, or reads --passphrase-fd N,
+only when the CA is encrypted.
 `
 
 const (
+	keyName      = "ca.key"
 	sealedName   = "ca.sealed"
 	registryName = "registry.json"
 	renewWarning = 30 * 24 * time.Hour
@@ -132,6 +135,7 @@ func (f *caFlags) lock() (unlock func(), err error) {
 func caInit(args []string) error {
 	f := newCAFlags("init", true)
 	name := f.String("name", "okproxy", "`name` in the CA certificates")
+	passphrase := f.Bool("passphrase", false, "encrypt the CA keys with a passphrase")
 	if err := f.parse(args, 0); err != nil {
 		return err
 	}
@@ -143,31 +147,75 @@ func caInit(args []string) error {
 		return err
 	}
 	defer unlock()
+	if err := mustNotExist(f.path(keyName)); err != nil {
+		return err
+	}
 	if err := mustNotExist(f.path(sealedName)); err != nil {
 		return err
+	}
+	regPath := f.path(registryName)
+	hasReg, err := exists(regPath)
+	if err != nil {
+		return err
+	}
+	if hasReg {
+		reg, err := pki.LoadRegistry(regPath)
+		if err != nil {
+			return fmt.Errorf("%s already exists and cannot be checked: %w", regPath, err)
+		}
+		if len(reg.Entries()) > 0 || reg.Generation > 1 {
+			return fmt.Errorf("%s already has %d entries; refusing to overwrite the revocation list (use a new --dir for a new CA)", regPath, len(reg.Entries()))
+		}
 	}
 	ca, err := pki.NewCA(*name, time.Now())
 	if err != nil {
 		return err
 	}
-	pass, err := readPassphrase(f.passphraseFD, true)
-	if err != nil {
+	fdSet := false
+	f.Visit(func(fl *flag.Flag) {
+		if fl.Name == "passphrase-fd" {
+			fdSet = true
+		}
+	})
+	if fdSet && f.passphraseFD < 0 {
+		return errors.New("bad --passphrase-fd")
+	}
+	usePassphrase := *passphrase || fdSet
+	var (
+		fileName string
+		data     []byte
+	)
+	if usePassphrase {
+		pass, err := readPassphrase(f.passphraseFD, true)
+		if err != nil {
+			return err
+		}
+		data, err = pki.SealCA(ca, pass)
+		if err != nil {
+			return err
+		}
+		fileName = sealedName
+	} else {
+		data, err = pki.EncodeUnencryptedCA(ca)
+		if err != nil {
+			return err
+		}
+		fileName = keyName
+	}
+	// The CA keys come last: until they exist, init can simply run again.
+	if err := pki.WriteRegistry(regPath, pki.NewRegistry()); err != nil {
 		return err
 	}
-	sealed, err := pki.SealCA(ca, pass)
-	if err != nil {
-		return err
-	}
-	// The sealed keys come last: until they exist, init can simply run again.
-	if err := pki.WriteRegistry(f.path(registryName), pki.NewRegistry()); err != nil {
-		return err
-	}
-	if err := pki.WriteSecret(f.path(sealedName), sealed); err != nil {
+	if err := pki.WriteSecret(f.path(fileName), data); err != nil {
 		return err
 	}
 	fmt.Printf("Created a CA in %s\n", f.dir)
 	printTrust(ca.Trust())
-	fmt.Printf("\nKeep an offline copy of %s and registry.json. There is no recovery\nwithout the file and its passphrase.\n", sealedName)
+	if usePassphrase {
+		fmt.Printf("\nKeep an offline copy of %s and registry.json. There is no recovery\nwithout the file and its passphrase.\n", sealedName)
+	} else {
+		fmt.Printf("\n%s is not encrypted: anyone with it can create clients and servers.\nNever copy it to the server. Delete it once everything is set up, or keep an\noffline copy if you will need to add or renew identities later.\n", keyName)
+	}
 	return nil
 }
 
@@ -346,9 +394,16 @@ type request struct {
 func issue(f *caFlags, out string, req request) (*pki.Registry, []pki.Entry, error) {
 	unlock, err := f.lock()
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil, fmt.Errorf("no CA found in %s: run okproxy ca init first", f.dir)
+		}
 		return nil, nil, err
 	}
 	defer unlock()
+	caPath, sealed, err := findCAFile(f)
+	if err != nil {
+		return nil, nil, err
+	}
 	registry, err := pki.LoadRegistry(f.path(registryName))
 	if err != nil {
 		return nil, nil, err
@@ -359,15 +414,21 @@ func issue(f *caFlags, out string, req request) (*pki.Registry, []pki.Entry, err
 	if err := mustNotExist(out); err != nil {
 		return nil, nil, fmt.Errorf("%w: choose another file with --out", err)
 	}
-	sealed, err := pki.ReadSecret(f.path(sealedName), 1<<20)
+	data, err := pki.ReadSecret(caPath, 1<<20)
 	if err != nil {
 		return nil, nil, err
 	}
-	pass, err := readPassphrase(f.passphraseFD, false)
-	if err != nil {
-		return nil, nil, err
+	var ca *pki.CA
+	if sealed {
+		var pass string
+		pass, err = readPassphrase(f.passphraseFD, false)
+		if err != nil {
+			return nil, nil, err
+		}
+		ca, err = pki.OpenCA(data, pass)
+	} else {
+		ca, err = pki.OpenUnencryptedCA(data)
 	}
-	ca, err := pki.OpenCA(sealed, pass)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -552,6 +613,15 @@ func caInspect(args []string) error {
 		fmt.Println("Sealed CA keys, version 1. Everything inside is encrypted.")
 		return nil
 	}
+	if pki.IsUnencryptedCA(data) {
+		ca, err := pki.OpenUnencryptedCA(data)
+		if err != nil {
+			return err
+		}
+		fmt.Println("Unencrypted CA keys, version 1. Holds unencrypted CA private keys.")
+		printTrust(ca.Trust())
+		return nil
+	}
 	id, err := pki.ParseIdentity(data)
 	if err != nil {
 		return err
@@ -628,6 +698,44 @@ func mustNotExist(path string) error {
 		return err
 	}
 	return nil
+}
+
+func exists(path string) (bool, error) {
+	if _, err := os.Lstat(path); err == nil {
+		return true, nil
+	} else if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	} else {
+		return false, err
+	}
+}
+
+func findCAFile(f *caFlags) (path string, sealed bool, err error) {
+	keyPath, sealedPath := f.path(keyName), f.path(sealedName)
+	hasKey, err := exists(keyPath)
+	if err != nil {
+		return "", false, err
+	}
+	hasSealed, err := exists(sealedPath)
+	if err != nil {
+		return "", false, err
+	}
+	switch {
+	case hasKey && hasSealed:
+		return "", false, fmt.Errorf("%s has both %s and %s: remove the one you do not use", f.dir, keyName, sealedName)
+	case hasKey:
+		return keyPath, false, nil
+	case hasSealed:
+		return sealedPath, true, nil
+	}
+	hasRegistry, err := exists(f.path(registryName))
+	if err != nil {
+		return "", false, err
+	}
+	if hasRegistry {
+		return "", false, fmt.Errorf("the CA keys (%s or %s) are not in %s any more, so this CA cannot issue identities", keyName, sealedName, f.dir)
+	}
+	return "", false, fmt.Errorf("no CA found in %s: run okproxy ca init first", f.dir)
 }
 
 func readPassphrase(fd int, create bool) (string, error) {

@@ -99,8 +99,14 @@ okproxy ca init
 okproxy ca issue-server --host tunnel.example.com --out ~/server.okproxy
 ```
 
-`--host` is the name that clients connect to. Copy `~/.okproxy-ca` to an offline
-place now. Without it and its passphrase you can never issue anything again.
+`--host` is the name that clients connect to. `okproxy ca init` writes an
+unencrypted CA (`ca.key`) by default, relying on file permissions and disk
+encryption; pass `--passphrase` to encrypt it in `ca.sealed`. Keep the directory
+private and never put it on the server. Copy `~/.okproxy-ca` to an offline place
+if you will need to add or renew identities later, or delete `ca.key` once
+everything is set up so no new identities can be issued (identities then expire
+after 365 days and replacing them needs a new CA and new files for the server
+and every client).
 
 ## 3. First installation (fresh server)
 

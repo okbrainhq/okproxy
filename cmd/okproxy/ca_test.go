@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/mldsa"
 	"encoding/base64"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"os"
@@ -29,7 +30,7 @@ func TestProgram(t *testing.T) {
 		t.Fatalf("%v\n%s", err, out)
 	}
 	for name, test := range map[string]func(*caTool){
-		"ca end to end": testCAEndToEnd, "ca server keys": testCAServerKeys, "ca refuses": testCARefuses, "list shows expiry": testListShowsExpiry, "command table": testCommandTable, "server": testServer,
+		"ca end to end": testCAEndToEnd, "ca unencrypted": testCAUnencrypted, "ca server keys": testCAServerKeys, "ca refuses": testCARefuses, "list shows expiry": testListShowsExpiry, "command table": testCommandTable, "server": testServer,
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -360,7 +361,7 @@ func testCARefuses(c *caTool) {
 	if _, err := os.Stat(file("ca/ca.sealed")); err == nil {
 		t.Fatal("a refused init left a CA")
 	}
-	c.fails("no terminal", "", "ca", "init", "--dir", "ca")
+	c.fails("no terminal", "", "ca", "init", "--passphrase", "--dir", "ca")
 	c.okKey("ca", "init", "--dir", "ca")
 	c.fails("wrong passphrase", testPassphrase+"x", issue...)
 	c.fails("no terminal", "", issue...)
@@ -409,6 +410,180 @@ func testCARefuses(c *caTool) {
 
 	if left, _ := filepath.Glob(file("*.okproxy")); len(left) != 0 {
 		t.Fatal("refused commands left", left)
+	}
+}
+
+func testCAUnencrypted(c *caTool) {
+	t := c.t
+	file := func(name string) string { return filepath.Join(c.dir, name) }
+	load := func(name string) *pki.Identity {
+		t.Helper()
+		id, err := pki.LoadIdentity(file(name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+
+	// Neither CA file exists (missing dir and existing empty 0700 dir).
+	c.fails("run okproxy ca init first", "", "ca", "issue-server", "--dir", "missing-ca", "--host", "t.example.com")
+	c.fails("run okproxy ca init first", "", "ca", "issue-client", "--dir", "missing-ca", "--name", "mac", "--domain", "a.example.com", "--server", "t.example.com:9443")
+	if err := os.MkdirAll(file("empty-ca"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	c.fails("run okproxy ca init first", "", "ca", "issue-server", "--dir", "empty-ca", "--host", "t.example.com")
+	c.fails("run okproxy ca init first", "", "ca", "issue-client", "--dir", "empty-ca", "--name", "mac", "--domain", "a.example.com", "--server", "t.example.com:9443")
+
+	// Default init creates an unencrypted ca.key with no terminal and no passphrase.
+	initOut := c.ok("ca", "init")
+	contains(t, initOut, "Created a CA", "ML-DSA-87 CA", "P-384 CA", "ca.key is not encrypted", "Never copy it to the server", "Delete it once everything is set up", "offline copy")
+	if m := mode(t, file(".okproxy-ca")); m != 0o700 {
+		t.Fatal("CA directory mode", m)
+	}
+	if m := mode(t, file(".okproxy-ca/ca.key")); m != 0o600 {
+		t.Fatal("ca.key mode", m)
+	}
+	if _, err := os.Stat(file(".okproxy-ca/ca.sealed")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected ca.sealed: %v", err)
+	}
+
+	// init refuses when ca.key already exists (with or without --passphrase).
+	c.fails("already exists", "", "ca", "init")
+	c.fails("already exists", "", "ca", "init", "--passphrase")
+	c.fails("already exists", testPassphrase, "ca", "init")
+
+	// issue-server and issue-client work without a passphrase and without a terminal,
+	// and never read --passphrase-fd even if given a closed descriptor.
+	contains(t, c.ok("ca", "issue-server", "--host", "t.example.com"), "Wrote server.okproxy")
+	contains(t, c.ok("ca", "issue-client", "--name", "mac", "--domain", "a.example.com", "--server", "t.example.com:9443", "--passphrase-fd", "99"), "Wrote mac.okproxy")
+	server, mac := load("server.okproxy"), load("mac.okproxy")
+	if server.Server != "" || mac.Server != "t.example.com:9443" || mode(t, file("server.okproxy")) != 0o600 || mode(t, file("mac.okproxy")) != 0o600 {
+		t.Fatal("unexpected issued identities")
+	}
+
+	// ca inspect recognizes ca.key, warns on open permissions, and prints no key material.
+	inspectOut := c.ok("ca", "inspect", ".okproxy-ca/ca.key")
+	contains(t, inspectOut, "unencrypted", "private keys", "ML-DSA-87 CA", "P-384 CA")
+	os.Chmod(file(".okproxy-ca/ca.key"), 0o644)
+	contains(t, c.ok("ca", "inspect", ".okproxy-ca/ca.key"), "warning", "0644")
+	os.Chmod(file(".okproxy-ca/ca.key"), 0o600)
+
+	// File mode checks apply to ca.key and the CA directory.
+	os.Chmod(file(".okproxy-ca"), 0o755)
+	c.fails("mode 0700", "", "ca", "issue-server", "--host", "u.example.com", "--out", "u.okproxy")
+	os.Chmod(file(".okproxy-ca"), 0o700)
+	os.Chmod(file(".okproxy-ca/ca.key"), 0o640)
+	c.fails("too open", "", "ca", "issue-server", "--host", "u.example.com", "--out", "u.okproxy")
+	os.Chmod(file(".okproxy-ca/ca.key"), 0o600)
+
+	// Tampered and oversized ca.key files are rejected.
+	caKey := read(t, file(".okproxy-ca/ca.key"))
+	caObj, err := pki.OpenUnencryptedCA([]byte(caKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, file(".okproxy-ca/ca.key"), caKey+"\n")
+	c.fails("it was changed", "", "ca", "issue-server", "--host", "u.example.com", "--out", "u.okproxy")
+	badBlock := pem.EncodeToMemory(&pem.Block{
+		Type:    "OKPROXY CA KEYS",
+		Headers: map[string]string{"Version": "1"},
+		Bytes:   []byte(`{"okproxyCA":1,"extra":true}`),
+	})
+	write(t, file(".okproxy-ca/ca.key"), string(badBlock))
+	c.fails("unknown CA file contents", "", "ca", "issue-server", "--host", "u.example.com", "--out", "u.okproxy")
+	c.fails("unknown CA file contents", "", "ca", "inspect", ".okproxy-ca/ca.key")
+	oversized := pem.EncodeToMemory(&pem.Block{
+		Type:    "OKPROXY CA KEYS",
+		Headers: map[string]string{"Version": "1"},
+		Bytes:   bytes.Repeat([]byte(" "), 64<<10),
+	})
+	write(t, file(".okproxy-ca/ca.key"), string(oversized))
+	c.fails("not an okproxy CA file", "", "ca", "issue-server", "--host", "u.example.com", "--out", "u.okproxy")
+	write(t, file(".okproxy-ca/ca.key"), caKey)
+
+	// Both ca.key and ca.sealed present is refused.
+	sealedBytes, err := pki.SealCA(caObj, testPassphrase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, file(".okproxy-ca/ca.sealed"), string(sealedBytes))
+	c.fails("both ca.key and ca.sealed", "", "ca", "issue-server", "--host", "u.example.com", "--out", "u.okproxy")
+	c.fails("both ca.key and ca.sealed", "", "ca", "issue-client", "--name", "nas", "--domain", "b.example.com", "--server", "t.example.com:9443")
+	os.Remove(file(".okproxy-ca/ca.sealed"))
+
+	// Opt-in --passphrase and existing sealed CA.
+	c.fails("no terminal", "", "ca", "init", "--dir", "optin", "--passphrase")
+	c.fails("at least 16", "too short", "ca", "init", "--dir", "optin", "--passphrase")
+	optinOut := c.okKey("ca", "init", "--dir", "optin", "--passphrase")
+	contains(t, optinOut, "Created a CA", "ca.sealed")
+	if m := mode(t, file("optin/ca.sealed")); m != 0o600 {
+		t.Fatal("optin ca.sealed mode", m)
+	}
+	if _, err := os.Stat(file("optin/ca.key")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected optin ca.key: %v", err)
+	}
+	c.fails("already exists", "", "ca", "init", "--dir", "optin")
+	c.fails("no terminal", "", "ca", "issue-server", "--dir", "optin", "--host", "s.example.com", "--out", "s.okproxy")
+	// Empty passphrase on an encrypted CA stays an error.
+	c.fails("empty passphrase", "\n", "ca", "issue-server", "--dir", "optin", "--host", "s.example.com", "--out", "s.okproxy")
+	c.okKey("ca", "issue-server", "--dir", "optin", "--host", "s.example.com", "--out", "s.okproxy")
+	c.okKey("ca", "issue-client", "--dir", "optin", "--name", "c1", "--domain", "c1.example.com", "--server", "s.example.com:9443", "--out", "c1.okproxy")
+
+	// Verify no private keys from identities or ca.key were ever printed.
+	c.noSecrets("server.okproxy", "mac.okproxy", "s.okproxy", "c1.okproxy")
+	caScalar, err := caObj.Classic.PrivateKey.(*ecdsa.PrivateKey).Bytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range [][]byte{caObj.PQ.PrivateKey.(*mldsa.PrivateKey).Bytes(), caScalar} {
+		forms := []string{string(secret), fmt.Sprintf("%x", secret), fmt.Sprintf("%X", secret)}
+		for i := range 3 {
+			forms = append(forms, base64.RawStdEncoding.EncodeToString(secret[i:i+24]))
+		}
+		for i, form := range forms {
+			if strings.Contains(c.output.String(), form) {
+				t.Fatalf("a CA private key was printed (form %d)", i)
+			}
+		}
+	}
+
+	// Deleting ca.key while keeping registry.json: list, revoke, and export keep working;
+	// issue-* reports the CA keys are gone (without suggesting ca init);
+	// ca init refuses to overwrite the populated registry.json.
+	os.Remove(file(".okproxy-ca/ca.key"))
+	contains(t, c.ok("ca", "list"), server.Serial, mac.Serial)
+	contains(t, c.ok("ca", "revoke", "mac"), "Revoked client mac")
+	contains(t, c.ok("ca", "export"), mac.Serial, `"revoked"`)
+	c.ok("ca", "export", "--install", "after-delete.json")
+	regBefore := read(t, file(".okproxy-ca/registry.json"))
+
+	for _, args := range [][]string{
+		{"ca", "issue-server", "--host", "u.example.com", "--out", "u.okproxy"},
+		{"ca", "issue-client", "--name", "nas", "--domain", "b.example.com", "--server", "t.example.com:9443"},
+	} {
+		out, code := c.run("", args...)
+		if code != 1 || !strings.Contains(out, "not in") || !strings.Contains(out, "cannot issue identities") {
+			t.Fatalf("%v: exit %d\n%s", args, code, out)
+		}
+		if strings.Contains(out, "ca init") {
+			t.Fatalf("%v: must not suggest ca init when registry.json exists:\n%s", args, out)
+		}
+	}
+	c.fails("refusing to overwrite the revocation list", "", "ca", "init")
+	if read(t, file(".okproxy-ca/registry.json")) != regBefore {
+		t.Fatal("refused ca init modified registry.json")
+	}
+
+	// An empty registry.json left by an interrupted init may still be replaced.
+	if err := os.MkdirAll(file("interrupted"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := pki.WriteRegistry(file("interrupted/registry.json"), pki.NewRegistry()); err != nil {
+		t.Fatal(err)
+	}
+	contains(t, c.ok("ca", "init", "--dir", "interrupted"), "Created a CA")
+	if m := mode(t, file("interrupted/ca.key")); m != 0o600 {
+		t.Fatal("interrupted ca.key mode", m)
 	}
 }
 
