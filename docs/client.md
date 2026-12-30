@@ -187,9 +187,8 @@ In a hardened system service the home directory may be read-only. Then set
 
 For the standalone side-by-side menu bar app (`~/Applications/OkProxy Go.app`,
 state in `~/.okproxy-go`, no `sudo`), follow [docs/mac-fresh.md](mac-fresh.md).
-You can also embed `okproxy client` inside OkBrainCC (see below and
-[README.md](../README.md#okbraincc-integration)), or run `okproxy client` in a
-terminal. While the Mac sleeps the tunnel is down; after waking up it is back
+You can also run `okproxy client` (or `okproxy app`) directly in a terminal.
+While the Mac sleeps the tunnel is down; after waking up it is back
 within a few seconds. To keep a Mac awake: `caffeinate -i okproxy client …`.
 
 ## Multipath
@@ -234,8 +233,8 @@ a connection changes, and at most every 2 seconds for the counters.
   atomically). It is not rewritten for the counters alone. After a crash it
   still shows the last status.
 
-A program that starts the client as a child (such as **OkBrainCC**, which runs
-`okproxy client --owner OkBrainCC --status-fd 3 --exit-on-stdin-eof`) should
+A program that starts the client as a child (for example,
+`okproxy client --owner MyApp --status-fd 3 --exit-on-stdin-eof`) should
 also pass `--exit-on-stdin-eof` and hold a pipe to its standard input. The
 client then stops when that program ends, however it ends. Do not use this
 option with `/dev/null` as input.

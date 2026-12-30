@@ -12,7 +12,7 @@ Browsers use separate names. Move one row at a time, in either order:
 | Client | Go identity name | Public app name | Optional test name |
 |---|---|---|---|
 | aZero / Linux | `azero` | `azero.example.com` | `azero-test.example.com` |
-| OkBrainCC / Mac | `okbraincc` | `cc.example.com` | `cc-test.example.com` |
+| Mac (macOS) | `mac` | `mac.example.com` | `mac-test.example.com` |
 
 ## Checklist for one row
 
@@ -79,13 +79,12 @@ Browsers use separate names. Move one row at a time, in either order:
      `~/.okproxy-go/clients/azero.okproxy`, no sudo) stay completely separate
      from legacy `~/.okproxy` and `okproxy-client-*`. Check the unit is active,
      enabled and the client connected to the new server.
-   - **OkBrainCC / Mac:** if using the standalone side-by-side menu bar app,
-     follow [the fresh Mac instructions](mac-fresh.md) (`~/Applications/OkProxy Go.app`,
-     `~/.okproxy-go`) with `okbraincc.okproxy` and the Mac's own target. If
-     running the Go `okproxy` binary embedded inside OkBrainCC, import
-     `okbraincc.okproxy` in OkBrainCC (see [README.md](../README.md#okbraincc-integration)).
-     Do not run both against the same identity file at the same time, and do
-     not use aZero's identity or stop its service.
+   - **Mac (macOS):** use the standalone side-by-side menu bar app by
+     following [the fresh Mac instructions](mac-fresh.md) (`~/Applications/OkProxy Go.app`,
+     `~/.okproxy-go`) with `mac.okproxy` and the Mac's own target, or run
+     the standalone `okproxy client` CLI directly (see [docs/client.md](client.md)).
+     Do not run two instances against the same identity file at the same time,
+     and do not use aZero's identity or stop its service.
 
 5. **Check sessions before switching DNS.** On the new server, as a user
    able to read the status file, check the selected name and add an `--expect`
@@ -94,7 +93,7 @@ Browsers use separate names. Move one row at a time, in either order:
    ```bash
    okproxy status --status-file /run/okproxy/status.json --wait 60s --expect azero
    # Once both are running:
-   okproxy status --status-file /run/okproxy/status.json --expect azero --expect okbraincc
+   okproxy status --status-file /run/okproxy/status.json --expect azero --expect mac
    ```
 
 6. **Switch and verify.** Change only this app's DNS to the new host. Check

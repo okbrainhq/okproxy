@@ -38,7 +38,7 @@ leaving any existing legacy Node/Caddy server and legacy clients untouched:
    [docs/mac-fresh.md](docs/mac-fresh.md) (`macos/scripts/build.sh --prod` and
    `scripts/deploy/mac-fresh.sh`, installing into `~/Applications` with isolated
    state in `~/.okproxy-go` and no `sudo`).
-3. **Move one client at a time (e.g. aZero/Linux and OkBrainCC/Mac):** follow
+3. **Move one client at a time (e.g. aZero/Linux and macOS):** follow
    [docs/client-rollout.md](docs/client-rollout.md) for registry publishing,
    verification, DNS cutover, and single-client rollback.
 4. **Post-quantum security, CA boundaries, and incident response:** read
@@ -55,28 +55,6 @@ leaving any existing legacy Node/Caddy server and legacy clients untouched:
 | macOS `OkProxy Go.app` (`--prod` / `--dev`) | `~/Applications/OkProxy Go[-Dev].app`, `~/.okproxy-go[-dev]/`, local UI `http://127.0.0.1:4781/` (`4782` dev) |
 | Standalone `okproxy app` | `~/.okproxy-go/` (`~/.okproxy-go-dev/` with `--dev`), local UI `http://127.0.0.1:4781/` (`4782` dev) |
 | Per-identity local lock (Go clients) | `~/.okproxy-locks/` (or `--lock-dir`) |
-
-## OkBrainCC Integration
-
-OkBrainCC embeds the Go `okproxy` client directly rather than relying on Node
-or the legacy macOS app:
-
-- **Pinned build from local checkout:** OkBrainCC pins a commit of this
-  repository via `OKPROXY_COMMIT` and builds the static binary from a local
-  checkout (`OKPROXY_DIR`, default `../okproxy`) into `Contents/MacOS/okproxy`,
-  signing it with the app bundle.
-- **Supervised child process:** OkBrainCC launches and monitors:
-  ```bash
-  okproxy client --owner OkBrainCC --status-fd 3 --exit-on-stdin-eof \
-    --identity <path-to-client.okproxy> --target <host:port>
-  ```
-  `--status-fd 3` emits newline-delimited JSON status updates (connection state,
-  lanes, expiry, traffic, errors), and `--exit-on-stdin-eof` ensures the tunnel
-  stops cleanly whenever OkBrainCC exits. See [docs/client.md](docs/client.md#status-for-other-programs).
-- **Same CA & lock safety:** Issue OkBrainCC its own `.okproxy` identity from
-  your new server's CA (`./okproxy.sh ca issue-client`). Because `okproxy client` and
-  `OkProxy Go.app` share the per-identity lock (`~/.okproxy-locks/`), two
-  processes on the same Mac cannot accidentally use the same identity at once.
 
 ## Quick Start on One Machine
 
@@ -137,10 +115,10 @@ Old in-place migration instructions (`docs/deploy.md` sections 4–5) and
 |---|---|
 | [docs/fresh-install.md](docs/fresh-install.md) | **Primary:** brand-new Linux Go `--edge` server (`--local` or SSH), registry publishing, Linux/aZero clients, updates, rollback |
 | [docs/mac-fresh.md](docs/mac-fresh.md) | **Primary (macOS):** side-by-side `OkProxy Go.app` in `~/Applications` (`~/.okproxy-go`, no `sudo`, legacy app untouched) |
-| [docs/client-rollout.md](docs/client-rollout.md) | **Primary:** moving clients (aZero/Linux, OkBrainCC/Mac) one at a time onto the new server, verification, single-client rollback |
+| [docs/client-rollout.md](docs/client-rollout.md) | **Primary:** moving clients (aZero/Linux, macOS) one at a time onto the new server, verification, single-client rollback |
 | [docs/pq-security.md](docs/pq-security.md) | Post-quantum tunnel security model, algorithms, primary-source references, CA operations, stolen-key response |
 | [docs/server.md](docs/server.md) | `okproxy server` flags, modes (`--edge` and `--behind-proxy`), limits, status file |
-| [docs/client.md](docs/client.md) | `okproxy client` flags, multipath, Linux/macOS usage, `--status-fd` contract for OkBrainCC, troubleshooting |
+| [docs/client.md](docs/client.md) | `okproxy client` flags, multipath, Linux/macOS usage, `--status-fd` status protocol, troubleshooting |
 | [docs/deploy.md](docs/deploy.md) | Full deployment reference (fresh summary + superseded legacy in-place Node/Caddy migration notes) |
 | [.design/13-go-rewrite.md](.design/13-go-rewrite.md) | Design decisions, benchmarks, and known limits |
 
