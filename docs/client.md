@@ -10,8 +10,8 @@ An identity file (`*.okproxy`) holds the keys of one client, the domains it may
 serve, the server address and the keys of the server. Make it where your CA is:
 
 ```
-okproxy ca issue-client --name laptop --domain app.example.com --server tunnel.example.com:9443
-okproxy ca export --install registry.json     # then put this file on the server
+./okproxy.sh ca issue-client --name laptop --domain app.example.com --server tunnel.example.com:9443
+./okproxy.sh ca export --install registry.json     # then put this file on the server
 ```
 
 Copy `laptop.okproxy` to the client. It is a private key: keep its mode at 0600.

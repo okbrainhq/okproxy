@@ -38,13 +38,13 @@ Browsers use separate names. Move one row at a time, in either order:
    or retries. Keep port 80 open for renewal and 443 for browsers.
 
 3. **Issue only this client.** On the operator machine use the same current
-   Go CA used for the new server. Check `okproxy ca list` for conflicts. For
+   Go CA used for the new server. Check `./okproxy.sh ca list` for conflicts. For
    the actual aZero name, for example:
 
    ```bash
-   okproxy ca issue-client --name azero --domain azero.example.com \
+   ./okproxy.sh ca issue-client --name azero --domain azero.example.com \
      --server tunnel-new.example.com:9443 --out ~/azero.okproxy
-   okproxy ca inspect ~/azero.okproxy
+   ./okproxy.sh ca inspect ~/azero.okproxy
    ```
 
    Verify the name, domains and destination. Transfer only this private file
@@ -123,7 +123,7 @@ Browsers use separate names. Move one row at a time, in either order:
   may use it. Linux `uninstall` deletes the installed file; `update --previous`
   changes the binary, not the identity or DNS.
 - **Abandon a new identity:** confirm the exact name or serial with
-  `okproxy ca list`, then revoke only that unused identity (for example
-  `okproxy ca revoke azero-test`) and publish with `scripts/deploy/server-go.sh registry`.
+  `./okproxy.sh ca list`, then revoke only that unused identity (for example
+  `./okproxy.sh ca revoke azero-test`) and publish with `scripts/deploy/server-go.sh registry`.
   Check server status and the surviving routes. Revocation is permanent; if
   a file was replaced or revoked, issue a new one rather than restoring it.

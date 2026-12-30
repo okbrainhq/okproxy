@@ -15,8 +15,8 @@ ends it immediately.
 
 | File | Read | Notes |
 |---|---|---|
-| `--identity` (`/var/lib/okproxy/server.okproxy`) | at start | from `okproxy ca issue-server`; restart after a renewal |
-| `--registry` (`/var/lib/okproxy/registry.json`) | at start, then every 5 s | from `okproxy ca export`; decides who may serve which domain |
+| `--identity` (`/var/lib/okproxy/server.okproxy`) | at start | from `./okproxy.sh ca issue-server`; restart after a renewal |
+| `--registry` (`/var/lib/okproxy/registry.json`) | at start, then every 5 s | from `./okproxy.sh ca export`; decides who may serve which domain |
 | `--legacy-dir` | see below | only during the move from Node |
 | `--edge-state-dir` (`/var/lib/okproxy/acme`) | by the edge | ACME account, certificates and keys |
 | `--status-file` | written | see below |
@@ -29,7 +29,7 @@ and WebSockets. If the new file is damaged, or older than the current one, the
 last good version stays in force, and the status says so. A bad upload locks
 nobody out and brings no revoked client back.
 
-Install the registry with `okproxy ca export --install PATH` or with a rename, so
+Install the registry with `./okproxy.sh ca export --install PATH` or with a rename, so
 that the server never sees half a file.
 
 ## Modes
