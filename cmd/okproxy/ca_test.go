@@ -30,7 +30,7 @@ func TestProgram(t *testing.T) {
 		t.Fatalf("%v\n%s", err, out)
 	}
 	for name, test := range map[string]func(*caTool){
-		"ca end to end": testCAEndToEnd, "ca unencrypted": testCAUnencrypted, "ca server keys": testCAServerKeys, "ca refuses": testCARefuses, "list shows expiry": testListShowsExpiry, "command table": testCommandTable, "server": testServer,
+		"ca end to end": testCAEndToEnd, "ca unencrypted": testCAUnencrypted, "ca without home": testCAWithoutHome, "ca server keys": testCAServerKeys, "ca refuses": testCARefuses, "list shows expiry": testListShowsExpiry, "command table": testCommandTable, "server": testServer,
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -49,9 +49,25 @@ type caTool struct {
 
 func (c *caTool) run(passphrase string, args ...string) (string, int) {
 	c.t.Helper()
+	return c.runEnv(passphrase, append(os.Environ(), "HOME="+c.dir), args...)
+}
+
+func (c *caTool) runWithoutHome(passphrase string, args ...string) (string, int) {
+	c.t.Helper()
+	var env []string
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "HOME=") {
+			env = append(env, kv)
+		}
+	}
+	return c.runEnv(passphrase, env, args...)
+}
+
+func (c *caTool) runEnv(passphrase string, env []string, args ...string) (string, int) {
+	c.t.Helper()
 	cmd := exec.Command(c.bin, args...)
 	cmd.Dir = c.dir
-	cmd.Env = append(os.Environ(), "HOME="+c.dir)
+	cmd.Env = env
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true} // no terminal to ask on
 	if passphrase != "" {
 		r, w, err := os.Pipe()
@@ -584,6 +600,72 @@ func testCAUnencrypted(c *caTool) {
 	contains(t, c.ok("ca", "init", "--dir", "interrupted"), "Created a CA")
 	if m := mode(t, file("interrupted/ca.key")); m != 0o600 {
 		t.Fatal("interrupted ca.key mode", m)
+	}
+}
+
+func testCAWithoutHome(c *caTool) {
+	t := c.t
+	file := func(name string) string { return filepath.Join(c.dir, name) }
+	okNoHome := func(passphrase string, args ...string) string {
+		t.Helper()
+		if passphrase != "" {
+			args = append(args, "--passphrase-fd", "3")
+		}
+		out, code := c.runWithoutHome(passphrase, args...)
+		if code != 0 {
+			t.Fatalf("%v without HOME: exit %d\n%s", args, code, out)
+		}
+		return out
+	}
+	failsNoHome := func(want string, args ...string) {
+		t.Helper()
+		out, code := c.runWithoutHome("", args...)
+		if code != 1 || !strings.Contains(out, want) {
+			t.Fatalf("%v without HOME: exit %d, want 1 and %q\n%s", args, code, want, out)
+		}
+	}
+
+	// Commands that need the default CA directory still fail safely when HOME is unset.
+	for _, args := range [][]string{
+		{"ca", "init"},
+		{"ca", "list"},
+		{"ca", "export"},
+		{"ca", "issue-server", "--host", "t.example.com"},
+		{"ca", "issue-client", "--name", "mac", "--domain", "a.example.com", "--server", "t.example.com:9443"},
+		{"ca", "revoke", "mac"},
+	} {
+		failsNoHome("$HOME is not defined", args...)
+	}
+
+	// Explicit --dir works without HOME for CA-directory commands.
+	contains(t, okNoHome("", "ca", "init", "--dir", "ca"), "Created a CA")
+	contains(t, okNoHome("", "ca", "issue-server", "--dir", "ca", "--host", "t.example.com", "--out", "server.okproxy"), "Wrote server.okproxy")
+	contains(t, okNoHome("", "ca", "issue-client", "--dir", "ca", "--name", "mac", "--domain", "a.example.com", "--server", "t.example.com:9443", "--out", "mac.okproxy"), "Wrote mac.okproxy")
+	contains(t, okNoHome("", "ca", "list", "--dir", "ca"), "generation 3", "mac")
+	contains(t, okNoHome("", "ca", "export", "--dir", "ca", "--install", "registry.json"), "Installed registry generation 3")
+	contains(t, okNoHome("", "ca", "revoke", "--dir", "ca", "mac"), "Revoked client mac")
+	contains(t, okNoHome(testPassphrase, "ca", "init", "--dir", "sealed-ca", "--passphrase"), "Created a CA")
+
+	// ca inspect explicit files needs neither HOME nor any CA directory.
+	contains(t, okNoHome("", "ca", "inspect", "server.okproxy"), "role", "server", "t.example.com")
+	contains(t, okNoHome("", "ca", "inspect", "mac.okproxy"), "role", "client", "a.example.com")
+	contains(t, okNoHome("", "ca", "inspect", "registry.json"), "generation 3", "mac")
+	contains(t, okNoHome("", "ca", "inspect", "ca/ca.key"), "Unencrypted CA keys")
+	contains(t, okNoHome("", "ca", "inspect", "sealed-ca/ca.sealed"), "Sealed CA keys")
+
+	// Invalid/damaged files and bad arguments are still rejected without HOME.
+	failsNoHome("no such file", "ca", "inspect", "missing.okproxy")
+	write(t, file("bad-identity.okproxy"), "not valid json\n")
+	failsNoHome("not an okproxy identity file", "ca", "inspect", "bad-identity.okproxy")
+	write(t, file("bad-registry.json"), `{"okproxyRegistry":1,"generation":0,"entries":[]}`)
+	failsNoHome("generation must be positive", "ca", "inspect", "bad-registry.json")
+	failsNoHome("want 1 argument", "ca", "inspect")
+	failsNoHome("want 1 argument", "ca", "inspect", "server.okproxy", "registry.json")
+	failsNoHome("flag provided but not defined: -dir", "ca", "inspect", "--dir", "ca", "server.okproxy")
+
+	// Confirm no default ~/.okproxy-ca was created anywhere in the working dir.
+	if _, err := os.Stat(file(".okproxy-ca")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected default CA directory: %v", err)
 	}
 }
 

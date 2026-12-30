@@ -226,10 +226,10 @@ func TestServerInstallRefuses(t *testing.T) {
 		prepare func(*sandbox)
 		want    string
 	}{
-		"damaged identity":     {func(s *sandbox) { s.write(s.local+"/server.okproxy", "damaged") }, "the server identity is damaged"},
+		"damaged identity":     {func(s *sandbox) { s.write(s.local+"/server.okproxy", "damaged") }, "cannot inspect the server identity"},
 		"client identity":      {func(s *sandbox) { s.write(s.local+"/server.okproxy", "  role   client\n") }, "not a server identity"},
 		"expired identity":     {func(s *sandbox) { s.write(s.local+"/server.okproxy", identity1+"  expires  2020  EXPIRED\n") }, "has expired"},
-		"damaged registry":     {func(s *sandbox) { s.write(s.local+"/registry.json", "damaged") }, "the registry is damaged"},
+		"damaged registry":     {func(s *sandbox) { s.write(s.local+"/registry.json", "damaged") }, "cannot inspect the registry"},
 		"not a registry":       {func(s *sandbox) { s.write(s.local+"/registry.json", identity1) }, "this is not a registry"},
 		"no identity anywhere": {func(s *sandbox) { os.Remove(s.local + "/server.okproxy") }, "SERVER_IDENTITY is not set"},
 		"incomplete old files": {func(s *sandbox) { os.Remove(s.root + "/var/lib/okproxy/current/ca/crl.txt") }, "crl.txt is missing"},
@@ -576,7 +576,7 @@ func TestServerRegistry(t *testing.T) {
 	s.write(s.local+"/registry.json", "generation 5\nother content\n")
 	s.fails("the server has registry generation 5, this file has 5", serverScript, "registry")
 	s.write(s.local+"/registry.json", "damaged")
-	s.fails("the registry is damaged", serverScript, "registry")
+	s.fails("cannot inspect the registry", serverScript, "registry")
 	if got := s.read(path); got != "generation 5\n" {
 		t.Errorf("registry: %q", got)
 	}
@@ -891,10 +891,11 @@ func TestServerFreshInstallAndLifecycle(t *testing.T) {
 				return append(args, extra...)
 			}
 
-			// Dry-run changes nothing on the fresh host.
+			// Dry-run changes nothing on the fresh host and does not claim live.
 			before := s.snapshot(s.root)
 			dryOut := s.ok(serverScript, targetArgs("fresh", "--dry-run")...)
-			s.contains(dryOut, "Dry run", "--edge", "--accept-tos")
+			s.contains(dryOut, "Dry run", "Dry run complete: no changes were made", "--edge", "--accept-tos")
+			s.lacks(dryOut, "is live")
 			if s.snapshot(s.root) != before {
 				t.Error("fresh --dry-run changed files")
 			}
@@ -915,8 +916,10 @@ func TestServerFreshInstallAndLifecycle(t *testing.T) {
 			}
 			args := strings.Join(st.Running["okproxy-go"], " ")
 			s.contains(args, "--edge", "--edge-http-addr :80", "--edge-https-addr :443", "--tls-addr :9443",
-				"--accept-tos", "--acme-contact ops@new.example.com")
-			s.lacks(args, "--legacy", "--behind-proxy", "--http-addr")
+				"--accept-tos", "--acme-contact ops@new.example.com",
+				"--identity "+s.root+"/var/lib/okproxy/server.okproxy",
+				"--registry "+s.root+"/var/lib/okproxy/registry.json")
+			s.lacks(args, "--legacy", "--behind-proxy", "--http-addr", ".new")
 			unitText := s.read(s.unitPath())
 			s.contains(unitText, "# stage: edge\n", "AmbientCapabilities=CAP_NET_BIND_SERVICE")
 			s.lacks(unitText, "okproxy.service", "caddy.service")
@@ -1051,6 +1054,9 @@ func TestServerFreshFailureCleanupAndRetry(t *testing.T) {
 		},
 		"commit fails enabling unit": func(s *sandbox) {
 			s.fault("systemctl enable okproxy-go", 1)
+		},
+		"commit fails permanent registry health check": func(s *sandbox) {
+			s.fault("okproxy status --status-file "+s.root+"/run/okproxy/status.json --wait 20s", 1)
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -1316,4 +1322,170 @@ func TestServerQuotedTildeAndDryRunCleanup(t *testing.T) {
 	if got := s.read(s.root + "/var/lib/okproxy/registry.json"); got != "generation 2\n" {
 		t.Errorf("registry --dry-run changed installed registry to %q", got)
 	}
+}
+
+// TestServerFreshRealBinaryHomeless exercises server-go.sh fresh, retry after
+// an earlier inspect failure, status, and immediate registry publication using
+// the real compiled okproxy binary (for version, ca inspect, and status) with
+// HOME unset in the detached deploy unit and mocked system commands in temp paths.
+func TestServerFreshRealBinaryHomeless(t *testing.T) {
+	prog := realProgram(t)
+	newRealFresh := func(t *testing.T) (*sandbox, string) {
+		t.Helper()
+		s := newSandbox(t)
+		s.change(func(st *state) { st.WriteRealStatus = true })
+
+		// Stage the real compiled okproxy binary into local/dist with SHA256SUMS.
+		dist := s.local + "/dist"
+		s.must(os.MkdirAll(dist, 0o755))
+		data, err := os.ReadFile(prog)
+		s.must(err)
+		sums := ""
+		for _, arch := range []string{"amd64", "arm64"} {
+			name := "okproxy-linux-" + arch
+			s.must(os.WriteFile(dist+"/"+name, data, 0o755))
+			out, err := exec.Command("sha256sum", dist+"/"+name).Output()
+			s.must(err)
+			sums += strings.Fields(string(out))[0] + "  " + name + "\n"
+		}
+		s.write(dist+"/SHA256SUMS", sums)
+
+		// Generate throwaway CA, valid server identity, and valid registry in temp dir.
+		caDir := s.local + "/ca"
+		runCA := func(args ...string) {
+			t.Helper()
+			cmd := exec.Command(prog, args...)
+			cmd.Dir = s.local
+			var env []string
+			for _, kv := range os.Environ() {
+				if !strings.HasPrefix(kv, "HOME=") {
+					env = append(env, kv)
+				}
+			}
+			cmd.Env = env
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("okproxy %v: %v\n%s", args, err, out)
+			}
+		}
+		runCA("ca", "init", "--dir", caDir)
+		runCA("ca", "issue-server", "--dir", caDir, "--host", "fresh.example.com", "--out", s.local+"/server.okproxy")
+		runCA("ca", "export", "--dir", caDir, "--install", s.local+"/registry.json")
+		s.useFresh()
+		return s, caDir
+	}
+
+	t.Run("dry-run, retry after inspect failure, fresh, status, and immediate registry", func(t *testing.T) {
+		s, caDir := newRealFresh(t)
+
+		// 1. fresh --dry-run must NOT claim live and must not change target files.
+		before := s.snapshot(s.root)
+		dryOut := s.ok(serverScript, "fresh", "deploy@new-server.example.com", "--dry-run")
+		s.contains(dryOut, "Dry run", "Dry run complete: no changes were made", "Registry generation 2 (fresh install)")
+		s.lacks(dryOut, "is live")
+		if s.snapshot(s.root) != before {
+			t.Error("fresh --dry-run modified target files")
+		}
+
+		// 2. Simulate exact remnants left by a prior failed fresh run that aborted
+		// right after Release in install_identity (with $HOME unset):
+		// /var/lib/okproxy{/acme}, an orphaned release dir, and a failed deploy.log.
+		staleRel := s.root + "/opt/okproxy-go/releases/v0-stale123"
+		s.write(staleRel+"/bin/okproxy", "#!/bin/sh\nexit 1\n")
+		s.must(os.Chmod(staleRel+"/bin/okproxy", 0o755))
+		s.must(os.MkdirAll(s.root+"/var/lib/okproxy/acme", 0o700))
+		s.write(s.root+"/opt/okproxy-go/deploy.log", "Release v0-stale123\nokproxy ca: $HOME is not defined\nError: the server identity is damaged\nRESULT: failed\n")
+
+		// 3. Retry fresh with the fixed real binary (deploy-runner runs HOME-less).
+		out := s.ok(serverScript, "fresh", "deploy@new-server.example.com")
+		s.contains(out, "Release v9-", "New server identity", "Registry generation 2 (fresh install)",
+			"The Go edge server is live on ports 80, 443 and 9443", "RESULT: ok")
+		s.nothingPending()
+		if s.exists(staleRel) {
+			t.Error("retry did not prune orphaned release from earlier failed fresh")
+		}
+
+		// Running okproxy-go must reference permanent paths (not .new).
+		st := s.state()
+		if !st.Active["okproxy-go"] || !st.Enabled["okproxy-go"] {
+			t.Fatalf("fresh server not active/enabled: active=%v enabled=%v", st.Active, st.Enabled)
+		}
+		runningArgs := strings.Join(st.Running["okproxy-go"], " ")
+		s.contains(runningArgs,
+			"--identity "+s.root+"/var/lib/okproxy/server.okproxy",
+			"--registry "+s.root+"/var/lib/okproxy/registry.json")
+		s.lacks(runningArgs, ".new")
+
+		// Verify actual permissions on all created paths and ownership calls.
+		for rel, wantMode := range map[string]os.FileMode{
+			"/opt/okproxy-go":                                 0o755,
+			"/opt/okproxy-go/deploy":                          0o700,
+			"/opt/okproxy-go/deploy.log":                      0o600,
+			"/opt/okproxy-go/current/bin/okproxy":             0o755,
+			"/var/lib/okproxy":                                0o755,
+			"/var/lib/okproxy/acme":                           0o700,
+			"/var/lib/okproxy/server.okproxy":                 0o600,
+			"/var/lib/okproxy/registry.json":                  0o644,
+			"/usr/local/lib/systemd/system/okproxy-go.service": 0o644,
+		} {
+			info, err := os.Stat(s.root + rel)
+			s.must(err)
+			if info.Mode().Perm() != wantMode {
+				t.Errorf("%s mode = %04o, want %04o", rel, info.Mode().Perm(), wantMode)
+			}
+		}
+		s.contains(s.calls(),
+			"install -d -m 700 -o okproxy -g okproxy "+s.root+"/var/lib/okproxy/acme",
+			"install -m 600 -o okproxy -g okproxy new.okproxy "+s.root+"/var/lib/okproxy/server.okproxy.new")
+
+		// 4. status right after fresh works with real okproxy ca inspect + real okproxy status.
+		stOut := s.ok(serverScript, "status", "deploy@new-server.example.com")
+		s.contains(stOut, "Stage:   edge", "Release: v9-", "expires ", "generation 2", "registry healthy", "ready", "RESULT: ok")
+
+		// 5. Immediate registry publication (generation 3) right after fresh succeeds,
+		// proving the running server watches permanent registry.json (not removed .new).
+		cmd := exec.Command(prog, "ca", "issue-client", "--dir", caDir, "--name", "app1",
+			"--domain", "app1.example.com", "--server", "fresh.example.com:9443", "--out", s.local+"/app1.okproxy")
+		if cOut, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("issue-client: %v\n%s", err, cOut)
+		}
+		cmd = exec.Command(prog, "ca", "export", "--dir", caDir, "--install", s.local+"/registry.json")
+		if cOut, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("export: %v\n%s", err, cOut)
+		}
+		regOut := s.ok(serverScript, "registry", "deploy@new-server.example.com")
+		s.contains(regOut, "Registry generation 3 (was 2)", "The server uses generation 3 now", "RESULT: ok")
+	})
+
+	t.Run("preserves invalid file validation with honest error messages", func(t *testing.T) {
+		s, caDir := newRealFresh(t)
+		validIdentity := s.read(s.local + "/server.okproxy")
+
+		// Damaged server identity.
+		s.write(s.local+"/server.okproxy", "not a valid identity\n")
+		out := s.fails("cannot inspect the server identity", serverScript, "fresh", "deploy@new-server.example.com")
+		s.contains(out, "not an okproxy identity file")
+		s.lacks(out, "the server identity is damaged")
+		s.nothingPending()
+		if s.exists(s.root+"/var/lib/okproxy/server.okproxy") || s.exists(s.root+"/var/lib/okproxy/registry.json") {
+			t.Error("failed fresh left permanent files behind")
+		}
+
+		// Client identity passed as server identity.
+		cmd := exec.Command(prog, "ca", "issue-client", "--dir", caDir, "--name", "c1",
+			"--domain", "c1.example.com", "--server", "fresh.example.com:9443", "--out", s.local+"/client.okproxy")
+		if cOut, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("issue-client: %v\n%s", err, cOut)
+		}
+		s.write(s.local+"/server.okproxy", s.read(s.local+"/client.okproxy"))
+		s.fails("this is not a server identity", serverScript, "fresh", "deploy@new-server.example.com")
+		s.nothingPending()
+
+		// Damaged registry with valid server identity.
+		s.write(s.local+"/server.okproxy", validIdentity)
+		s.write(s.local+"/registry.json", `{"okproxyRegistry":1,"generation":0,"entries":[]}`)
+		out = s.fails("cannot inspect the registry", serverScript, "fresh", "deploy@new-server.example.com")
+		s.contains(out, "generation must be positive")
+		s.lacks(out, "the registry is damaged")
+		s.nothingPending()
+	})
 }

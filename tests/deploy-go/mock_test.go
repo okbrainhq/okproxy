@@ -46,8 +46,9 @@ type state struct {
 	UFWRules  []string
 	UFWDeny   bool
 
-	Real    bool           // units and curl run for real, see real_test.go
-	Runners map[string]int // unit to the process that runs it
+	Real            bool           // units and curl run for real, see real_test.go
+	WriteRealStatus bool           // mocked okproxy-go writes real status.json for real `okproxy status`
+	Runners         map[string]int // unit to the process that runs it
 
 	DeployPID       int
 	Imported        string // argument of --import-caddy
@@ -276,6 +277,24 @@ func move(args []string) int {
 		}
 		return 1
 	}
+	var writeStatus bool
+	use(func(st *state) { writeStatus = st.WriteRealStatus })
+	if writeStatus {
+		cmd := exec.Command("/usr/bin/mv", args...)
+		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+		if err := cmd.Run(); err != nil {
+			if ee, ok := err.(*exec.ExitError); ok {
+				return ee.ExitCode()
+			}
+			return 1
+		}
+		use(func(st *state) {
+			if st.Active["okproxy-go"] {
+				st.writeMockServerStatus(st.Running["okproxy-go"])
+			}
+		})
+		return 0
+	}
 	return execute("/usr/bin/mv", args...)
 }
 
@@ -403,12 +422,64 @@ func (st *state) start(unit string) bool {
 		}
 	}
 	st.Active[unit], st.Running[unit] = true, args
+	if st.WriteRealStatus && unit == "okproxy-go" {
+		st.writeMockServerStatus(args)
+	}
 	return true
+}
+
+func (st *state) writeMockServerStatus(args []string) {
+	statusFile := option(args, "--status-file")
+	if statusFile == "" {
+		return
+	}
+	regPath := option(args, "--registry")
+	var regGen uint64
+	regHealthy := true
+	regErr := ""
+	if data, err := os.ReadFile(regPath); err != nil {
+		regHealthy = false
+		regErr = err.Error()
+	} else {
+		var parsed struct {
+			Generation uint64 `json:"generation"`
+		}
+		if err := json.Unmarshal(data, &parsed); err != nil || parsed.Generation == 0 {
+			regHealthy = false
+			regErr = "invalid registry json"
+		} else {
+			regGen = parsed.Generation
+		}
+	}
+	if st.fault("unhealthy") {
+		regHealthy = false
+		regErr = "mock unhealthy"
+	}
+	now := time.Now().UTC()
+	payload := map[string]any{
+		"v":               1,
+		"pid":             os.Getpid(),
+		"mode":            "edge",
+		"started":         now,
+		"updated":         now,
+		"identityExpires": now.Add(365 * 24 * time.Hour),
+		"registry": map[string]any{
+			"generation": regGen,
+			"healthy":    regHealthy,
+			"error":      regErr,
+		},
+		"sessions": []any{},
+	}
+	os.MkdirAll(filepath.Dir(statusFile), 0o700)
+	data, _ := json.MarshalIndent(payload, "", "  ")
+	os.WriteFile(statusFile, append(data, '\n'), 0o600)
 }
 
 func systemctl(args []string) int {
 	failed := record("systemctl", args)
+	isUser := false
 	if len(args) > 0 && args[0] == "--user" {
+		isUser = true
 		args = args[1:]
 	}
 	command, unit := args[0], args[len(args)-1]
@@ -464,7 +535,11 @@ func systemctl(args []string) int {
 				}
 				return
 			}
-			cmd := detached("deploy-runner", unit, st.Loaded[unit])
+			scope := "system"
+			if isUser {
+				scope = "user"
+			}
+			cmd := detached("deploy-runner", unit, st.Loaded[unit], scope)
 			if err := cmd.Start(); err != nil {
 				panic(err)
 			}
@@ -482,6 +557,11 @@ func (st *state) stop(unit string) {
 		syscall.Kill(pid, syscall.SIGTERM)
 		for alive(pid) {
 			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	if st.WriteRealStatus && unit == "okproxy-go" {
+		if statusFile := option(st.Running[unit], "--status-file"); statusFile != "" {
+			os.Remove(statusFile)
 		}
 	}
 	st.Active[unit] = false
@@ -549,11 +629,24 @@ func unitRunner(args []string) int {
 }
 
 // deployRunner is systemd for the deployment unit: ExecStopPost runs however
-// ExecStart ended.
+// ExecStart ended. System deploy units run without HOME, matching real systemd.
 func deployRunner(args []string) int {
+	stripHome := len(args) < 3 || args[2] != "user"
+	var env []string
+	if stripHome {
+		for _, kv := range os.Environ() {
+			if !strings.HasPrefix(kv, "HOME=") {
+				env = append(env, kv)
+			}
+		}
+	}
 	for _, name := range []string{"ExecStart", "ExecStopPost"} {
 		w := words(directive(args[1], name))
-		exec.Command(w[0], w[1:]...).Run()
+		cmd := exec.Command(w[0], w[1:]...)
+		if stripHome {
+			cmd.Env = env
+		}
+		cmd.Run()
 	}
 	use(func(st *state) { st.Active[args[0]] = false })
 	return 0
@@ -632,21 +725,25 @@ func serverStatus(st *state, unit string, expect []string, minGen int) (lines []
 	if !st.Active[unit] || st.fault("unhealthy") {
 		return []string{"the server is not healthy"}, false
 	}
-	registry, _ := os.ReadFile(option(args, "--registry"))
+	registry, regReadErr := os.ReadFile(option(args, "--registry"))
 	generation := strings.TrimSpace(string(registry))
 	if st.fault("old generation") {
 		generation = "generation 0"
 	}
 	genNum := 0
 	fmt.Sscanf(generation, "generation %d", &genNum)
-	regHealthy := !st.fault("registry unhealthy")
+	regHealthy := regReadErr == nil && !st.fault("registry unhealthy")
 	legacyUnhealthy := st.fault("legacy unhealthy")
 
 	lines, ok = append(lines, generation), true
 	if regHealthy {
 		lines = append(lines, "registry healthy")
 	} else {
-		lines = append(lines, "registry unhealthy: bad signature")
+		errMsg := "bad signature"
+		if regReadErr != nil {
+			errMsg = regReadErr.Error()
+		}
+		lines = append(lines, "registry unhealthy: "+errMsg)
 		ok = false
 	}
 	if legacyUnhealthy {
