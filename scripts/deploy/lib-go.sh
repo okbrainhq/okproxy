@@ -486,6 +486,16 @@ keep() {
         contains "$NEW" "$unit" || run ctl disable "$unit" ||
             die "failed to disable $unit during commit"
     done
+    # A trial started with a staged NEW_REGISTRY would keep polling the removed
+    # .new path after commit; restart onto the permanent unit and REGISTRY path.
+    if [ -n "${NEW_REGISTRY:-}" ]; then
+        stop_unit "$UNIT"
+        start_unit "$UNIT"
+        if [ -z "${DRY_RUN:-}" ]; then
+            "$BASE/current/bin/okproxy" status --status-file "$STATUS_FILE" --wait 20s >/dev/null ||
+                die "$UNIT did not become healthy after switching to permanent registry"
+        fi
+    fi
     # Only clear the recovery record once every permanent object and boot state
     # is committed.
     run rm -rf "${PENDING:?}" "${BACKUP_DIR:?}"

@@ -330,7 +330,7 @@ install_identity() {
         say "The server identity is unchanged."
         return 0
     fi
-    text=$(okp ca inspect new.okproxy) || die "the server identity is damaged"
+    text=$(okp ca inspect new.okproxy) || die "cannot inspect the server identity (see error above)"
     grep -Eq '^ *role +server$' <<<"$text" || die "this is not a server identity"
     ! grep -q EXPIRED <<<"$text" || die "the server identity has expired"
     NEW_IDENTITY=$IDENTITY.new
@@ -343,7 +343,7 @@ install_identity() {
 stage_fresh_registry() {
     local new
     [ -f new-registry.json ] || die "REGISTRY is not set"
-    new=$(generation new-registry.json) || die "the registry is damaged"
+    new=$(generation new-registry.json) || die "cannot inspect the registry (see error above)"
     [ -n "$new" ] || die "this is not a registry"
     NEW_REGISTRY=$REGISTRY.new
     run install -m 644 new-registry.json "$NEW_REGISTRY"
@@ -359,9 +359,9 @@ install_registry() {
         say "The registry is unchanged."
         return 0
     fi
-    new=$(generation new-registry.json) || die "the registry is damaged"
+    new=$(generation new-registry.json) || die "cannot inspect the registry (see error above)"
     [ -n "$new" ] || die "this is not a registry"
-    if [ -f "$REGISTRY" ]; then old=$(generation "$REGISTRY") || die "the installed registry is damaged"; fi
+    if [ -f "$REGISTRY" ]; then old=$(generation "$REGISTRY") || die "cannot inspect the installed registry (see error above)"; fi
     [ "$new" -gt "$old" ] || die "the server has registry generation $old, this file has $new"
     run install -m 644 new-registry.json "$REGISTRY.new"
     run sync "$REGISTRY.new"
@@ -430,7 +430,7 @@ do_fresh() {
     prepare_base_files
     [ -n "$NEW_IDENTITY" ] || die "SERVER_IDENTITY is not set"
     stage_fresh_registry
-    if [ -z "${DRY_RUN:-}" ]; then new_gen=$(generation "$NEW_REGISTRY"); fi
+    if [ -z "${DRY_RUN:-}" ]; then new_gen=$(generation "$NEW_REGISTRY") || die "cannot inspect the staged registry (see error above)"; fi
     open_ports 80 443 9443
     try edge "" "$UNIT"
     if [ -z "${DRY_RUN:-}" ]; then
@@ -441,7 +441,11 @@ do_fresh() {
             die "the server is not healthy"
     fi
     keep
-    say "The Go edge server is live on ports 80, 443 and 9443 (bootstrap ready; connect clients next)."
+    if [ -n "${DRY_RUN:-}" ]; then
+        say "Dry run complete: no changes were made. Without --dry-run, the Go edge server would be installed on ports 80, 443 and 9443."
+    else
+        say "The Go edge server is live on ports 80, 443 and 9443 (bootstrap ready; connect clients next)."
+    fi
 }
 
 do_install() {

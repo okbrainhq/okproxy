@@ -582,9 +582,12 @@ func caExport(args []string) error {
 }
 
 func caInspect(args []string) error {
-	f := newCAFlags("inspect", false)
-	if err := f.parse(args, 1); err != nil {
+	f := flag.NewFlagSet("okproxy ca inspect", flag.ContinueOnError)
+	if err := f.Parse(args); err != nil {
 		return err
+	}
+	if f.NArg() != 1 {
+		return fmt.Errorf("want 1 argument(s) after the flags, got %d", f.NArg())
 	}
 	file, err := os.Open(f.Arg(0))
 	if err != nil {
