@@ -29,6 +29,9 @@ TARGET=localhost:3000
 # Optional public URL to verify end-to-end after install/update.
 # Leave empty before DNS points to the new server (otherwise pre-DNS checks can
 # fail or hit an old server). Set only for an already-live new hostname/canary.
+# It needs http:// or https://, and must not contain a user name or password:
+# the scripts refuse any @ in it (write %40 in a path). It is shown in logs. For
+# a page behind a login, leave the credentials out and set CHECK_STATUS=401.
 # CHECK_URL=https://nas.new.example.com/
 
 # Optional comma-separated expected HTTP status codes for CHECK_URL.

@@ -322,6 +322,13 @@ scripts/deploy/client-go.sh update                 # or: update --local
   by default. Use `LIVE_CHECKS="domain[/path]=code[,code...]"` on the server or
   `CHECK_STATUS=401,403` on Linux clients for intentional non-2xx/3xx codes or
   custom health paths.
+- A website check cannot log in. `CHECK_URL`, `LIVE_DOMAINS`, `LIVE_CHECKS` and
+  the URLs of `mac-go.sh` and `okproxy probe` are refused if they contain a user
+  name or password, because these would end up in process lists and logs. The
+  scripts stop before they contact or change anything, and do not show the value.
+  Remove the credentials and use a public page, or accept the `401`. Any `@`
+  counts: write `%40` in a path. A URL also needs `http://` or `https://`. Paths
+  and queries do appear in logs, so put no secret there either.
 - `server-go.sh registry` checks `--registry-generation N` independently of
   unrelated legacy faults and **never** downgrades `registry.json` to an older
   generation on timeout or error (fix by publishing a newer generation).

@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -116,36 +117,34 @@ func TestProbe(t *testing.T) {
 	}
 }
 
-// The credentials of the URL count, and never show up.
-func TestProbeCredentials(t *testing.T) {
-	if runtime.GOOS == "darwin" {
-		t.Skip("macOS does not read SSL_CERT_FILE")
-	}
+// A URL with credentials is refused before anything is asked, and not shown.
+func TestProbeRefusesCredentials(t *testing.T) {
 	t.Parallel()
-	addr, roots := probeSite(t, []tls.CurveID{tls.X25519MLKEM768}, func(w http.ResponseWriter, r *http.Request) {
-		if user, password, _ := r.BasicAuth(); user != "me" || password != "s3cret@/x" {
-			w.WriteHeader(http.StatusUnauthorized)
-		}
-	})
-	for userinfo, want := range map[string]string{"": "401\n", "me:wrong@": "401\n", "me@": "401\n", "me:s3cret%40%2Fx@": "200\n"} {
-		if out, errs, code := probeCommand(t, roots, "https://"+userinfo+addr+"/"); code != 0 || out != want || errs != "" {
-			t.Errorf("%q: exit %d, %q, %q", userinfo, code, out, errs)
-		}
-	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	ln.Close()
-	for _, args := range [][]string{
-		{"https://me:s3cret@" + ln.Addr().String() + "/"},           // refused
-		{"--connect", addr, "https://me:s3cret@other.test/"},        // wrong certificate
-		{"https://me:s3cret/x@a.test/"}, {"ftp://me:s3cret@a.test"}, // refused before asking
-		{"https://me:s3cret%zz@a.test/"}, {"me:s3cret@a.test"},
+	var asked atomic.Int32
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { asked.Add(1) }))
+	defer site.Close()
+	addr := site.Listener.Addr().String()
+	file := t.TempDir() + "/body"
+	for _, url := range []string{
+		"http://me:s3cret@" + addr + "/", "HTTP://s3cret@" + addr, "http://me:s3cret%40@" + addr + "/", "http://@" + addr + "/s3cret",
+		"https://me:s3cret@" + addr + "/", "http://me:s3cret/x@" + addr + "/", "http://me:1/s3cret@" + addr + "/", "http://me:1#s3cret@" + addr + "/",
+		"http://me:s3cret%zz@" + addr + "/", "me:s3cret@" + addr, "ftp://me:s3cret@" + addr, "//me:s3cret@" + addr, "http:/me:s3cret@" + addr,
+		"http://me:s3cret%40" + addr + "/", "s3cret", "http:///s3cret", "http://:80/s3cret",
 	} {
-		if out, errs, code := probeCommand(t, roots, args...); code == 0 || errs == "" || strings.Contains(out+errs, "s3cret") || strings.Contains(out+errs, "me:") {
-			t.Errorf("%q: exit %d, %q, %q", args, code, out, errs)
+		for _, args := range [][]string{{url}, {"--connect", addr, "--output", file, url}, {"--connect", url, "http://" + addr + "/"}} {
+			if out, errs, code := probeCommand(t, "", args...); code != 2 || out != "" || errs == "" || strings.Contains(errs, "s3cret") {
+				t.Errorf("%q: exit %d, %q, %q", args, code, out, errs)
+			}
 		}
+	}
+	if _, err := os.Stat(file); err == nil || asked.Load() != 0 {
+		t.Errorf("%d requests, output file: %v", asked.Load(), err)
+	}
+	if err := checkProbeURL("https://me:s3cret@a.test/"); err == nil || !strings.Contains(err.Error(), "remove the credentials") {
+		t.Error(err)
+	}
+	if out, errs, code := probeCommand(t, "", "http://"+addr+"/%40me?a=[1]{2}"); code != 0 || out != "200\n" || asked.Load() != 1 {
+		t.Errorf("without credentials: exit %d, %q, %q", code, out, errs)
 	}
 }
 

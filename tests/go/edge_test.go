@@ -31,6 +31,9 @@ type site struct {
 	plain, secure string
 }
 
+// edgeGroups is explicit so that the tests do not depend on GODEBUG=tlsmlkem=0.
+var edgeGroups = []tls.CurveID{tls.X25519MLKEM768, tls.SecP384r1MLKEM1024}
+
 func newSite(t *testing.T) *site {
 	t.Helper()
 	if runtime.GOOS == "darwin" {
@@ -61,7 +64,7 @@ func (s *site) serveEdge() {
 
 // visit returns a browser for HTTPS. HTTP/2 is what most browsers speak.
 func (s *site) visit(host string, http2 bool) *browser {
-	c := &tls.Config{ServerName: host, RootCAs: s.authority.Roots, NextProtos: []string{"http/1.1"}}
+	c := &tls.Config{ServerName: host, RootCAs: s.authority.Roots, NextProtos: []string{"http/1.1"}, CurvePreferences: edgeGroups}
 	dial := func() (net.Conn, error) { return tls.Dial("tcp", s.secure, c) }
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(!http2)
@@ -70,7 +73,7 @@ func (s *site) visit(host string, http2 bool) *browser {
 		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, network, s.secure)
 		},
-		TLSClientConfig: &tls.Config{RootCAs: s.authority.Roots}, Protocols: protocols, DisableCompression: true, MaxIdleConnsPerHost: 32,
+		TLSClientConfig: &tls.Config{RootCAs: s.authority.Roots, CurvePreferences: edgeGroups}, Protocols: protocols, DisableCompression: true, MaxIdleConnsPerHost: 32,
 	}
 	s.Cleanup(transport.CloseIdleConnections)
 	return &browser{world: s.world, host: host, proto: "https", forwardedFor: "127.0.0.1", dial: dial, client: &http.Client{Transport: transport, Timeout: 5 * time.Minute}}

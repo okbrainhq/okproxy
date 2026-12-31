@@ -1259,6 +1259,20 @@ func TestServerWebsiteChecks(t *testing.T) {
 		s.lacks(out, "a domain does not work now", "not all domains work", "Switching from")
 	})
 
+	t.Run("refuses credentials before any change", func(t *testing.T) {
+		s := setupFreshLive(t)
+		for _, c := range [][]string{
+			{"LIVE_CHECKS", "app1.new.example.com/=200 me:s3cret@app1.new.example.com/=200"},
+			{"LIVE_CHECKS", "https://me:s3cret@app1.new.example.com/=200"}, {"LIVE_CHECKS", "me:s3/s3cret@app1.new.example.com=200"},
+			{"LIVE_DOMAINS", "me:s3cret@app1.new.example.com"},
+		} {
+			s.useFresh(append([]string{"LIVE_DOMAINS", "app1.new.example.com", "EXPECT_SESSIONS", "app1"}, c...)...)
+			for _, args := range [][]string{{"update", "root@server"}, {"update", "--local"}, {"update", "--local", "--dry-run"}, {"fresh", "--local"}, {"edge", "--local"}, {"status", "--local"}} {
+				s.refusesCredentials(c[0]+" contains credentials", serverScript, args...)
+			}
+		}
+	})
+
 	// Only the upload can ask before the change, and scp may have dropped its
 	// execute permission.
 	t.Run("the upload asks before the change", func(t *testing.T) {

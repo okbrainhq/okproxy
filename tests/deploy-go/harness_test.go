@@ -230,6 +230,25 @@ func (s *sandbox) lacks(text string, bad ...string) {
 	}
 }
 
+// refusesCredentials runs a script whose settings or arguments contain the
+// password s3cret. It must stop before it contacts or changes anything, and
+// must not show the password.
+func (s *sandbox) refusesCredentials(want, script string, args ...string) {
+	s.Helper()
+	files := func() string { return s.snapshot(s.root) + s.snapshot(s.home) + s.snapshot(s.dir+"/tmp") }
+	s.forgetCalls()
+	before := files()
+	out := s.fails(want, script, args...)
+	s.contains(out, "Nothing was changed")
+	s.lacks(out, "s3cret", "RESULT")
+	if calls := s.calls(); calls != "" {
+		s.Errorf("%s %v called:\n%s", script, args, calls)
+	}
+	if files() != before {
+		s.Errorf("%s %v changed files", script, args)
+	}
+}
+
 // waitFor polls until the detached part is done.
 func (s *sandbox) waitFor(what string, done func(state) bool) {
 	s.Helper()

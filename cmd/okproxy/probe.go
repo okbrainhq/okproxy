@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -28,7 +30,8 @@ func init() { commands["probe"] = runProbe }
 // answer, also if the output file cannot be created. It exits with 0 only if the
 // whole answer arrived and was written. Redirects are not followed.
 //
-// Credentials in the URL are sent as basic auth. No message contains the URL.
+// A URL with credentials is refused: they would end up in process lists and
+// logs. No message contains the URL.
 func runProbe(args []string) error {
 	f := flag.NewFlagSet("okproxy probe", flag.ContinueOnError)
 	output := f.String("output", "", "write the response body to this `file`")
@@ -42,13 +45,13 @@ func runProbe(args []string) error {
 	case f.NArg() != 1 || *timeout <= 0:
 		return usageError{errors.New("usage: okproxy probe [--output FILE] [--connect HOST:PORT] [--timeout DURATION] URL")}
 	}
-	if u, err := url.Parse(f.Arg(0)); err != nil || u.Scheme != "https" && u.Scheme != "http" || u.Host == "" {
-		// Not the URL itself: what cannot be parsed cannot be redacted either.
-		return usageError{errors.New("the last argument is not an http or https URL")}
+	if err := checkProbeURL(f.Arg(0)); err != nil {
+		return usageError{err}
 	}
 	if *connect != "" {
-		if _, _, err := net.SplitHostPort(*connect); err != nil {
-			return usageError{fmt.Errorf("--connect: %w", err)}
+		_, port, err := net.SplitHostPort(*connect)
+		if _, bad := strconv.ParseUint(port, 10, 16); err != nil || bad != nil || strings.Contains(*connect, "@") {
+			return usageError{errors.New("--connect is not HOST:PORT")} // it may be a URL
 		}
 	}
 	body := io.Discard
@@ -69,6 +72,19 @@ func runProbe(args []string) error {
 	}
 	fmt.Printf("%03d\n", status)
 	return err
+}
+
+// checkProbeURL has the same rules as check_url in scripts/deploy/lib-go.sh. An
+// @ is refused everywhere, because in a password with a / or # that is not
+// escaped, it does not end up in the user information.
+func checkProbeURL(address string) error {
+	if strings.Contains(address, "@") {
+		return errors.New("the URL contains credentials, or another @ (write that as %40): remove the credentials and use a public page. A status such as 401 is an answer too")
+	}
+	if u, err := url.Parse(address); err != nil || u.Scheme != "https" && u.Scheme != "http" || u.Hostname() == "" {
+		return errors.New("the last argument is not an http or https URL")
+	}
+	return nil
 }
 
 // probeGroups is explicit so that GODEBUG=tlsmlkem=0 or tlssecpmlkem=0, which
@@ -98,13 +114,7 @@ func probe(ctx context.Context, address, connect string, body io.Writer) (int, e
 		return 0, err
 	}
 	req.Header.Set("User-Agent", "okproxy-probe/1")
-	// RoundTrip instead of a http.Client, which would follow redirects. But only
-	// a http.Client sends the credentials of the URL.
-	if user := req.URL.User; user != nil {
-		password, _ := user.Password()
-		req.SetBasicAuth(user.Username(), password)
-		req.URL.User = nil
-	}
+	// RoundTrip instead of a http.Client, which would follow redirects.
 	res, err := transport.RoundTrip(req)
 	if err != nil {
 		return 0, err

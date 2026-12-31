@@ -36,6 +36,8 @@ EXPECT_SESSIONS=""
 # Optional per-domain health path and expected HTTP status codes for `update`
 # (format: "domain[/path]=code[,code...]"). Defaults to "/" expecting 2xx/3xx.
 # Use this for apps that intentionally return 401/403 or expose a health path.
+# No user name or password: the scripts refuse any @ here and in LIVE_DOMAINS
+# (write %40 in a path). For a page behind a login, accept its 401.
 # LIVE_CHECKS="app.example.com/healthz=200 admin.example.com/=401,403"
 
 # --- Legacy/migration only (leave unset for fresh installs) ---

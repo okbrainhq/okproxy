@@ -23,10 +23,6 @@ func TestRealProbe(t *testing.T) {
 		t.Skip("curl is not installed")
 	}
 	site := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if user, password, _ := r.BasicAuth(); r.URL.Path == "/private" && (user != "me" || password != "s3cret") {
-			w.WriteHeader(http.StatusUnauthorized)
-			return
-		}
 		w.WriteHeader(http.StatusAccepted)
 		io.WriteString(w, "hello")
 	}))
@@ -88,14 +84,6 @@ echo "rc=$rc code=$PROBE_CODE blind=$PROBE_BLIND error=$PROBE_ERROR body=$(cat b
 	}
 	if out := probeURL("old", dir+"/bin:", upper); !strings.Contains(out, "blind=yes") {
 		t.Errorf("old curl, HTTPS://: %s", out)
-	}
-	// Credentials work the same with both.
-	private := strings.Replace(site.URL, "https://", "https://me:s3cret@", 1) + "/private"
-	if out := probeURL("with", dir+"/bin:", private); !strings.HasPrefix(out, "rc=0 code=202 ") {
-		t.Errorf("okproxy, credentials: %s", out)
-	}
-	if out := probeURL("old", "", private); !strings.HasPrefix(out, "rc=0 code=202 ") && !strings.Contains(out, "blind=yes") {
-		t.Errorf("curl, credentials: %s", out)
 	}
 }
 
@@ -159,20 +147,67 @@ func TestPinnedCurl(t *testing.T) {
 	}
 }
 
-func TestShownURL(t *testing.T) {
+// check_url is the same in both scripts, and never shows what it refuses.
+func TestCheckURL(t *testing.T) {
 	t.Parallel()
+	functions := map[string]string{}
 	for _, script := range []string{"lib-go.sh", "mac-go.sh"} {
-		for url, want := range map[string]string{
-			"https://a.test/x?y":          "https://a.test/x?y",
-			"HTTPS://me:s3cret@a.test/x":  "HTTPS://***@a.test/x",
-			"https://token@a.test":        "https://***@a.test",
-			"https://me:s3@cret@a.test/@": "https://***@a.test/@",
-			"https://me:s3cret/x@a.test/": "(URL not shown: it may contain a password)",
-		} {
-			out, err := exec.Command("bash", "-euc", `eval "$(sed -n '/^shown_url() {/,/^}/p' "$1")"; shown_url "$2"`, "-",
-				repo(t)+"/scripts/deploy/"+script, url).CombinedOutput()
-			if err != nil || string(out) != want {
-				t.Errorf("%s, %s: %q, %v", script, url, out, err)
+		out, err := exec.Command("sed", "-n", "/^no_credentials() {/,/^}/p; /^check_url() {/,/^}/p", repo(t)+"/scripts/deploy/"+script).Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		functions[script] = string(out)
+	}
+	if functions["lib-go.sh"] != functions["mac-go.sh"] || strings.Count(functions["mac-go.sh"], "\n}\n") != 2 {
+		t.Fatalf("different: %q", functions)
+	}
+	check := func(url string) (string, error) {
+		out, err := exec.Command("bash", "-euc", `die() { echo "$*"; exit 1; }; `+functions["mac-go.sh"]+` check_url NAME "$1"`, "-", url).CombinedOutput()
+		return string(out), err
+	}
+	for _, url := range []string{"https://a.test", "http://a.test:8080/x", "HTTPS://A.test/%40me?q=[1]&r={2}#x", "https://[::1]:8443/", "http://127.0.0.1", "https://[::1]"} {
+		if out, err := check(url); err != nil || out != "" {
+			t.Errorf("%s: %v, %s", url, err, out)
+		}
+	}
+	for url, want := range map[string]string{
+		"https://me:s3cret@a.test/": "contains credentials", "HTTPS://s3cret@a.test": "contains credentials",
+		"https://me:s3/cret@a.test/": "contains credentials", "https://me:1#s3cret@a.test/": "contains credentials",
+		"me:s3cret@a.test": "contains credentials", "ftp://me:s3cret@a.test": "contains credentials", "https:/me:s3cret@a.test": "contains credentials",
+		"s3cret.test": "must start with", "ftp://s3cret.test/": "must start with", " https://s3cret.test/": "must start with", "https:/s3cret.test": "must start with",
+		"https:///s3cret": "no valid host", "https://:443/s3cret": "no valid host", "https://me%3As3cret%40a.test/": "no valid host",
+		`https://s3cret\a.test/`: "no valid host", "https://s3cret a.test/": "no valid host", "https://me:s3cret/": "no valid port", "https://[::1]:s3cret/": "no valid port",
+	} {
+		if out, err := check(url); err == nil || !strings.HasPrefix(out, "NAME ") || !strings.Contains(out, want) || strings.Contains(out, "s3cret") {
+			t.Errorf("%s: %v, %s", url, err, out)
+		}
+	}
+}
+
+// No [ ] or { } in a URL is a pattern for curl. Without --globoff it would ask
+// twice, or print the URL as an error.
+func TestCurlTakesURLsLiterally(t *testing.T) {
+	t.Parallel()
+	if _, err := exec.LookPath("curl"); err != nil {
+		t.Skip("curl is not installed")
+	}
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, r.RequestURI) }))
+	defer site.Close()
+	for _, path := range []string{"/{a,b}", "/?x=[z", "/?x[]=1"} {
+		cmd := exec.Command("bash", "-euc", `. "$1"; http_probe --pinned body "$2"; echo "$PROBE_CODE $(cat body)"`, "-", repo(t)+"/scripts/deploy/lib-go.sh", site.URL+path)
+		cmd.Dir = t.TempDir()
+		if out, err := cmd.CombinedOutput(); err != nil || string(out) != "200 "+path+"\n" {
+			t.Errorf("%s: %v, %s", path, err, out)
+		}
+	}
+	for _, script := range []string{"lib-go.sh", "mac-go.sh"} {
+		text, err := os.ReadFile(repo(t) + "/scripts/deploy/" + script)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for line := range strings.Lines(string(text)) {
+			if strings.Contains(line, "$(curl ") && !strings.Contains(line, " --globoff ") {
+				t.Errorf("%s: no --globoff: %s", script, line)
 			}
 		}
 	}

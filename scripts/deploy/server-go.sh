@@ -56,6 +56,9 @@ LIVE_DOMAINS='' LIVE_CHECKS='' EXPECT_SESSIONS='' LEGACY_DIR='' FORWARD_CLIENT_I
 ACCEPT_TOS='' ACME_CONTACT='' ACME_DIRECTORY='' CADDY_DATA='' CADDYFILE=''
 [ -f "$CONFIG" ] || die "$CONFIG is missing: copy .deploy.server-go.example"
 load_config "$CONFIG"
+# The checks ask https://DOMAIN/PATH, made of these.
+no_credentials LIVE_DOMAINS "$LIVE_DOMAINS"
+no_credentials LIVE_CHECKS "$LIVE_CHECKS"
 SERVER_IDENTITY=$(expand_tilde "$SERVER_IDENTITY")
 REGISTRY=$(expand_tilde "$REGISTRY")
 DIST=$(expand_tilde "$DIST")

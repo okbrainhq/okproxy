@@ -137,7 +137,8 @@ func waitFor(t *testing.T, what string, ok func() bool) {
 }
 
 func (r *running) tlsConfig(name string, protos ...string) *tls.Config {
-	return &tls.Config{ServerName: name, RootCAs: r.ca.Roots, Time: r.now, NextProtos: protos}
+	return &tls.Config{ServerName: name, RootCAs: r.ca.Roots, Time: r.now, NextProtos: protos,
+		CurvePreferences: []tls.CurveID{tls.X25519MLKEM768, tls.SecP384r1MLKEM1024}} // whatever GODEBUG says
 }
 
 func (r *running) dial(name string, protos ...string) (*tls.Conn, error) {
@@ -327,7 +328,7 @@ func TestClassicalClientsAreRefused(t *testing.T) {
 	refused("all classical groups", "handshake failure", func(c *tls.Config) { c.CurvePreferences = all })
 	for _, version := range []uint16{tls.VersionTLS10, tls.VersionTLS11, tls.VersionTLS12} {
 		refused(tls.VersionName(version), "protocol version not supported", func(c *tls.Config) {
-			c.MinVersion, c.MaxVersion = tls.VersionTLS10, version
+			c.MinVersion, c.MaxVersion, c.CurvePreferences = tls.VersionTLS10, version, all
 		})
 	}
 	// The policy is the same whoever asks and whatever the name is.

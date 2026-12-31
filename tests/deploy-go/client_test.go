@@ -294,12 +294,22 @@ func TestClientWebsiteChecks(t *testing.T) {
 		s.expectClient("system", "old")
 	})
 
-	t.Run("credentials are not shown", func(t *testing.T) {
+	t.Run("refuses credentials before any change", func(t *testing.T) {
 		s := newClient(t, "system")
-		s.useClient("CHECK_URL", "https://me:s3cret@down.example.com/")
-		out := s.fails("https://***@down.example.com/ transfer failed", clientScript, "install")
-		s.lacks(out, "s3cret")
-		s.contains(s.calls(), "https://me:s3cret@down.example.com/") // but used
+		for url, want := range map[string]string{
+			"https://me:s3cret@a0.example.com/": "CHECK_URL contains credentials", "https://me:s3/s3cret@a0.example.com/": "CHECK_URL contains credentials",
+			"me:s3cret@a0.example.com": "CHECK_URL contains credentials", "s3cret.example.com": "CHECK_URL must start with http:// or https://",
+		} {
+			s.useClient("CHECK_URL", url)
+			for _, args := range [][]string{{"install"}, {"install", "--dry-run"}, {"install", "--local"}, {"update"}, {"uninstall"}, {"status"}} {
+				s.refusesCredentials(want, clientScript, args...)
+			}
+		}
+		s.expectClient("system", "old")
+		// As the message says: without them, 401 is fine.
+		s.fault("curl returns 401", -1)
+		s.useClient("CHECK_STATUS", "401")
+		s.ok(clientScript, "install")
 	})
 
 	t.Run("a release without probe uses curl", func(t *testing.T) {

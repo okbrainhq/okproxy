@@ -84,6 +84,40 @@ load_config() {
 
 # ---------------------------------------------------------------- your machine
 
+# no_credentials NAME VALUE refuses a website setting with user information,
+# which would end up in process lists and logs. The message must not contain
+# VALUE. An @ is refused everywhere: in a password with a / or # that is not
+# escaped, it does not end up in the user information.
+no_credentials() {
+    case "$2" in
+        *@*) die "$1 contains credentials, or another @ (write that as %40). Remove the credentials and use a public page, or accept a status such as 401 for it. Nothing was changed" ;;
+    esac
+}
+
+# check_url NAME URL refuses what is not a plain http or https URL. The message
+# must not contain URL.
+check_url() {
+    local host port=''
+    no_credentials "$1" "$2"
+    case "$2" in
+        [Hh][Tt][Tt][Pp]://* | [Hh][Tt][Tt][Pp][Ss]://*) ;;
+        *) die "$1 must start with http:// or https://. Nothing was changed" ;;
+    esac
+    host=${2#*://}
+    host=${host%%[/?#]*}
+    case "$host" in
+        \[*\]) ;;
+        \[*\]:*) port=${host##*\]:} ;;
+        *:*) port=${host#*:} ;;
+    esac
+    case "$host" in
+        '' | :* | *[[:space:][:cntrl:]%\\]*) die "$1 has no valid host. Nothing was changed" ;;
+    esac
+    case "$port" in
+        *[!0-9]*) die "$1 has no valid port. Nothing was changed" ;;
+    esac
+}
+
 # stage SOURCE NAME adds a file to the upload.
 stage() {
     [ -f "$1" ] || die "file not found: $1"
@@ -217,8 +251,9 @@ http_probe() {
     body=$1
     shift
     PROBE_CODE='' PROBE_ERROR='' PROBE_BLIND=''
-    # curl accepts -q only as the first argument.
-    PROBE_CODE=$(curl ${pinned:+-q --noproxy "*"} -sS -o "$body" -w '%{http_code}' --max-time 15 "$@") || rc=$?
+    # curl accepts -q only as the first argument. --globoff: no [ ] or { } in a
+    # URL is a pattern.
+    PROBE_CODE=$(curl ${pinned:+-q --noproxy "*"} --globoff -sS -o "$body" -w '%{http_code}' --max-time 15 "$@") || rc=$?
     [ "$rc" = 0 ] || PROBE_ERROR="curl exit $rc"
     return "$rc"
 }
@@ -234,21 +269,6 @@ probe_program() {
         fi
     done
     return 1
-}
-
-# shown_url URL prints URL for a message, without the credentials in it.
-shown_url() {
-    local rest=${1#*://} authority
-    authority=${rest%%[/?#]*}
-    case "$authority" in
-        *@*) printf '%s://***@%s' "${1%%://*}" "${rest#"${authority%@*}@"}" ;;
-        *)
-            case "$1" in
-                *@*) printf '%s' '(URL not shown: it may contain a password)' ;;
-                *) printf '%s' "$1" ;;
-            esac
-            ;;
-    esac
 }
 
 # url_probe BODY_FILE URL [ADDRESS] is http_probe for a website. ADDRESS is
@@ -275,7 +295,6 @@ url_probe() {
     fi
     host=${url#*://}
     host=${host%%[/?#]*}
-    host=${host##*@}
     set -- "$body" ${address:+--resolve "$host:443:$address"}
     if [ -n "$address" ]; then set -- --pinned "$@"; fi
     http_probe "$@" "$url" || rc=$?

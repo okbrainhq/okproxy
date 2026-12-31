@@ -417,14 +417,19 @@ func TestCertifiable(t *testing.T) {
 // production directory of Let's Encrypt refuses.
 func TestDefaultTLS(t *testing.T) {
 	t.Parallel()
+	if groups := defaultHTTP.Transport.(*http.Transport).TLSClientConfig.CurvePreferences; groups != nil {
+		t.Errorf("the default client does not use the defaults of Go: %v", groups)
+	}
+	hybrid := []tls.CurveID{tls.X25519MLKEM768}
 	for name, c := range map[string]struct {
 		config *tls.Config
+		client []tls.CurveID // nil: the defaults, which have no hybrid group with GODEBUG=tlsmlkem=0
 		ok     bool
 	}{
-		"TLS 1.2":              {&tls.Config{MaxVersion: tls.VersionTLS12}, false},
-		"TLS 1.3, only P-384":  {&tls.Config{CurvePreferences: []tls.CurveID{tls.CurveP384}}, true},
-		"TLS 1.3, only hybrid": {&tls.Config{CurvePreferences: []tls.CurveID{tls.X25519MLKEM768}}, true},
-		"TLS 1.3, only P-256":  {&tls.Config{CurvePreferences: []tls.CurveID{tls.CurveP256}}, true},
+		"TLS 1.2":              {&tls.Config{MaxVersion: tls.VersionTLS12}, nil, false},
+		"TLS 1.3, only P-384":  {&tls.Config{CurvePreferences: []tls.CurveID{tls.CurveP384}}, nil, true},
+		"TLS 1.3, only hybrid": {&tls.Config{CurvePreferences: hybrid}, hybrid, true},
+		"TLS 1.3, only P-256":  {&tls.Config{CurvePreferences: []tls.CurveID{tls.CurveP256}}, nil, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := httptest.NewUnstartedServer(http.NotFoundHandler())
@@ -433,6 +438,7 @@ func TestDefaultTLS(t *testing.T) {
 			defer s.Close()
 			transport := defaultHTTP.Transport.(*http.Transport).Clone()
 			defer transport.CloseIdleConnections()
+			transport.TLSClientConfig.CurvePreferences = c.client
 			transport.TLSClientConfig.RootCAs = x509.NewCertPool()
 			transport.TLSClientConfig.RootCAs.AddCert(s.Certificate())
 			res, err := (&http.Client{Transport: transport}).Get(s.URL)
