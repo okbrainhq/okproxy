@@ -1259,6 +1259,28 @@ func TestServerWebsiteChecks(t *testing.T) {
 		s.lacks(out, "a domain does not work now", "not all domains work", "Switching from")
 	})
 
+	// Only the upload can ask before the change, and scp may have dropped its
+	// execute permission.
+	t.Run("the upload asks before the change", func(t *testing.T) {
+		s := setupFreshLive(t)
+		s.change(func(st *state) { st.OldCurl, st.NoProbe = true, []string{"v1"} })
+		s.binaries("v2")
+		for _, arch := range []string{"amd64", "arm64"} {
+			s.must(os.Chmod(s.local+"/dist/okproxy-linux-"+arch, 0o644))
+		}
+		s.contains(s.ok(serverScript, "update", "--local", "--dry-run"), "Dry run")
+		s.ok(serverScript, "update", "--local")
+
+		// But never one that does not match its checksum.
+		s.binaries("v3")
+		s.fault("truncate upload", 2)
+		for _, args := range [][]string{{"update", "root@server", "--dry-run"}, {"update", "root@server"}} {
+			s.forgetCalls()
+			s.fails("the upload is damaged", serverScript, args...)
+			s.lacks(s.calls(), "okproxy probe", "systemctl stop")
+		}
+	})
+
 	// The gate must ask with a release that can, also when it goes back to one
 	// that cannot.
 	t.Run("update --previous to a release without probe", func(t *testing.T) {

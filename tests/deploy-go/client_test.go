@@ -294,6 +294,14 @@ func TestClientWebsiteChecks(t *testing.T) {
 		s.expectClient("system", "old")
 	})
 
+	t.Run("credentials are not shown", func(t *testing.T) {
+		s := newClient(t, "system")
+		s.useClient("CHECK_URL", "https://me:s3cret@down.example.com/")
+		out := s.fails("https://***@down.example.com/ transfer failed", clientScript, "install")
+		s.lacks(out, "s3cret")
+		s.contains(s.calls(), "https://me:s3cret@down.example.com/") // but used
+	})
+
 	t.Run("a release without probe uses curl", func(t *testing.T) {
 		s := newClient(t, "system")
 		s.change(func(st *state) { st.NoProbe = []string{"v1"} })

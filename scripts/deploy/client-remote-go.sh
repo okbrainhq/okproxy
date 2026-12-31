@@ -133,19 +133,20 @@ connected() { "$RELEASE/bin/okproxy" status --status-file "$STATUS_FILE" "$@"; }
 # transfer, rejecting okproxy's own router error bodies, and checking
 # CHECK_STATUS (default 2xx/3xx).
 public_works() {
-    local try=1 body last_err=''
+    local try=1 body last_err='' shown
     [ -n "$CHECK_URL" ] || return 0
+    shown=$(shown_url "$CHECK_URL")
     body=$(mktemp)
     while :; do
         if ! url_probe "$body" "$CHECK_URL"; then
-            last_err="$CHECK_URL transfer failed ($PROBE_ERROR, status ${PROBE_CODE:-none})"
+            last_err="$shown transfer failed ($PROBE_ERROR, status ${PROBE_CODE:-none})"
         elif is_tunnel_error_body "$body"; then
-            last_err="$CHECK_URL returned tunnel error ($PROBE_CODE)"
+            last_err="$shown returned tunnel error ($PROBE_CODE)"
         elif status_matches "$PROBE_CODE" "${CHECK_STATUS:-}"; then
             rm -f "${body:?}"
             return 0
         else
-            last_err="$CHECK_URL answers $PROBE_CODE (expected ${CHECK_STATUS:-2xx/3xx})"
+            last_err="$shown answers $PROBE_CODE (expected ${CHECK_STATUS:-2xx/3xx})"
         fi
         [ "$try" -lt "$1" ] || break
         try=$((try + 1))

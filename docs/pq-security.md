@@ -93,15 +93,19 @@ The versions come from
 
 ### The exception: the certificate authority
 
-`internal/acme` connects *out* to the certificate authority. It offers hybrid key
-exchange but also accepts TLS 1.2 and classical groups, because requiring hybrid
-would end the issuance and renewal of certificates. Tested on 2026-12-31 with a
-plain GET of the directory:
+`internal/acme` connects *out* to the certificate authority. It requires TLS 1.3
+and offers hybrid key exchange, but also accepts classical groups, because
+requiring hybrid would end the issuance and renewal of certificates from Let's
+Encrypt. Tested on 2026-12-31 from one place, with a plain GET of the directory
+and nothing else:
 
-| Let's Encrypt | `X25519MLKEM768` | `SecP384r1MLKEM1024` | Chosen when everything is offered |
-|---|---|---|---|
-| Production | refused | refused | P-384 |
-| Staging | accepted | refused | `X25519MLKEM768` |
+| Let's Encrypt | TLS 1.3 | Only `X25519MLKEM768` offered | Only `SecP384r1MLKEM1024` offered | Chosen from the defaults of Go |
+|---|---|---|---|---|
+| Production | accepted | refused | refused | P-384 |
+| Staging | accepted | accepted | refused | `X25519MLKEM768` |
+
+Other groups and other certificate authorities were not tested. One that you set
+with `--acme-directory` needs TLS 1.3 too.
 
 What someone could learn from a recording are the domain names, which are
 published in certificate transparency logs anyway, and the contact address.

@@ -45,6 +45,21 @@ PLIST=$HOME/Library/LaunchAgents/$JOB.plist
 
 # --------------------------------------------------------------------- helpers
 
+# shown_url URL prints URL for a message, without the credentials in it.
+shown_url() {
+    local rest=${1#*://} authority
+    authority=${rest%%[/?#]*}
+    case "$authority" in
+        *@*) printf '%s://***@%s' "${1%%://*}" "${rest#"${authority%@*}@"}" ;;
+        *)
+            case "$1" in
+                *@*) printf '%s' '(URL not shown: it may contain a password)' ;;
+                *) printf '%s' "$1" ;;
+            esac
+            ;;
+    esac
+}
+
 # probe_url URL checks that the whole answer arrives and records the HTTP status
 # code in PROBE_CODE and what failed in PROBE_ERROR.
 #
@@ -134,9 +149,10 @@ check_identity() {
 }
 
 url_host() {
-    local host=${1#https://}
-    [ "$host" != "$1" ] || die "the URL must start with https://: $1"
-    host=${host%%/*}
+    local host=${1#[Hh][Tt][Tt][Pp][Ss]://}
+    [ "$host" != "$1" ] || die "the URL must start with https://: $(shown_url "$1")"
+    host=${host%%[/?#]*}
+    host=${host##*@}
     host=${host%%:*}
     host=$(printf '%s' "$host" | LC_ALL=C tr 'A-Z' 'a-z')
     printf '%s' "${host%.}"
@@ -264,7 +280,7 @@ do_canary() {
         fi
         say "Settings: would write $state/settings.json (target=$TARGET, multipath=false, preserveHost=false, autostart=true)"
         say "Identity: would install $IDENTITY -> $state/identity.okproxy"
-        say "App:      would install $SOURCE -> $app, open it, and wait for $URL"
+        say "App:      would install $SOURCE -> $app, open it, and wait for $(shown_url "$URL")"
         return 0
     fi
     mkdir -p "$state"
@@ -276,15 +292,15 @@ do_canary() {
     rm -rf "${app:?}"
     ditto "$SOURCE" "$app"
     start_app "$app" || die "the dev app does not start"
-    say "Waiting for $URL (up to 3 minutes; the first certificate takes a moment)"
+    say "Waiting for $(shown_url "$URL") (up to 3 minutes; the first certificate takes a moment)"
     for _ in $(seq 1 36); do
         if probe_url "$URL" && works "$PROBE_CODE"; then
-            say "The canary works: $URL answers $PROBE_CODE. The live app was not touched."
+            say "The canary works: $(shown_url "$URL") answers $PROBE_CODE. The live app was not touched."
             return
         fi
         sleep 5
     done
-    die "$URL answers $(probe_desc). The live app was not touched. Look at $state/logs/okproxy.log"
+    die "$(shown_url "$URL") answers $(probe_desc). The live app was not touched. Look at $state/logs/okproxy.log"
 }
 
 do_main() {
@@ -299,12 +315,12 @@ do_main() {
     # Every way back must exist before the first change.
     if [ -n "$CANARY_URL" ]; then
         probe_url "$CANARY_URL" && works "$PROBE_CODE" ||
-            die "the canary $CANARY_URL does not work ($(probe_desc)): it is your second way in"
+            die "the canary $(shown_url "$CANARY_URL") does not work ($(probe_desc)): it is your second way in"
     elif [ -z "$WITHOUT_CANARY" ]; then
         die "give --canary-url, or --without-canary if there is no second way in"
     fi
     probe_url "$URL" && works "$PROBE_CODE" ||
-        die "$URL answers $(probe_desc) now. Choose a path of it that works, so that the watchdog can compare"
+        die "$(shown_url "$URL") answers $(probe_desc) now. Choose a path of it that works, so that the watchdog can compare"
     baseline=$PROBE_CODE
 
     OLD_DOMAINS=''
@@ -322,14 +338,14 @@ do_main() {
         if [ -n "$DRY_RUN" ]; then
             say "Dry run: nothing will be changed."
             say "Mode:     update existing Go app ($APP)"
-            say "Baseline: $URL answers $baseline"
+            say "Baseline: $(shown_url "$URL") answers $baseline"
             say "Settings: keep $STATE/settings.json (autostart is on)"
             if [ -n "$IDENTITY" ]; then
                 say "Identity: would install $IDENTITY -> $STATE/identity.okproxy"
             else
                 say "Identity: keep $STATE/identity.okproxy"
             fi
-            say "Watchdog: would stage $SOURCE at $NEW, swap $APP via launchd $JOB (gui/$(id -u)), and watch $URL for 3 minutes"
+            say "Watchdog: would stage $SOURCE at $NEW, swap $APP via launchd $JOB (gui/$(id -u)), and watch $(shown_url "$URL") for 3 minutes"
             return 0
         fi
         mkdir -p "$WORK"
@@ -351,11 +367,11 @@ do_main() {
             fi
             say "Dry run: nothing will be changed."
             say "Mode:     migrate old app ($APP) -> Go app"
-            say "Baseline: $URL answers $baseline"
+            say "Baseline: $(shown_url "$URL") answers $baseline"
             say "Backup:   would archive $APP -> $BACKUP and verify it"
             say "Settings: would write $STATE/settings.json (target=$TARGET, domains=$domains_summary, multipath=$OLD_MULTIPATH, preserveHost=$OLD_PRESERVE_HOST, autostart=true)"
             say "Identity: would install $IDENTITY -> $STATE/identity.okproxy"
-            say "Watchdog: would stage $SOURCE at $NEW, swap $APP via launchd $JOB (gui/$(id -u)), and watch $URL for 3 minutes"
+            say "Watchdog: would stage $SOURCE at $NEW, swap $APP via launchd $JOB (gui/$(id -u)), and watch $(shown_url "$URL") for 3 minutes"
             return 0
         fi
         mkdir -p "$WORK"
@@ -386,7 +402,7 @@ do_restore() {
     if [ -n "$DRY_RUN" ]; then
         say "Dry run: nothing will be changed."
         say "Backup:   $BACKUP"
-        say "Watchdog: would stop $APP, unpack $BACKUP -> $APP via launchd $JOB (gui/$(id -u)), launch it, and verify $URL"
+        say "Watchdog: would stop $APP, unpack $BACKUP -> $APP via launchd $JOB (gui/$(id -u)), launch it, and verify $(shown_url "$URL")"
         return 0
     fi
     launch_job restore ''
@@ -449,7 +465,7 @@ do_status() {
     if [ -n "$(app_processes "$APP")" ]; then say "Running:   yes"; else say "Running:   no"; fi
     if URL=$(saved URL); then
         probe_url "$URL" || true
-        say "Address:   $URL answers $(probe_desc)"
+        say "Address:   $(shown_url "$URL") answers $(probe_desc)"
     fi
     [ ! -f "$PENDING" ] || say "A switch is running or was interrupted."
     if [ -f "$LOG" ]; then say "Last switch:" && tail -n 15 "$LOG" | sed 's/^/  /'; fi
@@ -502,7 +518,7 @@ switch_app() {
 # after that, three failures in a row are enough.
 watch_address() {
     local bad=0 limit=12
-    say "Watching $URL, which answered $BASELINE before"
+    say "Watching $(shown_url "$URL"), which answered $BASELINE before"
     for _ in $(seq 1 36); do
         sleep 5
         if probe_url "$URL" && [ "$PROBE_CODE" = "$BASELINE" ]; then
@@ -543,12 +559,12 @@ go_back() {
     start_app "$APP" || say "Warning: the old app does not start."
     for _ in $(seq 1 24); do
         if probe_url "$URL" && works "$PROBE_CODE"; then
-            say "The old app is back: $URL answers $PROBE_CODE."
+            say "The old app is back: $(shown_url "$URL") answers $PROBE_CODE."
             if [ "$MODE" = restore ]; then finish ok; else finish restored; fi
         fi
         sleep 5
     done
-    say "MANUAL ACTION NEEDED: the old app is in place, but $URL answers $(probe_desc)."
+    say "MANUAL ACTION NEEDED: the old app is in place, but $(shown_url "$URL") answers $(probe_desc)."
     finish failed
 }
 

@@ -283,16 +283,17 @@ func TestHybridKeyExchange(t *testing.T) {
 			}
 		}
 	}
-	// A client that offers both, but guesses a classical group first, is asked again.
+	// A client whose key shares are only for groups that the edge refuses, but
+	// that also offers an accepted one, is asked again (HelloRetryRequest).
 	config := r.tlsConfig(domain)
-	config.CurvePreferences = []tls.CurveID{tls.X25519, tls.CurveP256, tls.SecP384r1MLKEM1024}
+	config.CurvePreferences = []tls.CurveID{tls.SecP256r1MLKEM768, tls.CurveP256, tls.SecP384r1MLKEM1024}
 	conn, err := tls.Dial("tcp", r.secure, config)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	if id := conn.ConnectionState().CurveID; id != tls.SecP384r1MLKEM1024 {
-		t.Errorf("chose %v", id)
+	if cs := conn.ConnectionState(); !cs.HelloRetryRequest || cs.CurveID != tls.SecP384r1MLKEM1024 {
+		t.Errorf("HelloRetryRequest %v, chose %v", cs.HelloRetryRequest, cs.CurveID)
 	}
 }
 

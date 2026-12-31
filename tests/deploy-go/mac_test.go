@@ -121,6 +121,10 @@ func TestMacGoStatusAndRestore(t *testing.T) {
 	s.contains(s.ok(macScript, "status"), "no post-quantum key exchange (ML-KEM)", "does not mean that the website is down")
 	s.app(s.home+"/Applications/OkProxy Go.app", "OkProxyClient", "v1")
 	s.contains(s.ok(macScript, "status"), "https://main.example.com/ answers 302")
+	s.write(s.home+"/.okproxy/rollback/job", "MODE=restore\nURL=https://me:s3cret@main.example.com/\nBASELINE=''\n")
+	status := s.ok(macScript, "status")
+	s.contains(status, "https://***@main.example.com/ answers")
+	s.lacks(status, "s3cret")
 	s.must(os.RemoveAll(s.home + "/.okproxy/rollback"))
 
 	// Create a backup archive of the old app, then verify restore --dry-run works

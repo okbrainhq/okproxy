@@ -205,14 +205,20 @@ is_enabled() { [ "$(ctl is-enabled "$1" 2>/dev/null || true)" = enabled ]; }
 has_unit() { ctl cat "$1" >/dev/null 2>&1; }
 current_release() { readlink "$BASE/current" 2>/dev/null || true; }
 
-# http_probe BODY_FILE CURL_ARGS...
+# http_probe [--pinned] BODY_FILE CURL_ARGS...
 # Sets PROBE_CODE and PROBE_ERROR (what failed, for messages). Returns curl's
 # exit status (0 only when the full transfer completes without error).
+#
+# --pinned is for requests to a given address: without it, a proxy from the
+# environment or a curlrc could answer instead of that address.
 http_probe() {
-    local body=$1 rc=0
+    local pinned='' body rc=0
+    if [ "$1" = --pinned ]; then pinned=yes && shift; fi
+    body=$1
     shift
     PROBE_CODE='' PROBE_ERROR='' PROBE_BLIND=''
-    PROBE_CODE=$(curl -sS -o "$body" -w '%{http_code}' --max-time 15 "$@") || rc=$?
+    # curl accepts -q only as the first argument.
+    PROBE_CODE=$(curl ${pinned:+-q --noproxy "*"} -sS -o "$body" -w '%{http_code}' --max-time 15 "$@") || rc=$?
     [ "$rc" = 0 ] || PROBE_ERROR="curl exit $rc"
     return "$rc"
 }
@@ -230,6 +236,21 @@ probe_program() {
     return 1
 }
 
+# shown_url URL prints URL for a message, without the credentials in it.
+shown_url() {
+    local rest=${1#*://} authority
+    authority=${rest%%[/?#]*}
+    case "$authority" in
+        *@*) printf '%s://***@%s' "${1%%://*}" "${rest#"${authority%@*}@"}" ;;
+        *)
+            case "$1" in
+                *@*) printf '%s' '(URL not shown: it may contain a password)' ;;
+                *) printf '%s' "$1" ;;
+            esac
+            ;;
+    esac
+}
+
 # url_probe BODY_FILE URL [ADDRESS] is http_probe for a website. ADDRESS is
 # where to connect for port 443, instead of what DNS says.
 #
@@ -240,7 +261,7 @@ probe_program() {
 url_probe() {
     local body=$1 url=$2 address=${3:-} program host rc=0
     case "$url" in
-        https://*) ;;
+        [Hh][Tt][Tt][Pp][Ss]://*) ;;
         *)
             http_probe "$body" "$url"
             return
@@ -252,15 +273,17 @@ url_probe() {
         [ "$rc" = 0 ] || PROBE_ERROR="okproxy probe exit $rc"
         return "$rc"
     fi
-    host=${url#https://}
-    host=${host%%/*}
-    set -- ${address:+--resolve "$host:443:$address"} "$url"
-    http_probe "$body" "$@" || rc=$?
+    host=${url#*://}
+    host=${host%%[/?#]*}
+    host=${host##*@}
+    set -- "$body" ${address:+--resolve "$host:443:$address"}
+    if [ -n "$address" ]; then set -- --pinned "$@"; fi
+    http_probe "$@" "$url" || rc=$?
     [ "$rc" = 35 ] || return "$rc" # 35: the TLS handshake failed
     # Asked for a hybrid group by name, a curl without it says so: 59 (unknown
     # group), 4 (not built in) or 2 (no such option).
     rc=0
-    http_probe "$body" --curves X25519MLKEM768 "$@" || rc=$?
+    http_probe "$@" --curves X25519MLKEM768 "$url" || rc=$?
     case "$rc" in
         2 | 4 | 59)
             PROBE_BLIND=yes
@@ -334,6 +357,13 @@ check_stale_pending() {
     rm -rf "${PENDING:?}" "${BACKUP_DIR:?}"
 }
 
+# check_upload verifies the upload. Only then may its program run, for example
+# for the website checks before the change. scp may drop the execute permission.
+check_upload() {
+    checksums -c MANIFEST >/dev/null || return 1
+    [ ! -f ./okproxy ] || chmod u+x ./okproxy
+}
+
 # take_upload copies the upload to BASE/deploy. The deployment then does not
 # depend on a home directory, and the scripts stay there for use without SSH.
 take_upload() {
@@ -347,7 +377,7 @@ take_upload() {
     (umask 077 && mkdir "$BASE/deploy" && cp ./* "$BASE/deploy/")
     rm -rf "${PWD:?}"
     cd "$BASE/deploy"
-    checksums -c MANIFEST >/dev/null || { drop_secrets && die "the upload is damaged; nothing was changed"; }
+    check_upload || { drop_secrets && die "the upload is damaged; nothing was changed"; }
 }
 
 # detach ACTION runs the action as its own unit, which the loss of this session
@@ -754,7 +784,10 @@ target_main() {
                 detach "$1"
             else
                 case "$UPLOAD" in
-                    */.okproxy-upload) at_exit 'rm -rf "${UPLOAD:?}"' ;;
+                    */.okproxy-upload)
+                        at_exit 'rm -rf "${UPLOAD:?}"'
+                        check_upload || die "the upload is damaged; nothing was changed"
+                        ;;
                     *)
                         [ "$UPLOAD" = "$BASE/deploy" ] ||
                             at_exit 'rm -f "${UPLOAD:?}/okproxy" "${UPLOAD:?}/new.okproxy"'

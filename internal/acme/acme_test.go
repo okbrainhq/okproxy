@@ -6,6 +6,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
@@ -409,5 +410,38 @@ func TestCertifiable(t *testing.T) {
 	// Obtain refuses before it talks to the CA.
 	if _, err := new(Client).Obtain(t.Context(), "127.0.0.1", newKey(t), nil); err == nil || !strings.Contains(err.Error(), "canonical domain") {
 		t.Errorf("Obtain for an address: %v", err)
+	}
+}
+
+// The default client requires TLS 1.3, but not hybrid key exchange, which the
+// production directory of Let's Encrypt refuses.
+func TestDefaultTLS(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		config *tls.Config
+		ok     bool
+	}{
+		"TLS 1.2":              {&tls.Config{MaxVersion: tls.VersionTLS12}, false},
+		"TLS 1.3, only P-384":  {&tls.Config{CurvePreferences: []tls.CurveID{tls.CurveP384}}, true},
+		"TLS 1.3, only hybrid": {&tls.Config{CurvePreferences: []tls.CurveID{tls.X25519MLKEM768}}, true},
+		"TLS 1.3, only P-256":  {&tls.Config{CurvePreferences: []tls.CurveID{tls.CurveP256}}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := httptest.NewUnstartedServer(http.NotFoundHandler())
+			s.TLS = c.config
+			s.StartTLS()
+			defer s.Close()
+			transport := defaultHTTP.Transport.(*http.Transport).Clone()
+			defer transport.CloseIdleConnections()
+			transport.TLSClientConfig.RootCAs = x509.NewCertPool()
+			transport.TLSClientConfig.RootCAs.AddCert(s.Certificate())
+			res, err := (&http.Client{Transport: transport}).Get(s.URL)
+			if err == nil {
+				res.Body.Close()
+			}
+			if (err == nil) != c.ok || err != nil && !strings.Contains(err.Error(), "protocol version") {
+				t.Error(err)
+			}
+		})
 	}
 }

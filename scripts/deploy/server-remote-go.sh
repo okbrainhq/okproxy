@@ -255,7 +255,7 @@ domain_answers() {
         fi
     fi
     if [ "$2" != edge ]; then
-        if ! http_probe "$body" -H "Host: $1" -H 'X-Forwarded-Proto: https' "http://127.0.0.1:8080$CHECK_PATH"; then
+        if ! http_probe --pinned "$body" -H "Host: $1" -H 'X-Forwarded-Proto: https' "http://127.0.0.1:8080$CHECK_PATH"; then
             rm -f "${body:?}"
             say "$1$CHECK_PATH transfer failed on port 8080 ($PROBE_ERROR, status ${PROBE_CODE:-none})"
             return 1
@@ -654,7 +654,7 @@ local_answer() {
     for _ in 1 2 3 4 5 6 7 8 9 10; do
         sleep 2
         for unit in $NEW; do is_active "$unit" || continue 2; done
-        code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 http://127.0.0.1:8080/ || true)
+        code=$(curl -q --noproxy '*' -s -o /dev/null -w '%{http_code}' --max-time 10 http://127.0.0.1:8080/ || true)
         [ "$code" = 000 ] || return 0
     done
     return 1

@@ -928,6 +928,12 @@ func curl(args []string) int {
 		return execute("/usr/bin/curl", args...)
 	}
 	url := args[len(args)-1]
+	// Otherwise a proxy or a curlrc could answer instead of this address.
+	if (option(args, "--resolve") != "" || strings.HasPrefix(url, "http://127.0.0.1")) &&
+		(args[0] != "-q" || option(args, "--noproxy") != "*") {
+		fmt.Fprintln(os.Stderr, "mock curl: the request is not pinned:", args)
+		return 99
+	}
 	outFile := option(args, "-o")
 	code := "000"
 	body := ""

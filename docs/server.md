@@ -157,8 +157,11 @@ okproxy probe [--connect HOST:PORT] [--output FILE] [--timeout 15s] URL
 ```
 
 This fetches a website once and prints the status code, or `000` if there was no
-answer. The exit code is 0 only if the whole answer arrived, 1 if not (the reason
-is on stderr) and 2 for wrong options. It does not follow redirects, and it
+answer or FILE cannot be created. The exit code is 0 only if the whole answer
+arrived and was written to FILE, 1 if not (the reason is on stderr) and 2 for
+wrong options, which print no code. If the answer breaks off or FILE cannot take
+all of it, the code is still that of the answer. A name and password in the URL
+are sent as basic auth and never printed. It does not follow redirects, and it
 always verifies the certificate. `--connect 127.0.0.1:443` asks the server on
 this machine whatever DNS says. Unlike the curl of many systems, it can do the
 key exchange that `--edge` requires. It also offers classical groups, so it

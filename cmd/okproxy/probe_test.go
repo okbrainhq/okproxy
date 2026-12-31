@@ -21,12 +21,18 @@ import (
 // SSL_CERT_FILE.
 func probeCommand(t *testing.T, roots string, args ...string) (stdout, stderr string, code int) {
 	t.Helper()
+	return probeCommandEnv(t, roots, nil, args...)
+}
+
+func probeCommandEnv(t *testing.T, roots string, env []string, args ...string) (stdout, stderr string, code int) {
+	t.Helper()
 	self, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
 	cmd := exec.Command(self, "-test.run=^TestProbeHelper$")
 	cmd.Env = append(os.Environ(), "OKPROXY_PROBE_ARGS="+strings.Join(args, "\n"), "SSL_CERT_FILE="+roots, "SSL_CERT_DIR="+t.TempDir())
+	cmd.Env = append(cmd.Env, env...)
 	var out, errs strings.Builder
 	cmd.Stdout, cmd.Stderr = &out, &errs
 	cmd.Run()
@@ -107,6 +113,79 @@ func TestProbe(t *testing.T) {
 				t.Errorf("wrong name: exit %d, %q, %q", code, out, errs)
 			}
 		})
+	}
+}
+
+// The credentials of the URL count, and never show up.
+func TestProbeCredentials(t *testing.T) {
+	if runtime.GOOS == "darwin" {
+		t.Skip("macOS does not read SSL_CERT_FILE")
+	}
+	t.Parallel()
+	addr, roots := probeSite(t, []tls.CurveID{tls.X25519MLKEM768}, func(w http.ResponseWriter, r *http.Request) {
+		if user, password, _ := r.BasicAuth(); user != "me" || password != "s3cret@/x" {
+			w.WriteHeader(http.StatusUnauthorized)
+		}
+	})
+	for userinfo, want := range map[string]string{"": "401\n", "me:wrong@": "401\n", "me@": "401\n", "me:s3cret%40%2Fx@": "200\n"} {
+		if out, errs, code := probeCommand(t, roots, "https://"+userinfo+addr+"/"); code != 0 || out != want || errs != "" {
+			t.Errorf("%q: exit %d, %q, %q", userinfo, code, out, errs)
+		}
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln.Close()
+	for _, args := range [][]string{
+		{"https://me:s3cret@" + ln.Addr().String() + "/"},           // refused
+		{"--connect", addr, "https://me:s3cret@other.test/"},        // wrong certificate
+		{"https://me:s3cret/x@a.test/"}, {"ftp://me:s3cret@a.test"}, // refused before asking
+		{"https://me:s3cret%zz@a.test/"}, {"me:s3cret@a.test"},
+	} {
+		if out, errs, code := probeCommand(t, roots, args...); code == 0 || errs == "" || strings.Contains(out+errs, "s3cret") || strings.Contains(out+errs, "me:") {
+			t.Errorf("%q: exit %d, %q, %q", args, code, out, errs)
+		}
+	}
+}
+
+// These settings only change the defaults of crypto/tls. They must not make a
+// healthy edge look broken, nor the proxy in front with --behind-proxy.
+func TestProbeWithoutDefaultHybrid(t *testing.T) {
+	if runtime.GOOS == "darwin" {
+		t.Skip("macOS does not read SSL_CERT_FILE")
+	}
+	t.Parallel()
+	for _, group := range []tls.CurveID{tls.X25519MLKEM768, tls.SecP384r1MLKEM1024, tls.X25519, tls.CurveP256, tls.CurveP384} {
+		addr, roots := probeSite(t, []tls.CurveID{group}, func(w http.ResponseWriter, r *http.Request) {
+			io.WriteString(w, r.TLS.CurveID.String())
+		})
+		for _, setting := range []string{"", "tlsmlkem=0", "tlssecpmlkem=0"} {
+			file := t.TempDir() + "/body"
+			out, errs, code := probeCommandEnv(t, roots, []string{"GODEBUG=" + setting}, "--output", file, "https://"+addr+"/")
+			if body, _ := os.ReadFile(file); code != 0 || out != "200\n" || string(body) != group.String() {
+				t.Errorf("%v, GODEBUG=%s: exit %d, %q, %q, body %q", group, setting, code, out, errs, body)
+			}
+		}
+	}
+}
+
+// Every answer except wrong options starts with a code, as with curl.
+func TestProbeOutputErrors(t *testing.T) {
+	if runtime.GOOS == "darwin" {
+		t.Skip("macOS does not read SSL_CERT_FILE")
+	}
+	t.Parallel()
+	addr, roots := probeSite(t, []tls.CurveID{tls.X25519MLKEM768}, func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "hello") })
+	if out, errs, code := probeCommand(t, roots, "--output", t.TempDir()+"/missing/body", "https://"+addr+"/"); code != 1 || out != "000\n" || !strings.Contains(errs, "no such file") {
+		t.Errorf("cannot create: exit %d, %q, %q", code, out, errs)
+	}
+	if _, err := os.Stat("/dev/full"); err != nil {
+		return
+	}
+	// The website did answer, so its code stays.
+	if out, errs, code := probeCommand(t, roots, "--output", "/dev/full", "https://"+addr+"/"); code != 1 || out != "200\n" || !strings.Contains(errs, "no space") {
+		t.Errorf("cannot write: exit %d, %q, %q", code, out, errs)
 	}
 }
 
