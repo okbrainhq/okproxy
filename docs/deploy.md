@@ -40,7 +40,7 @@ Every change of a stage and every update works like this:
    `/opt/okproxy-client-go/<name>/`).
 3. The new state starts in `/run`. Clients reconnect within a few seconds.
 4. The gate waits up to 90 seconds for all `EXPECT_SESSIONS`, then probes all
-   `LIVE_DOMAINS` (requiring a complete `curl` transfer, rejecting okproxy's
+   `LIVE_DOMAINS` (requiring a complete transfer, rejecting okproxy's
    own router errors such as `Unknown tunnel domain`, and checking `2xx`/`3xx`
    or explicit `LIVE_CHECKS` codes).
 5. `keep` commits permanent files, reloads systemd, and updates boot enablement
@@ -289,7 +289,13 @@ scripts/deploy/server-go.sh edge
 It imports Caddy's certificates first, so nothing depends on a new one. It refuses
 if Caddy serves anything else. Caddy's files are not changed.
 
-- **Check:** every domain works in a browser, and `http://` redirects to `https://`.
+**This also ends classical HTTPS.** Caddy accepts old clients, okproxy accepts only
+TLS 1.3 with a post-quantum hybrid key exchange. Older browsers, and command line
+tools, webhooks, crawlers or monitors without ML-KEM support, cannot connect any
+more. Look at [the list](pq-security.md#public-https-who-can-connect) before this
+step. There is no option to keep them, except to stay with Caddy.
+
+- **Check:** every domain works in a current browser, and `http://` redirects to `https://`.
 - **Back:** automatic if the gate fails. Later: `scripts/deploy/server-go.sh rollback`
   starts Caddy again. Uninstall Caddy only when you no longer want this.
 
@@ -306,7 +312,12 @@ scripts/deploy/client-go.sh update                 # or: update --local
 - `server-go.sh update` updates only the binary and/or server identity — it
   **never** stages or modifies `/var/lib/okproxy/registry.json`. Publish
   registry changes separately with `scripts/deploy/server-go.sh registry`.
-- Website checks require a complete `curl` transfer (exit code 0), reject
+- An edge server that still accepts classical key exchange stops doing so with this
+  update. See [who can connect](pq-security.md#public-https-who-can-connect).
+- Website checks for `https://` use `okproxy probe`, or `curl` if no installed
+  release has that command. `cannot check the website from this machine` means
+  that this curl has no ML-KEM, not that the website is down. The checks require a
+  complete transfer, reject
   okproxy's own router errors (`Unknown tunnel domain`), and accept `2xx`/`3xx`
   by default. Use `LIVE_CHECKS="domain[/path]=code[,code...]"` on the server or
   `CHECK_STATUS=401,403` on Linux clients for intentional non-2xx/3xx codes or

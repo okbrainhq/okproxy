@@ -47,6 +47,8 @@ type state struct {
 	UFWDeny   bool
 
 	Real            bool           // units and curl run for real, see real_test.go
+	NoProbe         []string       // versions of okproxy without the command probe
+	OldCurl         bool           // curl has no hybrid key exchange
 	WriteRealStatus bool           // mocked okproxy-go writes real status.json for real `okproxy status`
 	Runners         map[string]int // unit to the process that runs it
 
@@ -822,8 +824,41 @@ func okproxy(args []string) int {
 		fmt.Printf("Usable %d certificate(s): %s\n", len(found), strings.Join(found, " "))
 	case "status":
 		return okproxyStatus(args)
+	case "probe":
+		return okproxyProbe(version, args)
 	default:
 		return 2
+	}
+	return 0
+}
+
+// okproxyProbe sees the same websites as curl, but always has hybrid key exchange.
+func okproxyProbe(version string, args []string) int {
+	code, body, rc := "000", "", 0
+	missing := false
+	url := args[len(args)-1]
+	use(func(st *state) {
+		if missing = slices.Contains(st.NoProbe, version); !missing && url != "--help" {
+			if st.System == "Darwin" {
+				code = macAnswer(st, url)
+				return
+			}
+			code, body, rc = st.answer(url, option(args, "--connect") == "127.0.0.1:443", "")
+		}
+	})
+	switch {
+	case missing:
+		fmt.Fprintln(os.Stderr, `okproxy: unknown command "probe"`)
+		return 2
+	case url == "--help":
+		return 0
+	}
+	if file := option(args, "--output"); file != "" {
+		os.WriteFile(file, []byte(body), 0o600)
+	}
+	fmt.Println(code)
+	if rc != 0 || code == "000" {
+		return 1
 	}
 	return 0
 }
@@ -898,75 +933,19 @@ func curl(args []string) int {
 	body := ""
 	rc := 0
 	use(func(st *state) {
-		if st.System == "Darwin" {
+		// The Go edge refuses a curl without hybrid key exchange. Caddy does not.
+		hybridOnly := strings.HasPrefix(url, "https://") && !st.Active["caddy"]
+		switch {
+		case st.OldCurl && slices.Contains(args, "--curves"):
+			rc = 59
+		case st.OldCurl && hybridOnly:
+			rc = 35
+		case st.System == "Darwin":
 			code = macAnswer(st, url)
-			return
-		}
-		// Faults that simulate realistic transfer and HTTP edge cases.
-		_, noTrial := os.Stat(st.Dir + "/root/run/systemd/system/okproxy-go.service")
-		_, noClientTrial := os.Stat(st.Dir + "/root/run/systemd/system/okproxy-client-go-a0.service")
-		_, noUserTrial := os.Stat(st.Dir + "/root/run/user/systemd/user/okproxy-client-go-a0.service")
-		inTrial := noTrial == nil || noClientTrial == nil || noUserTrial == nil
-
-		if strings.HasPrefix(url, "https://a0.") { // through the internet, for the client tests
-			if st.Active["okproxy-client-a0"] || st.Active["okproxy-client-go-a0"] {
-				code, body = "200", "ok"
-				if st.fault("curl returns 401") {
-					code, body = "401", "Unauthorized"
-				}
-			} else {
-				code, body = "502", "Tunnel client not connected for a0.example.com"
-			}
-			if st.Active["okproxy-client-go-a0"] {
-				switch {
-				case st.fault("public address broken"):
-					code, body = "502", "Bad Gateway"
-				case st.fault("curl partial body"):
-					code, body, rc = "200", "truncated", 18
-				case st.fault("curl returns 404 unknown"):
-					code, body = "404", "Unknown tunnel domain"
-				}
-			}
-			return
-		}
-		domain := strings.TrimPrefix(option(args, "-H"), "Host: ")
-		reqPath := "/"
-		if rest, ok := strings.CutPrefix(url, "http://127.0.0.1:8080"); ok && rest != "" {
-			reqPath = rest
-		}
-		goArgs := st.Running["okproxy-go"]
-		live := st.Active["okproxy-go"] && option(goArgs, "--http-addr") == "127.0.0.1:8080"
-		if rest, ok := strings.CutPrefix(url, "https://"); ok {
-			d, p, hasSlash := strings.Cut(rest, "/")
-			domain = d
-			if hasSlash {
-				reqPath = "/" + p
-			}
-			edge := st.Active["okproxy-go"] && slices.Contains(goArgs, "--edge")
-			if !strings.Contains(option(args, "--resolve"), domain+":443:127.0.0.1") || !edge && !st.Active["caddy"] {
-				return
-			}
-			live = live || edge
-		}
-		if live && inTrial && st.fault("the new state answers 502") {
-			code, body = "502", "Bad Gateway"
-		} else if live && inTrial && st.fault("curl partial body") {
-			code, body, rc = "200", "truncated", 18
-		} else if live && inTrial && st.fault("curl returns 404 unknown") {
-			code, body = "404", "Unknown tunnel domain"
-		} else if live && st.fault("curl returns 401") {
-			code, body = "401", "Unauthorized"
-		} else if live && st.fault("curl path healthz") {
-			if reqPath == "/healthz" {
-				code, body = "200", "healthy"
-			} else {
-				code, body = "500", "root broken"
-			}
-		} else if live || st.Active["okproxy"] && st.Faults["node is broken"] == 0 {
-			code, body = "404", "Unknown tunnel domain"
-			if slices.Contains(clientDomains(st), domain) {
-				code, body = "200", "ok"
-			}
+		default:
+			domain, _, _ := strings.Cut(strings.TrimPrefix(url, "https://"), "/")
+			local := option(args, "--resolve") == domain+":443:127.0.0.1"
+			code, body, rc = st.answer(url, local, strings.TrimPrefix(option(args, "-H"), "Host: "))
 		}
 	})
 	if outFile != "" && outFile != "/dev/null" {
@@ -980,6 +959,80 @@ func curl(args []string) int {
 		return 7
 	}
 	return 0
+}
+
+// answer is what a website says. local means that the request goes to this
+// machine whatever DNS says; host is the Host header, if it is not in the URL.
+// rc is the exit code of curl if the transfer breaks off.
+func (st *state) answer(url string, local bool, host string) (code, body string, rc int) {
+	code = "000"
+	// Faults that simulate realistic transfer and HTTP edge cases.
+	_, noTrial := os.Stat(st.Dir + "/root/run/systemd/system/okproxy-go.service")
+	_, noClientTrial := os.Stat(st.Dir + "/root/run/systemd/system/okproxy-client-go-a0.service")
+	_, noUserTrial := os.Stat(st.Dir + "/root/run/user/systemd/user/okproxy-client-go-a0.service")
+	inTrial := noTrial == nil || noClientTrial == nil || noUserTrial == nil
+
+	if strings.HasPrefix(url, "https://a0.") { // through the internet, for the client tests
+		if st.Active["okproxy-client-a0"] || st.Active["okproxy-client-go-a0"] {
+			code, body = "200", "ok"
+			if st.fault("curl returns 401") {
+				code, body = "401", "Unauthorized"
+			}
+		} else {
+			code, body = "502", "Tunnel client not connected for a0.example.com"
+		}
+		if st.Active["okproxy-client-go-a0"] {
+			switch {
+			case st.fault("public address broken"):
+				code, body = "502", "Bad Gateway"
+			case st.fault("curl partial body"):
+				code, body, rc = "200", "truncated", 18
+			case st.fault("curl returns 404 unknown"):
+				code, body = "404", "Unknown tunnel domain"
+			}
+		}
+		return
+	}
+	domain := host
+	reqPath := "/"
+	if rest, ok := strings.CutPrefix(url, "http://127.0.0.1:8080"); ok && rest != "" {
+		reqPath = rest
+	}
+	goArgs := st.Running["okproxy-go"]
+	live := st.Active["okproxy-go"] && option(goArgs, "--http-addr") == "127.0.0.1:8080"
+	if rest, ok := strings.CutPrefix(url, "https://"); ok {
+		d, p, hasSlash := strings.Cut(rest, "/")
+		domain = d
+		if hasSlash {
+			reqPath = "/" + p
+		}
+		edge := st.Active["okproxy-go"] && slices.Contains(goArgs, "--edge")
+		if !local || !edge && !st.Active["caddy"] {
+			return
+		}
+		live = live || edge
+	}
+	if live && inTrial && st.fault("the new state answers 502") {
+		code, body = "502", "Bad Gateway"
+	} else if live && inTrial && st.fault("curl partial body") {
+		code, body, rc = "200", "truncated", 18
+	} else if live && inTrial && st.fault("curl returns 404 unknown") {
+		code, body = "404", "Unknown tunnel domain"
+	} else if live && st.fault("curl returns 401") {
+		code, body = "401", "Unauthorized"
+	} else if live && st.fault("curl path healthz") {
+		if reqPath == "/healthz" {
+			code, body = "200", "healthy"
+		} else {
+			code, body = "500", "root broken"
+		}
+	} else if live || st.Active["okproxy"] && st.Faults["node is broken"] == 0 {
+		code, body = "404", "Unknown tunnel domain"
+		if slices.Contains(clientDomains(st), domain) {
+			code, body = "200", "ok"
+		}
+	}
+	return
 }
 
 func clientDomains(st *state) (out []string) {

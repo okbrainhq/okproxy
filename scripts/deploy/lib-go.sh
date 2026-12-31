@@ -206,16 +206,76 @@ has_unit() { ctl cat "$1" >/dev/null 2>&1; }
 current_release() { readlink "$BASE/current" 2>/dev/null || true; }
 
 # http_probe BODY_FILE CURL_ARGS...
-# Sets PROBE_CODE and PROBE_RC. Returns curl's exit status (0 only when the full
-# transfer completes without error).
+# Sets PROBE_CODE and PROBE_ERROR (what failed, for messages). Returns curl's
+# exit status (0 only when the full transfer completes without error).
 http_probe() {
     local body=$1 rc=0
     shift
-    PROBE_CODE=''
-    PROBE_RC=0
+    PROBE_CODE='' PROBE_ERROR='' PROBE_BLIND=''
     PROBE_CODE=$(curl -sS -o "$body" -w '%{http_code}' --max-time 15 "$@") || rc=$?
-    PROBE_RC=$rc
+    [ "$rc" = 0 ] || PROBE_ERROR="curl exit $rc"
     return "$rc"
+}
+
+# probe_program prints an okproxy program that has the command `probe`. Older
+# releases do not have it.
+probe_program() {
+    local file
+    for file in ./okproxy "${RELEASE:-$BASE/current}/bin/okproxy" "$BASE/current/bin/okproxy" "$BASE/previous/bin/okproxy"; do
+        if [ -x "$file" ] && "$file" probe --help >/dev/null 2>&1; then
+            printf '%s' "$file"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# url_probe BODY_FILE URL [ADDRESS] is http_probe for a website. ADDRESS is
+# where to connect for port 443, instead of what DNS says.
+#
+# The HTTPS of okproxy accepts only post-quantum hybrid key exchange, which the
+# curl of many systems lacks (OpenSSL before 3.5). So okproxy itself asks. If no
+# release here can, curl does, and PROBE_BLIND is set if a failure may only mean
+# that this curl is too old.
+url_probe() {
+    local body=$1 url=$2 address=${3:-} program host rc=0
+    case "$url" in
+        https://*) ;;
+        *)
+            http_probe "$body" "$url"
+            return
+            ;;
+    esac
+    if program=$(probe_program); then
+        PROBE_CODE='' PROBE_ERROR='' PROBE_BLIND=''
+        PROBE_CODE=$("$program" probe --output "$body" ${address:+--connect "$address:443"} "$url") || rc=$?
+        [ "$rc" = 0 ] || PROBE_ERROR="okproxy probe exit $rc"
+        return "$rc"
+    fi
+    host=${url#https://}
+    host=${host%%/*}
+    set -- ${address:+--resolve "$host:443:$address"} "$url"
+    http_probe "$body" "$@" || rc=$?
+    [ "$rc" = 35 ] || return "$rc" # 35: the TLS handshake failed
+    # Asked for a hybrid group by name, a curl without it says so: 59 (unknown
+    # group), 4 (not built in) or 2 (no such option).
+    rc=0
+    http_probe "$body" --curves X25519MLKEM768 "$@" || rc=$?
+    case "$rc" in
+        2 | 4 | 59)
+            PROBE_BLIND=yes
+            PROBE_ERROR="curl exit 35: this curl has no post-quantum key exchange (ML-KEM), which okproxy requires for HTTPS"
+            ;;
+    esac
+    return "$rc"
+}
+
+# probe_die MESSAGE ends the action after a website check failed. It does not
+# call a website broken that nobody here was able to ask.
+probe_die() {
+    [ -z "${PROBE_BLIND:-}" ] ||
+        die "cannot check the website from this machine: neither curl nor an installed okproxy release can do post-quantum key exchange. This does not mean that the website is down. Install a curl with OpenSSL 3.5 or newer, or run 'update' with a current okproxy release"
+    die "$1"
 }
 
 # is_tunnel_error_body FILE succeeds if FILE contains okproxy's own router error

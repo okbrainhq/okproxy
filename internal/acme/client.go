@@ -60,6 +60,12 @@ type Client struct {
 	nonces  []string // unused nonces, newest last
 }
 
+// defaultHTTP offers hybrid key exchange but, unlike the edge, does not require
+// it: on 2026-12-31 the production directory of Let's Encrypt refused every
+// ML-KEM group and chose P-384, while staging accepted X25519MLKEM768. Requiring
+// it would end issuance and renewal. This traffic holds no lasting secret:
+// requests are signed, and keys never leave the server. Once production accepts
+// a hybrid group, set CurvePreferences and TLS 1.3 as in internal/edge.
 var defaultHTTP = &http.Client{
 	Transport: &http.Transport{
 		TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12},

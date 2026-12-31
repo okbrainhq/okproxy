@@ -106,6 +106,25 @@ func TestEdge(t *testing.T) {
 		t.Errorf("HTTP/2: %v, %v", res, err)
 	}
 
+	// Only hybrid key exchange, and no classical fallback.
+	for _, c := range []struct {
+		version uint16
+		group   tls.CurveID
+		ok      bool
+	}{
+		{tls.VersionTLS13, tls.X25519MLKEM768, true}, {tls.VersionTLS13, tls.SecP384r1MLKEM1024, true},
+		{tls.VersionTLS13, tls.X25519, false}, {tls.VersionTLS13, tls.CurveP256, false}, {tls.VersionTLS13, tls.CurveP384, false},
+		{tls.VersionTLS12, tls.X25519, false},
+	} {
+		conn, err := tls.Dial("tcp", s.secure, &tls.Config{ServerName: domain, RootCAs: s.authority.Roots, MaxVersion: c.version, CurvePreferences: []tls.CurveID{c.group}})
+		if (err == nil) != c.ok {
+			t.Errorf("%s with %v: %v", tls.VersionName(c.version), c.group, err)
+		}
+		if err == nil {
+			conn.Close()
+		}
+	}
+
 	// Port 80 has only the redirect.
 	conn, err := net.Dial("tcp", s.plain)
 	s.must(err)

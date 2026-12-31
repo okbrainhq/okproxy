@@ -113,6 +113,16 @@ func TestMacGoStatusAndRestore(t *testing.T) {
 	s.contains(s.ok(macScript, "status"), "Installed: the old app", "Running:   yes")
 	s.fails("there is no backup", macScript, "restore")
 
+	// The curl of macOS may have no hybrid key exchange. That is no outage, and
+	// an installed OkProxy Go can ask instead.
+	s.write(s.home+"/.okproxy/rollback/job", "MODE=restore\nURL=https://main.example.com/\nBASELINE=''\n")
+	s.contains(s.ok(macScript, "status"), "https://main.example.com/ answers 302")
+	s.change(func(st *state) { st.OldCurl = true })
+	s.contains(s.ok(macScript, "status"), "no post-quantum key exchange (ML-KEM)", "does not mean that the website is down")
+	s.app(s.home+"/Applications/OkProxy Go.app", "OkProxyClient", "v1")
+	s.contains(s.ok(macScript, "status"), "https://main.example.com/ answers 302")
+	s.must(os.RemoveAll(s.home + "/.okproxy/rollback"))
+
 	// Create a backup archive of the old app, then verify restore --dry-run works
 	// without modifying anything.
 	backupDir := s.home + "/.okproxy/rollback"

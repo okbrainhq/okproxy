@@ -32,7 +32,7 @@ TARGET=localhost:3000
 # CHECK_URL=https://nas.new.example.com/
 
 # Optional comma-separated expected HTTP status codes for CHECK_URL.
-# Default (empty): accepts 2xx/3xx only and requires a complete curl transfer
+# Default (empty): accepts 2xx/3xx only and requires a complete transfer
 # (never accepts 404 or okproxy's "Unknown tunnel domain"). Set e.g. 401,403
 # for apps that intentionally require auth on CHECK_URL.
 # CHECK_STATUS=200

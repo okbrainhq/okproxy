@@ -1,16 +1,19 @@
-# Post-quantum security of the tunnel
+# Post-quantum security
 
 This describes the Go version of okproxy: the connection between
-`okproxy client` and `okproxy server`, and the files behind it. The Node
-version and `--legacy-dir` clients do not have these properties.
+`okproxy client` and `okproxy server`, the files behind it, and the
+[public HTTPS](#public-https-who-can-connect) of `--edge`. The Node version and
+`--legacy-dir` clients do not have the properties of the tunnel. (Node clients
+do need TLS 1.3 with `X25519MLKEM768`, but their certificates are RSA.)
 
 ## What is protected
 
 | Threat | Protection |
 |---|---|
 | Tunnel traffic recorded today, decrypted with a quantum computer later | The key exchange combines ML-KEM-1024 and P-384. Both must be broken |
-| Someone in the middle who can break P-384 | ML-DSA-87 certificates on both sides |
-| Someone in the middle who can break ML-DSA or finds a bug in it | A second proof with P-384 keys on both sides, tied to the same session |
+| Public HTTPS traffic of `--edge` recorded today, decrypted with a quantum computer later | Every connection uses a hybrid key exchange with ML-KEM. Clients without it are refused |
+| Someone in the middle of the tunnel who can break P-384 | ML-DSA-87 certificates on both sides |
+| Someone in the middle of the tunnel who can break ML-DSA or finds a bug in it | A second proof with P-384 keys on both sides, tied to the same session |
 | Downgrade to older algorithms | There is one protocol version, one key exchange and no fallback |
 | A client that claims another client's domain | The registry gives each domain one owner. The server uses the registry, not the client's claim |
 | Client certificates forged with a stolen CA key | The server accepts only keys listed in the registry |
@@ -20,11 +23,16 @@ version and `--legacy-dir` clients do not have these properties.
 
 ## What is not protected
 
-- **Public HTTPS.** Browsers use normal public certificates (ECDSA or RSA),
-  because public CAs do not issue post-quantum ones yet. The key exchange can
-  be hybrid, so recorded traffic is safe with a current browser. An active
-  attacker who can break the certificate's algorithm could still impersonate
-  the website.
+- **The certificates of public HTTPS.** They remain classical (ECDSA P-384 from
+  the built-in ACME client, or what was imported from Caddy) until public CAs
+  issue post-quantum ones. Recorded traffic is safe, because the key exchange is
+  hybrid. An active attacker who can break the certificate's algorithm while a
+  visitor connects could still impersonate the website.
+- **HTTPS of a proxy in front.** With `--behind-proxy`, the other proxy (such as
+  Caddy) decides about TLS versions and key exchange. okproxy cannot enforce
+  anything there.
+- **The connection to the certificate authority.** See
+  [the exception](#the-exception-the-certificate-authority) below.
 - **The server and the client themselves.** The server decrypts public traffic
   and passes it into the tunnel. Whoever controls the server sees everything.
   The client talks plain HTTP to its target.
@@ -44,7 +52,63 @@ version and `--legacy-dir` clients do not have these properties.
 - **Metadata.** An observer sees addresses, times and sizes. A server learns
   the client's certificate, with its domains, during the handshake.
 
-## Algorithms
+## Public HTTPS: who can connect
+
+The HTTPS of `--edge` accepts **only TLS 1.3 with `X25519MLKEM768` or
+`SecP384r1MLKEM1024`**. There is no classical fallback and no option to allow
+one. Everything else is refused during the handshake, before any HTTP: TLS 1.2
+and older, and TLS 1.3 clients that offer only X25519, P-256, P-384 or other
+groups. Such a client reports a handshake or protocol version error, not an HTTP
+status. Port 80 still redirects it to HTTPS, where it fails.
+
+| Works | Stops working |
+|---|---|
+| Chrome and Edge 131 or newer, Firefox 132 or newer (145 on Android) | Older versions of them |
+| Safari and other apps that use the system's TLS on iOS, iPadOS and macOS 26 or newer | Safari on older systems, and every browser on iOS 18 or older, because they all use the system's TLS |
+| curl and other tools with OpenSSL 3.5 or newer | Tools with an older OpenSSL (such as 3.0 in Ubuntu 22.04 and 24.04, or 1.1.1), or another TLS library without ML-KEM, which may include the `curl` that comes with macOS |
+| With default settings: programs built with Go 1.24 or newer, Node.js 24.5 or 22.20 or newer, Java 27 or newer | Older versions of them, and Python, PHP or Ruby with an OpenSSL before 3.5 |
+| | Webhooks, search engine crawlers, link previews, uptime monitors, payment callbacks, feed readers and CDNs whose sender does not offer ML-KEM. You cannot change those: ask the provider, or test |
+| | Browsers behind a company proxy or virus scanner that opens HTTPS and has no ML-KEM, and browsers in which an administrator switched it off |
+
+A version number is only a hint. To test a client, connect with it. To see
+whether the curl on a machine can do it:
+
+```bash
+curl --curves X25519MLKEM768 -sS -o /dev/null -w '%{http_code}\n' https://app.example.com/
+```
+
+`failed setting curves list` (exit code 59) means that this curl has no ML-KEM.
+It says nothing about the website. `okproxy probe https://app.example.com/`
+always can: it prints the status code, and exits with 0 if the whole answer
+arrived. The deployment scripts use it for their website checks.
+
+If a client that you need stops working, either update it, or put another proxy
+in front that accepts it (`--behind-proxy`).
+
+The versions come from
+[Microsoft](https://techcommunity.microsoft.com/blog/post-quantum-crypto-tech-blog/browsers-and-post-quantum-cryptography/4579454)
+(browsers), [Apple](https://support.apple.com/en-us/122756) and
+[Cloudflare](https://developers.cloudflare.com/ssl/post-quantum-cryptography/pqc-support/)
+(libraries), as of December 2026.
+
+### The exception: the certificate authority
+
+`internal/acme` connects *out* to the certificate authority. It offers hybrid key
+exchange but also accepts TLS 1.2 and classical groups, because requiring hybrid
+would end the issuance and renewal of certificates. Tested on 2026-12-31 with a
+plain GET of the directory:
+
+| Let's Encrypt | `X25519MLKEM768` | `SecP384r1MLKEM1024` | Chosen when everything is offered |
+|---|---|---|---|
+| Production | refused | refused | P-384 |
+| Staging | accepted | refused | `X25519MLKEM768` |
+
+What someone could learn from a recording are the domain names, which are
+published in certificate transparency logs anyway, and the contact address.
+Private keys are never sent. This can be changed once production accepts a
+hybrid group.
+
+## Algorithms of the tunnel
 
 | Purpose | Choice |
 |---|---|

@@ -276,10 +276,36 @@ func TestClientDryRun(t *testing.T) {
 }
 
 func TestClientWebsiteChecks(t *testing.T) {
-	t.Run("rejects partial transfer (curl exit 18 with 200)", func(t *testing.T) {
+	t.Run("asks without curl", func(t *testing.T) {
+		s := newClient(t, "system")
+		s.change(func(st *state) { st.OldCurl = true })
+		s.ok(clientScript, "install")
+		s.contains(s.calls(), " https://a0.example.com/")
+		s.lacks(s.calls(), "curl ")
+		s.expectClient("system", "new")
+	})
+
+	t.Run("a curl without hybrid key exchange is no outage", func(t *testing.T) {
+		s := newClient(t, "system")
+		s.change(func(st *state) { st.OldCurl, st.NoProbe = true, []string{"v1"} })
+		out := s.fails("this curl has no post-quantum key exchange", clientScript, "install")
+		s.contains(out, "cannot check the website from this machine", "does not mean that the website is down")
+		s.lacks(out, "the address does not work", "Switching from")
+		s.expectClient("system", "old")
+	})
+
+	t.Run("a release without probe uses curl", func(t *testing.T) {
+		s := newClient(t, "system")
+		s.change(func(st *state) { st.NoProbe = []string{"v1"} })
+		s.fault("curl partial body", -1)
+		s.fails("transfer failed (curl exit 18, status 200)", clientScript, "install")
+		s.expectClient("system", "old")
+	})
+
+	t.Run("rejects partial transfer (status 200)", func(t *testing.T) {
 		s := newClient(t, "system")
 		s.fault("curl partial body", -1)
-		out := s.fails("transfer failed (curl exit 18, status 200)", clientScript, "install")
+		out := s.fails("transfer failed (okproxy probe exit 1, status 200)", clientScript, "install")
 		s.contains(out, "The old state is back.")
 		s.expectClient("system", "old")
 	})

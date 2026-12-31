@@ -45,21 +45,42 @@ PLIST=$HOME/Library/LaunchAgents/$JOB.plist
 
 # --------------------------------------------------------------------- helpers
 
-# probe_url URL checks that curl finishes the transfer (exit 0) and records
-# the HTTP status code in PROBE_CODE and curl's exit code in PROBE_RC.
+# probe_url URL checks that the whole answer arrives and records the HTTP status
+# code in PROBE_CODE and what failed in PROBE_ERROR.
+#
+# The HTTPS of okproxy accepts only post-quantum hybrid key exchange, which the
+# curl of macOS may lack. An installed okproxy that has the command `probe` asks
+# instead. Without one, PROBE_BLIND is set if a failure may only mean that curl
+# is too old.
 probe_url() {
-    local out rc=0
+    local out program rc=0
+    PROBE_ERROR='' PROBE_BLIND=''
+    for program in "$APP/Contents/MacOS/okproxy" "$HOME/Applications/OkProxy Go.app/Contents/MacOS/okproxy" \
+        "$HOME/Applications/OkProxy Go-Dev.app/Contents/MacOS/okproxy"; do
+        [ -x "$program" ] && "$program" probe --help >/dev/null 2>&1 || continue
+        out=$("$program" probe --timeout 8s "$1" 2>/dev/null) || PROBE_ERROR="okproxy probe exit $?"
+        PROBE_CODE=${out:-000}
+        [ -z "$PROBE_ERROR" ]
+        return
+    done
     out=$(curl -s -o /dev/null -w '%{http_code}' --max-time 8 "$1") || rc=$?
+    if [ "$rc" = 35 ]; then # the TLS handshake failed: ask for a hybrid group by name
+        rc=0
+        out=$(curl -s -o /dev/null -w '%{http_code}' --max-time 8 --curves X25519MLKEM768 "$1") || rc=$?
+        case "$rc" in 2 | 4 | 59) PROBE_BLIND=yes ;; esac # curl does not know it
+    fi
     PROBE_CODE=${out:-000}
-    PROBE_RC=$rc
+    [ "$rc" = 0 ] || PROBE_ERROR="curl exit $rc"
     [ "$rc" = 0 ]
 }
 
 probe_desc() {
-    if [ "${PROBE_RC:-0}" = 0 ]; then
+    if [ -n "$PROBE_BLIND" ]; then
+        printf 'nothing that this Mac can read: its curl has no post-quantum key exchange (ML-KEM), which okproxy requires for HTTPS. This does not mean that the website is down; open it in a current browser'
+    elif [ -z "$PROBE_ERROR" ]; then
         printf '%s' "$PROBE_CODE"
     else
-        printf '%s (curl exit %s)' "$PROBE_CODE" "$PROBE_RC"
+        printf '%s (%s)' "$PROBE_CODE" "$PROBE_ERROR"
     fi
 }
 
@@ -540,7 +561,7 @@ case "$ACTION" in
     *) usage >&2 && exit 2 ;;
 esac
 IDENTITY='' URL='' TARGET='' CANARY_URL='' WITHOUT_CANARY='' SOURCE='' DRY_RUN=''
-PROBE_CODE='' PROBE_RC=0 IDENTITY_DOMAINS=''
+PROBE_CODE='' PROBE_ERROR='' PROBE_BLIND='' IDENTITY_DOMAINS=''
 OLD_TARGET='' OLD_MULTIPATH=false OLD_PRESERVE_HOST=false OLD_AUTOSTART=false OLD_DOMAINS_TEXT='' OLD_DOMAINS=''
 while [ $# -gt 0 ]; do
     case "$1" in

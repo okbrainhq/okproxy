@@ -26,6 +26,8 @@ in [docs/deploy.md](../docs/deploy.md).
 | A domain has exactly one owner; certificate-bound mode only | Routing never depends on who connected last. The old mode for a single client was left out |
 | A request reaches the target at most once | `net/http` repeats a GET when a kept connection closes. Only the browser can know if that is safe |
 | HTTPS with ACME is built in, but Caddy works too | The first step of the move changes as little as possible |
+| The built-in HTTPS accepts only hybrid key exchange (TLS 1.3, `X25519MLKEM768` or `SecP384r1MLKEM1024`), without an option for more | Decided by the owner in December 2026: recorded traffic stays secret for every visitor. Clients without ML-KEM cannot connect. The outgoing connection to the CA is the exception, because Let's Encrypt has no hybrid group in production |
+| `okproxy probe` for website checks | The curl of many servers has no ML-KEM and would report an outage |
 | Plain files with atomic writes, no database | There is nothing to query |
 | Deployment waits until all clients are back and the websites answer, otherwise it goes back by itself | The Mac is reachable only through the tunnel. Open ports prove nothing |
 | `--legacy-handover` | A new client can take over a domain and give it back while the old one stays connected |
