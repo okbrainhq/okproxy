@@ -113,6 +113,36 @@ func TestMacGoStatusAndRestore(t *testing.T) {
 	s.contains(s.ok(macScript, "status"), "Installed: the old app", "Running:   yes")
 	s.fails("there is no backup", macScript, "restore")
 
+	// The curl of macOS may have no hybrid key exchange. That is no outage, and
+	// an installed OkProxy Go can ask instead.
+	s.write(s.home+"/.okproxy/rollback/job", "MODE=restore\nURL=https://main.example.com/\nBASELINE=''\n")
+	s.contains(s.ok(macScript, "status"), "https://main.example.com/ answers 302")
+	s.change(func(st *state) { st.OldCurl = true })
+	s.contains(s.ok(macScript, "status"), "no post-quantum key exchange (ML-KEM)", "does not mean that the website is down")
+	s.app(s.home+"/Applications/OkProxy Go.app", "OkProxyClient", "v1")
+	s.contains(s.ok(macScript, "status"), "https://main.example.com/ answers 302")
+	s.write(s.home+"/.okproxy/rollback/job", "MODE=restore\nURL=https://me:s3cret@main.example.com/\nBASELINE=''\n")
+	s.forgetCalls()
+	status := s.ok(macScript, "status")
+	s.contains(status, "the saved address contains credentials", "Running:   yes")
+	s.lacks(status+s.calls(), "s3cret", "Address:")
+	s.write(s.home+"/.okproxy/rollback/app.zip", "")
+	for _, args := range [][]string{{"restore"}, {"restore", "--dry-run"}} {
+		s.forgetCalls()
+		s.lacks(s.fails("or the saved one) contains credentials", macScript, args...)+s.calls(), "s3cret", "launchctl")
+	}
+	s.expectApp("old")
+	s.must(os.RemoveAll(s.home + "/.okproxy/rollback"))
+	for _, args := range [][]string{
+		{"restore", "--url", "https://me:s3cret@main.example.com/"}, {"restore", "--dry-run", "--url", "me:s3cret@main.example.com"},
+		{"restore", "--url", "s3cret.example.com"}, {"main", "--url", "https://main.example.com/", "--canary-url", "https://me:s3cret@canary.example.com/"},
+	} {
+		s.refusesCredentials(args[len(args)-2]+" ", macScript, args...)
+	}
+	for _, arg := range []string{"--url=https://me:s3cret@main.example.com/", "https://me:s3cret@main.example.com/"} {
+		s.lacks(s.fails("Error: un", macScript, "restore", arg), "s3cret")
+	}
+
 	// Create a backup archive of the old app, then verify restore --dry-run works
 	// without modifying anything.
 	backupDir := s.home + "/.okproxy/rollback"

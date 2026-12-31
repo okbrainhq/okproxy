@@ -238,9 +238,9 @@ domain_answers() {
     domain_check_spec "$1"
     body=$(mktemp)
     if [ "$2" = edge ] || is_active "$CADDY"; then
-        if ! http_probe "$body" --resolve "$1:443:127.0.0.1" "https://$1$CHECK_PATH"; then
+        if ! url_probe "$body" "https://$1$CHECK_PATH" 127.0.0.1; then
             rm -f "${body:?}"
-            say "https://$1$CHECK_PATH transfer failed (curl exit $PROBE_RC, status ${PROBE_CODE:-none})"
+            say "https://$1$CHECK_PATH transfer failed ($PROBE_ERROR, status ${PROBE_CODE:-none})"
             return 1
         fi
         if is_tunnel_error_body "$body"; then
@@ -255,9 +255,9 @@ domain_answers() {
         fi
     fi
     if [ "$2" != edge ]; then
-        if ! http_probe "$body" -H "Host: $1" -H 'X-Forwarded-Proto: https' "http://127.0.0.1:8080$CHECK_PATH"; then
+        if ! http_probe --pinned "$body" -H "Host: $1" -H 'X-Forwarded-Proto: https' "http://127.0.0.1:8080$CHECK_PATH"; then
             rm -f "${body:?}"
-            say "$1$CHECK_PATH transfer failed on port 8080 (curl exit $PROBE_RC, status ${PROBE_CODE:-none})"
+            say "$1$CHECK_PATH transfer failed on port 8080 ($PROBE_ERROR, status ${PROBE_CODE:-none})"
             return 1
         fi
         if is_tunnel_error_body "$body"; then
@@ -290,7 +290,7 @@ domains_answer() { # STAGE TRIES
 before_change() {
     [ -n "$LIVE_DOMAINS" ] && [ -n "$EXPECT_SESSIONS" ] ||
         die "set LIVE_DOMAINS and EXPECT_SESSIONS: they prove that the clients came back"
-    domains_answer "$1" 1 || die "a domain does not work now, before the change; nothing was changed"
+    domains_answer "$1" 1 || probe_die "a domain does not work now, before the change; nothing was changed"
 }
 
 gate() { # STAGE
@@ -302,7 +302,7 @@ gate() { # STAGE
     fi
     say "Waiting for the clients (up to 90 s)"
     expected_sessions 90s || die "not all expected sessions came back"
-    domains_answer "$1" "$tries" || die "not all domains work"
+    domains_answer "$1" "$tries" || probe_die "not all domains work"
     # A server that restarts again and again can look fine for a moment.
     sleep 5
     expected_sessions 15s >/dev/null || die "the sessions did not stay connected"
@@ -654,7 +654,7 @@ local_answer() {
     for _ in 1 2 3 4 5 6 7 8 9 10; do
         sleep 2
         for unit in $NEW; do is_active "$unit" || continue 2; done
-        code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 http://127.0.0.1:8080/ || true)
+        code=$(curl -q --noproxy '*' -s -o /dev/null -w '%{http_code}' --max-time 10 http://127.0.0.1:8080/ || true)
         [ "$code" = 000 ] || return 0
     done
     return 1

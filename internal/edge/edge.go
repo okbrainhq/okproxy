@@ -1,6 +1,9 @@
 // Package edge terminates public HTTPS for okproxy. It obtains certificates
 // with HTTP-01, redirects port 80 and hands requests to a handler.
 //
+// HTTPS needs TLS 1.3 with a post-quantum hybrid key exchange. The certificates
+// themselves are classical, because no public CA issues other ones yet.
+//
 // The handler gets requests whose Host equals the TLS server name and is one of
 // the configured domains. r.TLS and r.RemoteAddr describe the browser's own
 // connection; forwarding headers from the browser are removed.
@@ -173,14 +176,14 @@ func (s *server) httpServer(h http.Handler) *http.Server {
 	}
 }
 
+// tlsConfig accepts only post-quantum hybrid key exchange, so that recorded
+// traffic stays secret even from a quantum computer. That needs TLS 1.3. The
+// owner decided against a classical fallback and against an option for one:
+// clients without ML-KEM cannot connect. See docs/pq-security.md.
 func (s *server) tlsConfig() *tls.Config {
 	return &tls.Config{
-		MinVersion: tls.VersionTLS12,
-		// Go ignores the order and prefers the hybrid groups by itself.
-		CurvePreferences: []tls.CurveID{
-			tls.X25519MLKEM768, tls.SecP256r1MLKEM768, tls.SecP384r1MLKEM1024,
-			tls.X25519, tls.CurveP256, tls.CurveP384,
-		},
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.X25519MLKEM768, tls.SecP384r1MLKEM1024},
 		// Resumption would skip GetCertificate, and with it the checks that the
 		// domain is still eligible and its certificate still valid.
 		SessionTicketsDisabled: true,

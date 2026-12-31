@@ -24,6 +24,13 @@ browser ──HTTPS──▶ okproxy server ◀──tunnel── okproxy client
   restarts, and supports simultaneous multipath lanes (Wi-Fi, Ethernet, USB).
 - **Native HTTPS built in** (`--edge`), obtaining and renewing certificates via
   ACME on ports 80/443 without Caddy or another reverse proxy.
+- **Post-quantum HTTPS only.** The built-in HTTPS requires TLS 1.3 with a hybrid
+  key exchange (`X25519MLKEM768` or `SecP384r1MLKEM1024`). There is no classical
+  fallback and no option for one. **Clients without ML-KEM cannot connect:** older
+  browsers, and many command line tools, webhooks, crawlers and monitors. See
+  [who can still connect](docs/pq-security.md#public-https-who-can-connect).
+  Website certificates themselves stay classical (ECDSA) until public CAs issue
+  post-quantum ones.
 
 ## Start Here: Fresh Server and One-by-One Client Rollout
 
@@ -116,7 +123,7 @@ Old in-place migration instructions (`docs/deploy.md` sections 4–5) and
 | [docs/fresh-install.md](docs/fresh-install.md) | **Primary:** brand-new Linux Go `--edge` server (`--local` or SSH), registry publishing, Linux/aZero clients, updates, rollback |
 | [docs/mac-fresh.md](docs/mac-fresh.md) | **Primary (macOS):** side-by-side `OkProxy Go.app` in `~/Applications` (`~/.okproxy-go`, no `sudo`, legacy app untouched) |
 | [docs/client-rollout.md](docs/client-rollout.md) | **Primary:** moving clients (aZero/Linux, macOS) one at a time onto the new server, verification, single-client rollback |
-| [docs/pq-security.md](docs/pq-security.md) | Post-quantum tunnel security model, algorithms, primary-source references, CA operations, stolen-key response |
+| [docs/pq-security.md](docs/pq-security.md) | Post-quantum security of the tunnel and of public HTTPS, which clients can connect, algorithms, primary-source references, CA operations, stolen-key response |
 | [docs/server.md](docs/server.md) | `okproxy server` flags, modes (`--edge` and `--behind-proxy`), limits, status file |
 | [docs/client.md](docs/client.md) | `okproxy client` flags, multipath, Linux/macOS usage, `--status-fd` status protocol, troubleshooting |
 | [docs/deploy.md](docs/deploy.md) | Full deployment reference (fresh summary + superseded legacy in-place Node/Caddy migration notes) |
@@ -143,10 +150,10 @@ root or SSH, and never touch an installed okproxy.
 
 | Directory | Contents |
 |---|---|
-| `cmd/okproxy` | CLI entrypoints (`server`, `client`, `app`, `ca`, `status`, `version`) |
+| `cmd/okproxy` | CLI entrypoints (`server`, `client`, `app`, `ca`, `status`, `probe`, `version`) |
 | `internal/pki`, `internal/dualauth` | CA (`ca.key` / `ca.sealed`), `.okproxy` identity files, monotonic registry, PQ+P-384 mutual auth |
 | `internal/wire` | Frame protocol v2: multiplexed streams, multipath lanes, per-stream flow control |
-| `internal/server`, `internal/edge`, `internal/acme` | Tunnel server, router, native ACME HTTP-01 + TLS edge |
+| `internal/server`, `internal/edge`, `internal/acme` | Tunnel server, router, native ACME HTTP-01 + TLS edge (hybrid key exchange only) |
 | `internal/client`, `internal/app`, `web` | Tunnel client, loopback web backend, embedded OkCore web UI |
 | `macos` | Swift + AppKit menu bar shell (`OkProxy Go.app`) around `okproxy app --menu` |
 | `scripts/deploy` | Fresh server/client/macOS installers with dry-run, gates, and durable rollback |

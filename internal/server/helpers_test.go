@@ -560,6 +560,9 @@ func hi(c *call) {
 	}
 }
 
+// edgeGroups is explicit so that the tests do not depend on GODEBUG=tlsmlkem=0.
+var edgeGroups = []tls.CurveID{tls.X25519MLKEM768, tls.SecP384r1MLKEM1024}
+
 // Legacy PKI: what the Node CA leaves on disk.
 
 type legacyCA struct {
@@ -698,7 +701,7 @@ func (s *site) browser(http2 bool) *http.Client {
 		},
 	}
 	if s.edgeCA != nil {
-		tr.TLSClientConfig = &tls.Config{RootCAs: s.edgeCA.Roots}
+		tr.TLSClientConfig = &tls.Config{RootCAs: s.edgeCA.Roots, CurvePreferences: edgeGroups}
 	}
 	s.t.Cleanup(tr.CloseIdleConnections)
 	return &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
@@ -776,7 +779,7 @@ func (s *site) raw() *rawBrowser {
 		s.t.Fatal(err)
 	}
 	if s.edgeCA != nil {
-		conn = tls.Client(conn, &tls.Config{RootCAs: s.edgeCA.Roots, ServerName: domain, NextProtos: []string{"http/1.1"}})
+		conn = tls.Client(conn, &tls.Config{RootCAs: s.edgeCA.Roots, ServerName: domain, NextProtos: []string{"http/1.1"}, CurvePreferences: edgeGroups})
 	}
 	s.t.Cleanup(func() { conn.Close() })
 	conn.SetDeadline(time.Now().Add(30 * time.Second))

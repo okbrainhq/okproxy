@@ -84,6 +84,40 @@ load_config() {
 
 # ---------------------------------------------------------------- your machine
 
+# no_credentials NAME VALUE refuses a website setting with user information,
+# which would end up in process lists and logs. The message must not contain
+# VALUE. An @ is refused everywhere: in a password with a / or # that is not
+# escaped, it does not end up in the user information.
+no_credentials() {
+    case "$2" in
+        *@*) die "$1 contains credentials, or another @ (write that as %40). Remove the credentials and use a public page, or accept a status such as 401 for it. Nothing was changed" ;;
+    esac
+}
+
+# check_url NAME URL refuses what is not a plain http or https URL. The message
+# must not contain URL.
+check_url() {
+    local host port=''
+    no_credentials "$1" "$2"
+    case "$2" in
+        [Hh][Tt][Tt][Pp]://* | [Hh][Tt][Tt][Pp][Ss]://*) ;;
+        *) die "$1 must start with http:// or https://. Nothing was changed" ;;
+    esac
+    host=${2#*://}
+    host=${host%%[/?#]*}
+    case "$host" in
+        \[*\]) ;;
+        \[*\]:*) port=${host##*\]:} ;;
+        *:*) port=${host#*:} ;;
+    esac
+    case "$host" in
+        '' | :* | *[[:space:][:cntrl:]%\\]*) die "$1 has no valid host. Nothing was changed" ;;
+    esac
+    case "$port" in
+        *[!0-9]*) die "$1 has no valid port. Nothing was changed" ;;
+    esac
+}
+
 # stage SOURCE NAME adds a file to the upload.
 stage() {
     [ -f "$1" ] || die "file not found: $1"
@@ -205,17 +239,85 @@ is_enabled() { [ "$(ctl is-enabled "$1" 2>/dev/null || true)" = enabled ]; }
 has_unit() { ctl cat "$1" >/dev/null 2>&1; }
 current_release() { readlink "$BASE/current" 2>/dev/null || true; }
 
-# http_probe BODY_FILE CURL_ARGS...
-# Sets PROBE_CODE and PROBE_RC. Returns curl's exit status (0 only when the full
-# transfer completes without error).
+# http_probe [--pinned] BODY_FILE CURL_ARGS...
+# Sets PROBE_CODE and PROBE_ERROR (what failed, for messages). Returns curl's
+# exit status (0 only when the full transfer completes without error).
+#
+# --pinned is for requests to a given address: without it, a proxy from the
+# environment or a curlrc could answer instead of that address.
 http_probe() {
-    local body=$1 rc=0
+    local pinned='' body rc=0
+    if [ "$1" = --pinned ]; then pinned=yes && shift; fi
+    body=$1
     shift
-    PROBE_CODE=''
-    PROBE_RC=0
-    PROBE_CODE=$(curl -sS -o "$body" -w '%{http_code}' --max-time 15 "$@") || rc=$?
-    PROBE_RC=$rc
+    PROBE_CODE='' PROBE_ERROR='' PROBE_BLIND=''
+    # curl accepts -q only as the first argument. --globoff: no [ ] or { } in a
+    # URL is a pattern.
+    PROBE_CODE=$(curl ${pinned:+-q --noproxy "*"} --globoff -sS -o "$body" -w '%{http_code}' --max-time 15 "$@") || rc=$?
+    [ "$rc" = 0 ] || PROBE_ERROR="curl exit $rc"
     return "$rc"
+}
+
+# probe_program prints an okproxy program that has the command `probe`. Older
+# releases do not have it.
+probe_program() {
+    local file
+    for file in ./okproxy "${RELEASE:-$BASE/current}/bin/okproxy" "$BASE/current/bin/okproxy" "$BASE/previous/bin/okproxy"; do
+        if [ -x "$file" ] && "$file" probe --help >/dev/null 2>&1; then
+            printf '%s' "$file"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# url_probe BODY_FILE URL [ADDRESS] is http_probe for a website. ADDRESS is
+# where to connect for port 443, instead of what DNS says.
+#
+# The HTTPS of okproxy accepts only post-quantum hybrid key exchange, which the
+# curl of many systems lacks (OpenSSL before 3.5). So okproxy itself asks. If no
+# release here can, curl does, and PROBE_BLIND is set if a failure may only mean
+# that this curl is too old.
+url_probe() {
+    local body=$1 url=$2 address=${3:-} program host rc=0
+    case "$url" in
+        [Hh][Tt][Tt][Pp][Ss]://*) ;;
+        *)
+            http_probe "$body" "$url"
+            return
+            ;;
+    esac
+    if program=$(probe_program); then
+        PROBE_CODE='' PROBE_ERROR='' PROBE_BLIND=''
+        PROBE_CODE=$("$program" probe --output "$body" ${address:+--connect "$address:443"} "$url") || rc=$?
+        [ "$rc" = 0 ] || PROBE_ERROR="okproxy probe exit $rc"
+        return "$rc"
+    fi
+    host=${url#*://}
+    host=${host%%[/?#]*}
+    set -- "$body" ${address:+--resolve "$host:443:$address"}
+    if [ -n "$address" ]; then set -- --pinned "$@"; fi
+    http_probe "$@" "$url" || rc=$?
+    [ "$rc" = 35 ] || return "$rc" # 35: the TLS handshake failed
+    # Asked for a hybrid group by name, a curl without it says so: 59 (unknown
+    # group), 4 (not built in) or 2 (no such option).
+    rc=0
+    http_probe "$@" --curves X25519MLKEM768 "$url" || rc=$?
+    case "$rc" in
+        2 | 4 | 59)
+            PROBE_BLIND=yes
+            PROBE_ERROR="curl exit 35: this curl has no post-quantum key exchange (ML-KEM), which okproxy requires for HTTPS"
+            ;;
+    esac
+    return "$rc"
+}
+
+# probe_die MESSAGE ends the action after a website check failed. It does not
+# call a website broken that nobody here was able to ask.
+probe_die() {
+    [ -z "${PROBE_BLIND:-}" ] ||
+        die "cannot check the website from this machine: neither curl nor an installed okproxy release can do post-quantum key exchange. This does not mean that the website is down. Install a curl with OpenSSL 3.5 or newer, or run 'update' with a current okproxy release"
+    die "$1"
 }
 
 # is_tunnel_error_body FILE succeeds if FILE contains okproxy's own router error
@@ -274,6 +376,13 @@ check_stale_pending() {
     rm -rf "${PENDING:?}" "${BACKUP_DIR:?}"
 }
 
+# check_upload verifies the upload. Only then may its program run, for example
+# for the website checks before the change. scp may drop the execute permission.
+check_upload() {
+    checksums -c MANIFEST >/dev/null || return 1
+    [ ! -f ./okproxy ] || chmod u+x ./okproxy
+}
+
 # take_upload copies the upload to BASE/deploy. The deployment then does not
 # depend on a home directory, and the scripts stay there for use without SSH.
 take_upload() {
@@ -287,7 +396,7 @@ take_upload() {
     (umask 077 && mkdir "$BASE/deploy" && cp ./* "$BASE/deploy/")
     rm -rf "${PWD:?}"
     cd "$BASE/deploy"
-    checksums -c MANIFEST >/dev/null || { drop_secrets && die "the upload is damaged; nothing was changed"; }
+    check_upload || { drop_secrets && die "the upload is damaged; nothing was changed"; }
 }
 
 # detach ACTION runs the action as its own unit, which the loss of this session
@@ -694,7 +803,10 @@ target_main() {
                 detach "$1"
             else
                 case "$UPLOAD" in
-                    */.okproxy-upload) at_exit 'rm -rf "${UPLOAD:?}"' ;;
+                    */.okproxy-upload)
+                        at_exit 'rm -rf "${UPLOAD:?}"'
+                        check_upload || die "the upload is damaged; nothing was changed"
+                        ;;
                     *)
                         [ "$UPLOAD" = "$BASE/deploy" ] ||
                             at_exit 'rm -f "${UPLOAD:?}/okproxy" "${UPLOAD:?}/new.okproxy"'

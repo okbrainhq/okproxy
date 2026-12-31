@@ -45,21 +45,78 @@ PLIST=$HOME/Library/LaunchAgents/$JOB.plist
 
 # --------------------------------------------------------------------- helpers
 
-# probe_url URL checks that curl finishes the transfer (exit 0) and records
-# the HTTP status code in PROBE_CODE and curl's exit code in PROBE_RC.
+# These two are the same as in lib-go.sh. This script has to work without it.
+
+# no_credentials NAME VALUE refuses a website setting with user information,
+# which would end up in process lists and logs. The message must not contain
+# VALUE. An @ is refused everywhere: in a password with a / or # that is not
+# escaped, it does not end up in the user information.
+no_credentials() {
+    case "$2" in
+        *@*) die "$1 contains credentials, or another @ (write that as %40). Remove the credentials and use a public page, or accept a status such as 401 for it. Nothing was changed" ;;
+    esac
+}
+
+# check_url NAME URL refuses what is not a plain http or https URL. The message
+# must not contain URL.
+check_url() {
+    local host port=''
+    no_credentials "$1" "$2"
+    case "$2" in
+        [Hh][Tt][Tt][Pp]://* | [Hh][Tt][Tt][Pp][Ss]://*) ;;
+        *) die "$1 must start with http:// or https://. Nothing was changed" ;;
+    esac
+    host=${2#*://}
+    host=${host%%[/?#]*}
+    case "$host" in
+        \[*\]) ;;
+        \[*\]:*) port=${host##*\]:} ;;
+        *:*) port=${host#*:} ;;
+    esac
+    case "$host" in
+        '' | :* | *[[:space:][:cntrl:]%\\]*) die "$1 has no valid host. Nothing was changed" ;;
+    esac
+    case "$port" in
+        *[!0-9]*) die "$1 has no valid port. Nothing was changed" ;;
+    esac
+}
+
+# probe_url URL checks that the whole answer arrives and records the HTTP status
+# code in PROBE_CODE and what failed in PROBE_ERROR.
+#
+# The HTTPS of okproxy accepts only post-quantum hybrid key exchange, which the
+# curl of macOS may lack. An installed okproxy that has the command `probe` asks
+# instead. Without one, PROBE_BLIND is set if a failure may only mean that curl
+# is too old.
 probe_url() {
-    local out rc=0
-    out=$(curl -s -o /dev/null -w '%{http_code}' --max-time 8 "$1") || rc=$?
+    local out program rc=0
+    PROBE_ERROR='' PROBE_BLIND=''
+    for program in "$APP/Contents/MacOS/okproxy" "$HOME/Applications/OkProxy Go.app/Contents/MacOS/okproxy" \
+        "$HOME/Applications/OkProxy Go-Dev.app/Contents/MacOS/okproxy"; do
+        [ -x "$program" ] && "$program" probe --help >/dev/null 2>&1 || continue
+        out=$("$program" probe --timeout 8s "$1" 2>/dev/null) || PROBE_ERROR="okproxy probe exit $?"
+        PROBE_CODE=${out:-000}
+        [ -z "$PROBE_ERROR" ]
+        return
+    done
+    out=$(curl --globoff -s -o /dev/null -w '%{http_code}' --max-time 8 "$1") || rc=$?
+    if [ "$rc" = 35 ]; then # the TLS handshake failed: ask for a hybrid group by name
+        rc=0
+        out=$(curl --globoff -s -o /dev/null -w '%{http_code}' --max-time 8 --curves X25519MLKEM768 "$1") || rc=$?
+        case "$rc" in 2 | 4 | 59) PROBE_BLIND=yes ;; esac # curl does not know it
+    fi
     PROBE_CODE=${out:-000}
-    PROBE_RC=$rc
+    [ "$rc" = 0 ] || PROBE_ERROR="curl exit $rc"
     [ "$rc" = 0 ]
 }
 
 probe_desc() {
-    if [ "${PROBE_RC:-0}" = 0 ]; then
+    if [ -n "$PROBE_BLIND" ]; then
+        printf 'nothing that this Mac can read: its curl has no post-quantum key exchange (ML-KEM), which okproxy requires for HTTPS. This does not mean that the website is down; open it in a current browser'
+    elif [ -z "$PROBE_ERROR" ]; then
         printf '%s' "$PROBE_CODE"
     else
-        printf '%s (curl exit %s)' "$PROBE_CODE" "$PROBE_RC"
+        printf '%s (%s)' "$PROBE_CODE" "$PROBE_ERROR"
     fi
 }
 
@@ -113,9 +170,9 @@ check_identity() {
 }
 
 url_host() {
-    local host=${1#https://}
-    [ "$host" != "$1" ] || die "the URL must start with https://: $1"
-    host=${host%%/*}
+    local host=${1#[Hh][Tt][Tt][Pp][Ss]://}
+    [ "$host" != "$1" ] || die "the URL must start with https://"
+    host=${host%%[/?#]*}
     host=${host%%:*}
     host=$(printf '%s' "$host" | LC_ALL=C tr 'A-Z' 'a-z')
     printf '%s' "${host%.}"
@@ -361,6 +418,7 @@ do_restore() {
     [ -f "$BACKUP" ] || die "there is no backup of the old app in $WORK"
     [ -w "$APPS" ] || die "you cannot write to $APPS"
     if [ -z "$URL" ]; then URL=$(saved URL) || die "restore needs --url"; fi
+    check_url "the address (--url, or the saved one)" "$URL"
     url_host "$URL" >/dev/null
     if [ -n "$DRY_RUN" ]; then
         say "Dry run: nothing will be changed."
@@ -427,8 +485,10 @@ do_status() {
     if is_go_app "$APP"; then say "Installed: the new app"; else say "Installed: the old app"; fi
     if [ -n "$(app_processes "$APP")" ]; then say "Running:   yes"; else say "Running:   no"; fi
     if URL=$(saved URL); then
-        probe_url "$URL" || true
-        say "Address:   $URL answers $(probe_desc)"
+        if (check_url "the saved address" "$URL"); then
+            probe_url "$URL" || true
+            say "Address:   $URL answers $(probe_desc)"
+        fi
     fi
     [ ! -f "$PENDING" ] || say "A switch is running or was interrupted."
     if [ -f "$LOG" ]; then say "Last switch:" && tail -n 15 "$LOG" | sed 's/^/  /'; fi
@@ -540,14 +600,15 @@ case "$ACTION" in
     *) usage >&2 && exit 2 ;;
 esac
 IDENTITY='' URL='' TARGET='' CANARY_URL='' WITHOUT_CANARY='' SOURCE='' DRY_RUN=''
-PROBE_CODE='' PROBE_RC=0 IDENTITY_DOMAINS=''
+PROBE_CODE='' PROBE_ERROR='' PROBE_BLIND='' IDENTITY_DOMAINS=''
 OLD_TARGET='' OLD_MULTIPATH=false OLD_PRESERVE_HOST=false OLD_AUTOSTART=false OLD_DOMAINS_TEXT='' OLD_DOMAINS=''
 while [ $# -gt 0 ]; do
     case "$1" in
         --without-canary) WITHOUT_CANARY=1 && shift && continue ;;
         --dry-run) DRY_RUN=1 && shift && continue ;;
         --identity | --url | --target | --canary-url | --app) ;;
-        *) die "unknown option: $1" ;;
+        --*) die "unknown option: ${1%%=*}" ;; # the value may be a URL
+        *) die "unexpected argument" ;;
     esac
     [ $# -ge 2 ] || die "$1 needs a value"
     case "$1" in
@@ -559,6 +620,8 @@ while [ $# -gt 0 ]; do
     esac
     shift 2
 done
+[ -z "$URL" ] || check_url --url "$URL"
+[ -z "$CANARY_URL" ] || check_url --canary-url "$CANARY_URL"
 [ -z "$DRY_RUN" ] || [ "$ACTION" != job ] || die "--dry-run cannot be used with job"
 [ "$(uname -s)" = Darwin ] || die "this script runs on the Mac itself"
 [ "$(id -u)" != 0 ] || die "run this as the user of the app, not as root"

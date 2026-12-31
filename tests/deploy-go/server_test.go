@@ -1223,12 +1223,87 @@ func TestServerWebsiteChecks(t *testing.T) {
 		return s
 	}
 
-	t.Run("rejects partial transfer (curl exit 18 with 200)", func(t *testing.T) {
+	t.Run("rejects partial transfer (status 200)", func(t *testing.T) {
 		s := setupFreshLive(t)
 		s.binaries("v2")
 		s.fault("curl partial body", -1)
-		out := s.fails("transfer failed (curl exit 18, status 200)", serverScript, "update", "--local")
-		s.contains(out, "The old state is back.")
+		s.forgetCalls()
+		out := s.fails("transfer failed (okproxy probe exit 1, status 200)", serverScript, "update", "--local")
+		s.contains(out, "not all domains work", "The old state is back.")
+		s.contains(s.calls(), "--connect 127.0.0.1:443 https://app1.new.example.com/")
+		s.lacks(s.calls(), "curl ") // which may have no hybrid key exchange
+	})
+
+	t.Run("a release without probe uses curl", func(t *testing.T) {
+		s := setupFreshLive(t)
+		s.change(func(st *state) { st.NoProbe = []string{"v1", "v2"} })
+		s.binaries("v2")
+		s.ok(serverScript, "update", "--local")
+		s.contains(s.calls(), "--resolve app1.new.example.com:443:127.0.0.1 https://app1.new.example.com/")
+		s.binaries("v2.1")
+		s.change(func(st *state) { st.NoProbe = append(st.NoProbe, "v2.1") })
+		s.fault("curl partial body", -1)
+		s.fails("transfer failed (curl exit 18, status 200)", serverScript, "update", "--local")
+	})
+
+	t.Run("a curl without hybrid key exchange is no outage", func(t *testing.T) {
+		s := setupFreshLive(t)
+		s.change(func(st *state) { st.OldCurl = true })
+		s.binaries("v2")
+		s.ok(serverScript, "update", "--local") // okproxy itself asks
+
+		s.change(func(st *state) { st.NoProbe = []string{"v1", "v2", "v3"} })
+		s.binaries("v3")
+		out := s.fails("this curl has no post-quantum key exchange", serverScript, "update", "--local")
+		s.contains(out, "cannot check the website from this machine", "does not mean that the website is down", "OpenSSL 3.5")
+		s.lacks(out, "a domain does not work now", "not all domains work", "Switching from")
+	})
+
+	t.Run("refuses credentials before any change", func(t *testing.T) {
+		s := setupFreshLive(t)
+		for _, c := range [][]string{
+			{"LIVE_CHECKS", "app1.new.example.com/=200 me:s3cret@app1.new.example.com/=200"},
+			{"LIVE_CHECKS", "https://me:s3cret@app1.new.example.com/=200"}, {"LIVE_CHECKS", "me:s3/s3cret@app1.new.example.com=200"},
+			{"LIVE_DOMAINS", "me:s3cret@app1.new.example.com"},
+		} {
+			s.useFresh(append([]string{"LIVE_DOMAINS", "app1.new.example.com", "EXPECT_SESSIONS", "app1"}, c...)...)
+			for _, args := range [][]string{{"update", "root@server"}, {"update", "--local"}, {"update", "--local", "--dry-run"}, {"fresh", "--local"}, {"edge", "--local"}, {"status", "--local"}} {
+				s.refusesCredentials(c[0]+" contains credentials", serverScript, args...)
+			}
+		}
+	})
+
+	// Only the upload can ask before the change, and scp may have dropped its
+	// execute permission.
+	t.Run("the upload asks before the change", func(t *testing.T) {
+		s := setupFreshLive(t)
+		s.change(func(st *state) { st.OldCurl, st.NoProbe = true, []string{"v1"} })
+		s.binaries("v2")
+		for _, arch := range []string{"amd64", "arm64"} {
+			s.must(os.Chmod(s.local+"/dist/okproxy-linux-"+arch, 0o644))
+		}
+		s.contains(s.ok(serverScript, "update", "--local", "--dry-run"), "Dry run")
+		s.ok(serverScript, "update", "--local")
+
+		// But never one that does not match its checksum.
+		s.binaries("v3")
+		s.fault("truncate upload", 2)
+		for _, args := range [][]string{{"update", "root@server", "--dry-run"}, {"update", "root@server"}} {
+			s.forgetCalls()
+			s.fails("the upload is damaged", serverScript, args...)
+			s.lacks(s.calls(), "okproxy probe", "systemctl stop")
+		}
+	})
+
+	// The gate must ask with a release that can, also when it goes back to one
+	// that cannot.
+	t.Run("update --previous to a release without probe", func(t *testing.T) {
+		s := setupFreshLive(t)
+		s.change(func(st *state) { st.NoProbe = []string{"v1"} })
+		s.binaries("v2")
+		s.ok(serverScript, "update", "--local")
+		s.change(func(st *state) { st.OldCurl = true })
+		s.ok(serverScript, "update", "--previous", "--local")
 	})
 
 	t.Run("rejects unknown-domain 404", func(t *testing.T) {
@@ -1417,14 +1492,14 @@ func TestServerFreshRealBinaryHomeless(t *testing.T) {
 
 		// Verify actual permissions on all created paths and ownership calls.
 		for rel, wantMode := range map[string]os.FileMode{
-			"/opt/okproxy-go":                                 0o755,
-			"/opt/okproxy-go/deploy":                          0o700,
-			"/opt/okproxy-go/deploy.log":                      0o600,
-			"/opt/okproxy-go/current/bin/okproxy":             0o755,
-			"/var/lib/okproxy":                                0o755,
-			"/var/lib/okproxy/acme":                           0o700,
-			"/var/lib/okproxy/server.okproxy":                 0o600,
-			"/var/lib/okproxy/registry.json":                  0o644,
+			"/opt/okproxy-go":                                  0o755,
+			"/opt/okproxy-go/deploy":                           0o700,
+			"/opt/okproxy-go/deploy.log":                       0o600,
+			"/opt/okproxy-go/current/bin/okproxy":              0o755,
+			"/var/lib/okproxy":                                 0o755,
+			"/var/lib/okproxy/acme":                            0o700,
+			"/var/lib/okproxy/server.okproxy":                  0o600,
+			"/var/lib/okproxy/registry.json":                   0o644,
 			"/usr/local/lib/systemd/system/okproxy-go.service": 0o644,
 		} {
 			info, err := os.Stat(s.root + rel)

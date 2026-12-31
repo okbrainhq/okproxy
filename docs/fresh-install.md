@@ -8,6 +8,15 @@ HTTPS redirect), `443` (HTTPS / HTTP/2 with automatic Let's Encrypt
 certificates), and `9443` (PQ-hybrid mTLS tunnel). No Node, Caddy, or legacy
 mode is installed or needed.
 
+> **Before you start: port 443 accepts only post-quantum hybrid key exchange**
+> (TLS 1.3 with `X25519MLKEM768` or `SecP384r1MLKEM1024`), without a fallback or
+> an option for one. Your websites will **not** work for older browsers, nor for
+> command line tools, webhooks, crawlers or monitors without ML-KEM support.
+> Check the ones you depend on against
+> [the list](pq-security.md#public-https-who-can-connect) first. The website
+> certificates themselves stay classical until public CAs issue post-quantum
+> ones.
+
 ## 1. Separate Hostnames and DNS
 
 Pick **new hostnames** that do not collide with any live service you want to
@@ -215,7 +224,7 @@ SCOPE=system                           # or SCOPE=user (no sudo)
 # Leave OLD_UNIT empty for an independent Go service.
 # Leave CHECK_URL empty until app1.new.example.com DNS points to the new server.
 # CHECK_URL=https://app1.new.example.com/
-# CHECK_STATUS=200                     # optional; default expects 2xx/3xx and full curl transfer
+# CHECK_STATUS=200                     # optional; default expects 2xx/3xx and a complete answer
 ```
 
 Install directly on the client host (`--local`) or via SSH:
@@ -236,9 +245,11 @@ Native `--edge` begins background ACME HTTP-01 certificate issuance on port 80
 as soon as a domain appears in `/var/lib/okproxy/registry.json` (and stores
 issued certificates under `/var/lib/okproxy/acme`), so make sure DNS for
 `app1.new.example.com` points to the new server before or right when publishing
-the registry. Then verify `https://app1.new.example.com/` in a browser or with
-`curl` (see [docs/client-rollout.md](client-rollout.md) for full one-client
-cutover and single-client rollback steps).
+the registry. Then verify `https://app1.new.example.com/` in a current browser or with
+`okproxy probe https://app1.new.example.com/`. An error from `curl` may only mean
+that it has no ML-KEM (OpenSSL before 3.5), which okproxy requires. See
+[docs/client-rollout.md](client-rollout.md) for full one-client cutover and
+single-client rollback steps.
 
 Fresh Linux client paths (leaving any legacy `~/.okproxy` and `okproxy-client-*`
 units untouched):
@@ -270,8 +281,11 @@ scripts/deploy/server-go.sh update --local
   runs in bootstrap mode and gates on server health.
 - Once clients are connected, `update` requires both `LIVE_DOMAINS` and
   `EXPECT_SESSIONS` to be set.
-- Website checks require `curl` exit code `0` (complete transfer), reject
-  okproxy's own router errors (`Unknown tunnel domain`, `Tunnel client not
+- Website checks use `okproxy probe`, because the `curl` of many servers has no
+  post-quantum key exchange. Only if no installed release has that command do they
+  use `curl`; if that has no ML-KEM either, they stop with `cannot check the
+  website from this machine` rather than report an outage. They require a
+  complete transfer, reject okproxy's own router errors (`Unknown tunnel domain`, `Tunnel client not
   connected`), and default to `2xx`/`3xx`. For apps with a health endpoint or
   intentional `401`/`403`, set `LIVE_CHECKS`:
 

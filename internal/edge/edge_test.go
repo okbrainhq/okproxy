@@ -137,7 +137,8 @@ func waitFor(t *testing.T, what string, ok func() bool) {
 }
 
 func (r *running) tlsConfig(name string, protos ...string) *tls.Config {
-	return &tls.Config{ServerName: name, RootCAs: r.ca.Roots, Time: r.now, NextProtos: protos}
+	return &tls.Config{ServerName: name, RootCAs: r.ca.Roots, Time: r.now, NextProtos: protos,
+		CurvePreferences: []tls.CurveID{tls.X25519MLKEM768, tls.SecP384r1MLKEM1024}} // whatever GODEBUG says
 }
 
 func (r *running) dial(name string, protos ...string) (*tls.Conn, error) {
@@ -266,29 +267,75 @@ func TestIssuesAndServes(t *testing.T) {
 	})
 }
 
-func TestTLSVersionsAndGroups(t *testing.T) {
+func TestHybridKeyExchange(t *testing.T) {
 	t.Parallel()
 	r := newWorld(t, domain).start()
 	r.waitCertificate(domain)
-	for _, group := range []tls.CurveID{tls.X25519, tls.CurveP256, tls.CurveP384, tls.SecP384r1MLKEM1024} {
-		config := r.tlsConfig(domain)
-		config.CurvePreferences = []tls.CurveID{group}
-		if conn, err := tls.Dial("tcp", r.secure, config); err != nil {
-			t.Errorf("%v: %v", group, err)
-		} else {
-			conn.Close()
+	for _, group := range []tls.CurveID{tls.X25519MLKEM768, tls.SecP384r1MLKEM1024} {
+		for _, http2 := range []bool{false, true} {
+			c := r.client(domain, http2)
+			c.Transport.(*http.Transport).TLSClientConfig.CurvePreferences = []tls.CurveID{group}
+			res, body := get(t, c, "https://"+domain+"/")
+			if res.StatusCode != 200 || body != res.Proto+" "+domain || (res.ProtoMajor == 2) != http2 {
+				t.Errorf("%v, http2=%v: %d %q", group, http2, res.StatusCode, body)
+			}
+			if res.TLS.Version != tls.VersionTLS13 || res.TLS.CurveID != group {
+				t.Errorf("%v, http2=%v: got %s with %v", group, http2, tls.VersionName(res.TLS.Version), res.TLS.CurveID)
+			}
 		}
 	}
-	for version, ok := range map[uint16]bool{tls.VersionTLS11: false, tls.VersionTLS12: true, tls.VersionTLS13: true} {
-		config := r.tlsConfig(domain)
-		config.MinVersion, config.MaxVersion = tls.VersionTLS10, version
-		conn, err := tls.Dial("tcp", r.secure, config)
-		if (err == nil) != ok {
-			t.Errorf("%s: %v", tls.VersionName(version), err)
+	// A client whose key shares are only for groups that the edge refuses, but
+	// that also offers an accepted one, is asked again (HelloRetryRequest).
+	config := r.tlsConfig(domain)
+	config.CurvePreferences = []tls.CurveID{tls.SecP256r1MLKEM768, tls.CurveP256, tls.SecP384r1MLKEM1024}
+	conn, err := tls.Dial("tcp", r.secure, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if cs := conn.ConnectionState(); !cs.HelloRetryRequest || cs.CurveID != tls.SecP384r1MLKEM1024 {
+		t.Errorf("HelloRetryRequest %v, chose %v", cs.HelloRetryRequest, cs.CurveID)
+	}
+}
+
+// There is no classical fallback. Every refusal must come from the server, and
+// because of the key exchange or the version, not of anything else.
+func TestClassicalClientsAreRefused(t *testing.T) {
+	t.Parallel()
+	r := newWorld(t, domain).start()
+	r.waitCertificate(domain)
+	refused := func(name, want string, change func(*tls.Config)) {
+		t.Helper()
+		for _, proto := range []string{"", "http/1.1", "h2"} {
+			config := r.tlsConfig(domain)
+			if proto != "" {
+				config.NextProtos = []string{proto}
+			}
+			change(config)
+			conn, err := tls.Dial("tcp", r.secure, config)
+			if err == nil {
+				conn.Close()
+				t.Errorf("%s, ALPN %q: accepted", name, proto)
+			} else if !strings.Contains(err.Error(), "remote error: tls: "+want) {
+				t.Errorf("%s, ALPN %q: %v, want %s", name, proto, err, want)
+			}
 		}
-		if err == nil {
-			conn.Close()
-		}
+	}
+	all := []tls.CurveID{tls.X25519, tls.CurveP256, tls.CurveP384, tls.CurveP521}
+	for _, group := range all {
+		refused(group.String(), "handshake failure", func(c *tls.Config) { c.CurvePreferences = []tls.CurveID{group} })
+	}
+	refused("all classical groups", "handshake failure", func(c *tls.Config) { c.CurvePreferences = all })
+	for _, version := range []uint16{tls.VersionTLS10, tls.VersionTLS11, tls.VersionTLS12} {
+		refused(tls.VersionName(version), "protocol version not supported", func(c *tls.Config) {
+			c.MinVersion, c.MaxVersion, c.CurvePreferences = tls.VersionTLS10, version, all
+		})
+	}
+	// The policy is the same whoever asks and whatever the name is.
+	config := r.server.tlsConfig()
+	if want := []tls.CurveID{tls.X25519MLKEM768, tls.SecP384r1MLKEM1024}; config.MinVersion != tls.VersionTLS13 ||
+		!reflect.DeepEqual(config.CurvePreferences, want) || config.GetConfigForClient != nil {
+		t.Errorf("TLS policy: %+v", config)
 	}
 }
 

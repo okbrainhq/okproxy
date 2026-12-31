@@ -276,10 +276,54 @@ func TestClientDryRun(t *testing.T) {
 }
 
 func TestClientWebsiteChecks(t *testing.T) {
-	t.Run("rejects partial transfer (curl exit 18 with 200)", func(t *testing.T) {
+	t.Run("asks without curl", func(t *testing.T) {
+		s := newClient(t, "system")
+		s.change(func(st *state) { st.OldCurl = true })
+		s.ok(clientScript, "install")
+		s.contains(s.calls(), " https://a0.example.com/")
+		s.lacks(s.calls(), "curl ")
+		s.expectClient("system", "new")
+	})
+
+	t.Run("a curl without hybrid key exchange is no outage", func(t *testing.T) {
+		s := newClient(t, "system")
+		s.change(func(st *state) { st.OldCurl, st.NoProbe = true, []string{"v1"} })
+		out := s.fails("this curl has no post-quantum key exchange", clientScript, "install")
+		s.contains(out, "cannot check the website from this machine", "does not mean that the website is down")
+		s.lacks(out, "the address does not work", "Switching from")
+		s.expectClient("system", "old")
+	})
+
+	t.Run("refuses credentials before any change", func(t *testing.T) {
+		s := newClient(t, "system")
+		for url, want := range map[string]string{
+			"https://me:s3cret@a0.example.com/": "CHECK_URL contains credentials", "https://me:s3/s3cret@a0.example.com/": "CHECK_URL contains credentials",
+			"me:s3cret@a0.example.com": "CHECK_URL contains credentials", "s3cret.example.com": "CHECK_URL must start with http:// or https://",
+		} {
+			s.useClient("CHECK_URL", url)
+			for _, args := range [][]string{{"install"}, {"install", "--dry-run"}, {"install", "--local"}, {"update"}, {"uninstall"}, {"status"}} {
+				s.refusesCredentials(want, clientScript, args...)
+			}
+		}
+		s.expectClient("system", "old")
+		// As the message says: without them, 401 is fine.
+		s.fault("curl returns 401", -1)
+		s.useClient("CHECK_STATUS", "401")
+		s.ok(clientScript, "install")
+	})
+
+	t.Run("a release without probe uses curl", func(t *testing.T) {
+		s := newClient(t, "system")
+		s.change(func(st *state) { st.NoProbe = []string{"v1"} })
+		s.fault("curl partial body", -1)
+		s.fails("transfer failed (curl exit 18, status 200)", clientScript, "install")
+		s.expectClient("system", "old")
+	})
+
+	t.Run("rejects partial transfer (status 200)", func(t *testing.T) {
 		s := newClient(t, "system")
 		s.fault("curl partial body", -1)
-		out := s.fails("transfer failed (curl exit 18, status 200)", clientScript, "install")
+		out := s.fails("transfer failed (okproxy probe exit 1, status 200)", clientScript, "install")
 		s.contains(out, "The old state is back.")
 		s.expectClient("system", "old")
 	})

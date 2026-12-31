@@ -31,6 +31,9 @@ type site struct {
 	plain, secure string
 }
 
+// edgeGroups is explicit so that the tests do not depend on GODEBUG=tlsmlkem=0.
+var edgeGroups = []tls.CurveID{tls.X25519MLKEM768, tls.SecP384r1MLKEM1024}
+
 func newSite(t *testing.T) *site {
 	t.Helper()
 	if runtime.GOOS == "darwin" {
@@ -61,7 +64,7 @@ func (s *site) serveEdge() {
 
 // visit returns a browser for HTTPS. HTTP/2 is what most browsers speak.
 func (s *site) visit(host string, http2 bool) *browser {
-	c := &tls.Config{ServerName: host, RootCAs: s.authority.Roots, NextProtos: []string{"http/1.1"}}
+	c := &tls.Config{ServerName: host, RootCAs: s.authority.Roots, NextProtos: []string{"http/1.1"}, CurvePreferences: edgeGroups}
 	dial := func() (net.Conn, error) { return tls.Dial("tcp", s.secure, c) }
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(!http2)
@@ -70,7 +73,7 @@ func (s *site) visit(host string, http2 bool) *browser {
 		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, network, s.secure)
 		},
-		TLSClientConfig: &tls.Config{RootCAs: s.authority.Roots}, Protocols: protocols, DisableCompression: true, MaxIdleConnsPerHost: 32,
+		TLSClientConfig: &tls.Config{RootCAs: s.authority.Roots, CurvePreferences: edgeGroups}, Protocols: protocols, DisableCompression: true, MaxIdleConnsPerHost: 32,
 	}
 	s.Cleanup(transport.CloseIdleConnections)
 	return &browser{world: s.world, host: host, proto: "https", forwardedFor: "127.0.0.1", dial: dial, client: &http.Client{Transport: transport, Timeout: 5 * time.Minute}}
@@ -104,6 +107,25 @@ func TestEdge(t *testing.T) {
 	res, _, err := h2.do("GET", "/hello", nil)
 	if err != nil || res.Proto != "HTTP/2.0" || res.Header.Get("Strict-Transport-Security") == "" || res.TLS.CurveID != tls.X25519MLKEM768 {
 		t.Errorf("HTTP/2: %v, %v", res, err)
+	}
+
+	// Only hybrid key exchange, and no classical fallback.
+	for _, c := range []struct {
+		version uint16
+		group   tls.CurveID
+		ok      bool
+	}{
+		{tls.VersionTLS13, tls.X25519MLKEM768, true}, {tls.VersionTLS13, tls.SecP384r1MLKEM1024, true},
+		{tls.VersionTLS13, tls.X25519, false}, {tls.VersionTLS13, tls.CurveP256, false}, {tls.VersionTLS13, tls.CurveP384, false},
+		{tls.VersionTLS12, tls.X25519, false},
+	} {
+		conn, err := tls.Dial("tcp", s.secure, &tls.Config{ServerName: domain, RootCAs: s.authority.Roots, MaxVersion: c.version, CurvePreferences: []tls.CurveID{c.group}})
+		if (err == nil) != c.ok {
+			t.Errorf("%s with %v: %v", tls.VersionName(c.version), c.group, err)
+		}
+		if err == nil {
+			conn.Close()
+		}
 	}
 
 	// Port 80 has only the redirect.

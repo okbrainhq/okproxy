@@ -99,9 +99,12 @@ Browsers use separate names. Move one row at a time, in either order:
 6. **Switch and verify.** Change only this app's DNS to the new host. Check
    all A/AAAA records and CNAME targets; don't move a shared alias or wildcard.
    A connected tunnel doesn't prove public HTTPS. Check the certificate and
-   expected app response from outside, e.g. `curl -v https://azero.example.com/`
-   without `-k`. Confirm the peer IP is the new host, try a real app operation
-   and a live stream if applicable, and recheck earlier domains. If TLS fails,
+   expected app response from outside, e.g. `okproxy probe https://azero.example.com/`,
+   or `curl -v` without `-k`. That curl needs ML-KEM (OpenSSL 3.5 or newer): the
+   new edge accepts only post-quantum hybrid key exchange, so older browsers and
+   tools, webhooks, crawlers and monitors without it stop working for this name
+   ([list](pq-security.md#public-https-who-can-connect)). Confirm the peer IP is
+   the new host, try a real app operation and a live stream if applicable, and recheck earlier domains. If TLS fails,
    check DNS, port 80 and the edge log's `nextAttempt`. Keep both paths while
    caches drain. Verify client restart and reconnection before retiring just
    its old client. Only then add verified names to `EXPECT_SESSIONS` and

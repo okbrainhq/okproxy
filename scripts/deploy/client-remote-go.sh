@@ -137,8 +137,8 @@ public_works() {
     [ -n "$CHECK_URL" ] || return 0
     body=$(mktemp)
     while :; do
-        if ! http_probe "$body" "$CHECK_URL"; then
-            last_err="$CHECK_URL transfer failed (curl exit $PROBE_RC, status ${PROBE_CODE:-none})"
+        if ! url_probe "$body" "$CHECK_URL"; then
+            last_err="$CHECK_URL transfer failed ($PROBE_ERROR, status ${PROBE_CODE:-none})"
         elif is_tunnel_error_body "$body"; then
             last_err="$CHECK_URL returned tunnel error ($PROBE_CODE)"
         elif status_matches "$PROBE_CODE" "${CHECK_STATUS:-}"; then
@@ -181,7 +181,7 @@ prepare_files() {
 
 # Without a working address before the change, a failure after it means nothing.
 before_change() {
-    public_works 1 || die "the address does not work now, before the change; nothing was changed"
+    public_works 1 || probe_die "the address does not work now, before the change; nothing was changed"
 }
 
 switch() { # "OLD UNITS"
@@ -189,7 +189,7 @@ switch() { # "OLD UNITS"
     if [ -z "${DRY_RUN:-}" ]; then
         say "Waiting for the tunnel (up to 60 s)"
         connected --wait 60s || die "the client did not connect"
-        public_works 10 || die "the address does not work"
+        public_works 10 || probe_die "the address does not work"
         sleep 5
         connected >/dev/null || die "the client did not stay connected"
     fi

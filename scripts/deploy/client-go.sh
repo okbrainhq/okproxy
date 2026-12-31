@@ -46,6 +46,7 @@ DEPLOY_HOST='' SSH_PORT='' DIST=dist CLIENT_NAME='' IDENTITY='' TARGET='' SCOPE=
 OLD_UNIT='' CHECK_URL='' CHECK_STATUS='' MULTIPATH='' PRESERVE_HOST='' PARALLEL_SOCKETS=1
 [ -f "$CONFIG" ] || die "$CONFIG is missing: copy .deploy.client-go.example"
 load_config "$CONFIG"
+[ -z "$CHECK_URL" ] || check_url CHECK_URL "$CHECK_URL"
 IDENTITY=$(expand_tilde "$IDENTITY")
 DIST=$(expand_tilde "$DIST")
 

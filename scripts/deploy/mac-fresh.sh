@@ -290,7 +290,7 @@ do_status() {
         say "Settings:    not configured yet"
     fi
 
-    ui_code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "http://127.0.0.1:$DEFAULT_PORT/" 2>/dev/null || true)
+    ui_code=$(curl -q --noproxy '*' -s -o /dev/null -w '%{http_code}' --max-time 2 "http://127.0.0.1:$DEFAULT_PORT/" 2>/dev/null || true)
     if [ -n "$ui_code" ] && [ "$ui_code" != "000" ]; then
         say "Local UI:    http://127.0.0.1:$DEFAULT_PORT/ (HTTP $ui_code)"
     else

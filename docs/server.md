@@ -49,6 +49,20 @@ included, and gets certificates by ACME. Port 80 must be reachable from the
 internet. Options: `--edge-http-addr` (`:80`), `--edge-https-addr` (`:443`),
 `--edge-state-dir`, `--acme-directory`, `--acme-contact`.
 
+HTTPS requires **TLS 1.3 with a post-quantum hybrid key exchange**,
+`X25519MLKEM768` or `SecP384r1MLKEM1024`. There is no classical fallback and no
+option for one. Older browsers cannot connect, and neither can command line
+tools, webhooks, crawlers or monitors without ML-KEM support. They get a failed
+handshake, not an HTTP status, and the server does not log it, because every
+public port attracts scanners that fail the same way. The
+[list of clients](pq-security.md#public-https-who-can-connect) says who is
+affected. The certificates themselves stay classical (ECDSA) until public CAs
+issue post-quantum ones, and so may the
+[connection to the CA](pq-security.md#the-exception-the-certificate-authority).
+
+This applies only to `--edge`. Behind a proxy, that proxy decides which TLS
+versions and key exchanges it accepts.
+
 To take over the certificates of Caddy, run this once before the first start, as
 the user of the service. It prints the domains and exits:
 
@@ -136,6 +150,24 @@ The output has a line `generation N`, and one line per client that starts with
 `session KEY`. The command also reads the status file of `okproxy client`: then
 0 means `connected`, and the output has a line `state S`.
 
+## Checking a website
+
+```
+okproxy probe [--connect HOST:PORT] [--output FILE] [--timeout 15s] URL
+```
+
+This fetches a website once and prints the status code, or `000` if there was no
+answer or FILE cannot be created. The exit code is 0 only if the whole answer
+arrived and was written to FILE, 1 if not (the reason is on stderr) and 2 for
+wrong options, which print no code. If the answer breaks off or FILE cannot take
+all of it, the code is still that of the answer. A URL with a user name or
+password is refused as a wrong option, and so is any other `@` in it (write
+`%40`): use a public page, or expect the `401`. It does not follow redirects, and
+it always verifies the certificate. `--connect 127.0.0.1:443` asks the server on
+this machine whatever DNS says. Unlike the curl of many systems, it can do the
+key exchange that `--edge` requires. It also offers classical groups, so it
+works with other websites too, and does not prove that a site refuses them.
+
 ## Moving from Node (Legacy In-Place Hosts Only)
 
 > **Brand-new server?** Skip this section and follow
@@ -144,6 +176,7 @@ The output has a line `generation N`, and one line per client that starts with
 > `--legacy-handover` is needed.
 
 `--legacy-dir DIR` accepts the existing Node clients (protocol v2) on the same port.
+They need TLS 1.3 with `X25519MLKEM768`, which is what the Node client always used.
 DIR is a release of the old server, or a symlink to one:
 
 ```
