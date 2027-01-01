@@ -123,6 +123,7 @@ Old in-place migration instructions (`docs/deploy.md` sections 4–5) and
 | [docs/fresh-install.md](docs/fresh-install.md) | **Primary:** brand-new Linux Go `--edge` server (`--local` or SSH), registry publishing, Linux/aZero clients, updates, rollback |
 | [docs/mac-fresh.md](docs/mac-fresh.md) | **Primary (macOS):** side-by-side `OkProxy Go.app` in `~/Applications` (`~/.okproxy-go`, no `sudo`, legacy app untouched) |
 | [docs/client-rollout.md](docs/client-rollout.md) | **Primary:** moving clients (aZero/Linux, macOS) one at a time onto the new server, verification, single-client rollback |
+| [docs/domain-alias.md](docs/domain-alias.md) | One more host name for a running client without a new identity: `ca alias add` / `remove`, setup, rollback, what the web app sees |
 | [docs/pq-security.md](docs/pq-security.md) | Post-quantum security of the tunnel and of public HTTPS, which clients can connect, algorithms, primary-source references, CA operations, stolen-key response |
 | [docs/server.md](docs/server.md) | `okproxy server` flags, modes (`--edge` and `--behind-proxy`), limits, status file |
 | [docs/client.md](docs/client.md) | `okproxy client` flags, multipath, Linux/macOS usage, `--status-fd` status protocol, troubleshooting |

@@ -16,7 +16,7 @@ ends it immediately.
 | File | Read | Notes |
 |---|---|---|
 | `--identity` (`/var/lib/okproxy/server.okproxy`) | at start | from `./okproxy.sh ca issue-server`; restart after a renewal |
-| `--registry` (`/var/lib/okproxy/registry.json`) | at start, then every 5 s | from `./okproxy.sh ca export`; decides who may serve which domain |
+| `--registry` (`/var/lib/okproxy/registry.json`) | at start, then every 5 s | from `./okproxy.sh ca export`; decides who may serve which domain, [aliases](domain-alias.md) included |
 | `--legacy-dir` | see below | only during the move from Node |
 | `--edge-state-dir` (`/var/lib/okproxy/acme`) | by the edge | ACME account, certificates and keys |
 | `--status-file` | written | see below |
@@ -31,6 +31,12 @@ nobody out and brings no revoked client back.
 
 Install the registry with `./okproxy.sh ca export --install PATH` or with a rename, so
 that the server never sees half a file.
+
+The registry can give a client one more host name, an **alias**, without a new
+identity: `./okproxy.sh ca alias add NAME DOMAIN`. Requests for it go to the
+session of that client, and the name gets its certificate like a domain. While
+a client serves only some of the domains of its identity, its alias gets 502.
+See [domain-alias.md](domain-alias.md) for the steps and the way back.
 
 ## Modes
 
@@ -94,7 +100,7 @@ What a browser gets when there is no answer from the target:
 |---|---|
 | 400 | the Host header is not a domain name, or the path is invalid, such as `/100%`; with a Node client also a GET, HEAD, OPTIONS, DELETE or TRACE with a body |
 | 404 `Unknown tunnel domain` | no client is registered for it |
-| 502 `Tunnel client not connected for D` | the client is offline |
+| 502 `Tunnel client not connected for D` | the client is offline; for an [alias](domain-alias.md#rules) also if the client serves only some of its domains |
 | 502 `Bad Gateway` | the client gave up, or its connection broke |
 | 503 | a limit was reached, or the registry cannot be read and does not list the domain |
 | 504 | timeout |
@@ -124,6 +130,7 @@ stop.
   "legacy": {"healthy": false, "error": "why"},
   "sessions": [{
     "key": "dual:<hex serial>", "name": "mac", "domains": ["app.example.com"],
+    "aliases": ["shop.example.net"],
     "since": "...", "activeStreams": 2,
     "lanes": [{"name": "en0", "since": "...", "rttMs": 11.5}]
   }],
@@ -131,8 +138,9 @@ stop.
 }
 ```
 
-`legacy` and `handover` are present only if they are in use. The key of a Node
-client is `legacy:<decimal serial>`.
+`legacy` and `handover` are present only if they are in use, and `aliases` only
+if the session serves one now. The key of a Node client is
+`legacy:<decimal serial>`.
 
 Scripts do not have to parse it:
 
@@ -147,7 +155,8 @@ okproxy status --status-file PATH [--wait 90s] [--expect KEY_OR_NAME]...
 | 2 | wrong options |
 
 The output has a line `generation N`, and one line per client that starts with
-`session KEY`. The command also reads the status file of `okproxy client`: then
+`session KEY`. It lists the domains of the session, and an alias as
+`alias:NAME`. The command also reads the status file of `okproxy client`: then
 0 means `connected`, and the output has a line `state S`.
 
 ## Checking a website

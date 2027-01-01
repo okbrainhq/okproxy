@@ -82,6 +82,26 @@ func checkDomains(domains []string) error {
 	return nil
 }
 
+// checkAliases accepts names in the form of checkDomains that are not among
+// the domains of the same client.
+func checkAliases(aliases, domains []string) error {
+	if len(aliases) == 0 {
+		return nil
+	}
+	if len(aliases) > MaxAliases {
+		return fmt.Errorf("a client can have %d alias, got %d", MaxAliases, len(aliases))
+	}
+	if err := checkDomains(aliases); err != nil {
+		return fmt.Errorf("alias: %w", err)
+	}
+	for _, a := range aliases {
+		if slices.Contains(domains, a) {
+			return fmt.Errorf("alias %q is also a domain of the same client", a)
+		}
+	}
+	return nil
+}
+
 // NormalizeHost returns the one spelling of a tunnel server's host. It accepts
 // a DNS name or an IP address without brackets.
 func NormalizeHost(s string) (string, error) {

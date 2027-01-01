@@ -46,6 +46,7 @@ type SessionStatus struct {
 	Key           string       `json:"key"` // dual:<hex serial> | legacy:<decimal serial>
 	Name          string       `json:"name"`
 	Domains       []string     `json:"domains"`
+	Aliases       []string     `json:"aliases,omitempty"` // names that the registry adds and that are served now
 	Since         time.Time    `json:"since"`
 	ActiveStreams int          `json:"activeStreams"`
 	Lanes         []LaneStatus `json:"lanes"`
@@ -74,7 +75,8 @@ func (h *hub) fill(s *Status) {
 	}
 	s.Sessions = []SessionStatus{}
 	for _, o := range h.sessions {
-		e := SessionStatus{Key: o.cred.key, Name: o.cred.name, Domains: slices.Clone(o.domains), Since: o.since, ActiveStreams: o.activeStreams()}
+		aliases, _ := h.aliases(o)
+		e := SessionStatus{Key: o.cred.key, Name: o.cred.name, Domains: slices.Clone(o.domains), Aliases: aliases, Since: o.since, ActiveStreams: o.activeStreams()}
 		for _, l := range o.wire.Lanes() {
 			e.Lanes = append(e.Lanes, LaneStatus{l.Name, l.Since, float64(l.RTT.Microseconds()) / 1000})
 		}
@@ -85,7 +87,7 @@ func (h *hub) fill(s *Status) {
 	slices.SortFunc(s.Sessions, func(a, b SessionStatus) int { return cmp.Compare(a.Key, b.Key) })
 	for d, t := range h.handover {
 		e := HandoverStatus{Domain: d, Takeovers: t.takeovers, Last: t.at}
-		if holder := h.live(h.routes[d]); holder != nil {
+		if holder := h.serving(d); holder != nil {
 			e.Holder = holder.cred.key
 		}
 		s.Handover = append(s.Handover, e)

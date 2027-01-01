@@ -329,6 +329,9 @@ scripts/deploy/client-go.sh update                 # or: update --local
   Remove the credentials and use a public page, or accept the `401`. Any `@`
   counts: write `%40` in a path. A URL also needs `http://` or `https://`. Paths
   and queries do appear in logs, so put no secret there either.
+- To let one more host name reach a client that already works, add an alias
+  and publish the registry: [domain-alias.md](domain-alias.md). The server
+  must be updated before it gets a registry with an alias.
 - `server-go.sh registry` checks `--registry-generation N` independently of
   unrelated legacy faults and **never** downgrades `registry.json` to an older
   generation on timeout or error (fix by publishing a newer generation).

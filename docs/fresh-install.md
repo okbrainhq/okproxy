@@ -337,6 +337,15 @@ scripts/deploy/server-go.sh registry --local && scripts/deploy/client-go.sh upda
 rm -f ~/app1.okproxy
 ```
 
+**Give a client one more host name** (an alias; the client keeps its identity
+and needs no update — see [domain-alias.md](domain-alias.md) for DNS, checks and
+the way back):
+
+```bash
+./okproxy.sh ca alias add app1 shop.example.net
+scripts/deploy/server-go.sh registry --local
+```
+
 **Revoke a client**:
 
 ```bash
