@@ -50,7 +50,9 @@ with a web page.
 
 `T` is a number of milliseconds or a duration such as `30s`. `0` means no limit.
 
-The target gets `X-Forwarded-For`, `-Host` and `-Proto`. Values that a browser
+The target gets `X-Forwarded-For`, `-Host` and `-Proto`. `X-Forwarded-Host` is
+the public name of the request: a domain of the identity, or the
+[alias](domain-alias.md) that the registry gives this client. Values that a browser
 sends under these names are dropped, and so are `Origin` and `Referer`, except
 for WebSockets. Headers that only concern one connection end there, in both
 directions: `Connection` and every header it names, `Keep-Alive`, `TE` and so on.

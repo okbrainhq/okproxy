@@ -28,6 +28,8 @@ const caUsage = `usage: okproxy ca <command> [flags]
                 --replace [--keep-old]      new keys: clients need new files
   issue-client  --name NAME --domain DOMAIN [--domain ...] --server HOST:PORT [--replace] [--out FILE]
   revoke        NAME|SERIAL
+  alias add     NAME|SERIAL DOMAIN   let this client serve DOMAIN too; its file stays as it is
+  alias remove  DOMAIN
   list
   export        [--install PATH]     print registry.json, or install it atomically
   inspect       FILE                 show the public data of an okproxy file
@@ -58,7 +60,7 @@ func init() { commands["ca"] = runCA }
 func runCA(args []string) error {
 	sub := map[string]func([]string) error{
 		"init": caInit, "issue-server": caIssueServer, "issue-client": caIssueClient,
-		"revoke": caRevoke, "list": caList, "export": caExport, "inspect": caInspect,
+		"revoke": caRevoke, "alias": caAlias, "list": caList, "export": caExport, "inspect": caInspect,
 	}
 	if len(args) > 0 && slices.Contains([]string{"-h", "-help", "--help", "help"}, args[0]) {
 		fmt.Print(caUsage)
@@ -377,6 +379,13 @@ func caIssueClient(args []string) error {
 				fmt.Printf("  %s has no owner any more\n", d)
 			}
 		}
+		for _, a := range old.Aliases {
+			if e, ok := registry.Owner(a); !ok {
+				fmt.Printf("  the alias %s has no owner any more\n", a)
+			} else if slices.Contains(e.Aliases, a) {
+				fmt.Printf("  the alias %s now belongs to the new identity\n", a)
+			}
+		}
 	}
 	fmt.Printf("\nThe server accepts this only after registry generation %d is installed (okproxy ca export).\n", registry.Generation)
 	return nil
@@ -506,12 +515,72 @@ func caRevoke(args []string) error {
 		return err
 	}
 	fmt.Printf("Revoked %s %s %s\n", e.Role, e.Name, e.Serial)
+	for _, a := range e.Aliases {
+		fmt.Printf("The alias %s has no owner any more.\n", a)
+	}
 	if e.Role == pki.RoleServer {
 		fmt.Println("New client files will not accept its keys. Existing files are not changed by this.")
 		printOutdated(next, e.Domains[0], "Until then they still accept the revoked keys")
 	} else {
 		fmt.Printf("This takes effect when registry generation %d is installed on the server (okproxy ca export).\n", next.Generation)
 	}
+	return nil
+}
+
+// caAlias changes which extra name a client may serve. Like revoke, it needs
+// the registry only: the identity of the client does not change.
+func caAlias(args []string) error {
+	if len(args) == 0 || args[0] != "add" && args[0] != "remove" {
+		return errors.New("want okproxy ca alias add NAME|SERIAL DOMAIN, or okproxy ca alias remove DOMAIN")
+	}
+	add := args[0] == "add"
+	f := newCAFlags("alias "+args[0], false)
+	positional := 1
+	if add {
+		positional = 2
+	}
+	if err := f.parse(args[1:], positional); err != nil {
+		return err
+	}
+	unlock, err := f.lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	registry, err := pki.LoadRegistry(f.path(registryName))
+	if err != nil {
+		return err
+	}
+	var (
+		next *pki.Registry
+		e    pki.Entry
+	)
+	if add {
+		if e, err = findIdentity(registry, f.Arg(0)); err == nil {
+			next, err = registry.AddAlias(e.Serial, f.Arg(1), time.Now())
+		}
+	} else {
+		next, e, err = registry.RemoveAlias(f.Arg(0))
+	}
+	if err != nil {
+		return err
+	}
+	alias, _ := pki.NormalizeDomain(f.Arg(positional - 1)) // valid, or the registry had refused it
+	did := "removed the alias " + alias + " from"
+	if add {
+		did = "added the alias " + alias + " to"
+	}
+	if err := writeRegistry(f.path(registryName), next); err != nil {
+		if errors.Is(err, pki.ErrDirSync) {
+			return fmt.Errorf("%s client %s %s in registry generation %d, but syncing its directory failed (%w); inspect %s before exporting", did, e.Name, e.Serial, next.Generation, err, f.path(registryName))
+		}
+		return err
+	}
+	fmt.Printf("%s%s client %s %s\n", strings.ToUpper(did[:1]), did[1:], e.Name, e.Serial)
+	if add {
+		fmt.Printf("The server sends requests for %s to this client. The client needs no new file.\n", alias)
+	}
+	fmt.Printf("This takes effect when registry generation %d is installed on the server (okproxy ca export).\n", next.Generation)
 	return nil
 }
 
@@ -689,7 +758,11 @@ func printRegistry(r *pki.Registry) error {
 		case !e.Active(now.Add(renewWarning)):
 			status = "renew soon"
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", e.Serial, e.Role, e.Name, status, e.NotAfter.Format(time.DateOnly), strings.Join(e.Domains, ","))
+		domains := strings.Join(e.Domains, ",")
+		for _, a := range e.Aliases {
+			domains += ",alias:" + a
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", e.Serial, e.Role, e.Name, status, e.NotAfter.Format(time.DateOnly), domains)
 	}
 	return w.Flush()
 }

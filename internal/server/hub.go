@@ -216,7 +216,11 @@ func (h *hub) tryAdmit(c *credential, init *clientInit, conn net.Conn) (older *s
 			h.claim(d, s)
 		}
 		h.enforce() // an owner that connects ends all claims of legacy clients to its domains
-		h.log.Info("client connected", "client", c.key, "name", c.name, "domains", domains, "remote", conn.RemoteAddr().String())
+		aliases, withheld := h.aliases(s)
+		h.log.Info("client connected", "client", c.key, "name", c.name, "domains", domains, "aliases", aliases, "remote", conn.RemoteAddr().String())
+		if len(withheld) > 0 {
+			h.log.Warn("alias not served: the client asked for only some of its domains", "client", c.key, "name", c.name, "aliases", withheld, "domains", domains)
+		}
 	}
 	h.changed()
 	return nil, ""
@@ -281,6 +285,7 @@ func (h *hub) standing(c *credential) string {
 // grant returns which of the requested domains c may serve now. For a legacy
 // client it leaves out those that have an owner in the registry. If the domain
 // was named for handover, they are left out only while the owner is connected.
+// An alias is never handed over: only the session of its client serves it.
 func (h *hub) grant(c *credential, requested []string) (domains []string, refusal string) {
 	if len(requested) == 0 {
 		requested = c.domains
@@ -294,7 +299,7 @@ func (h *hub) grant(c *credential, requested []string) (domains []string, refusa
 		if c.dual() && (!owned || owner.Serial != c.peer.Serial) {
 			return nil, refusedUnknown
 		}
-		if !c.dual() && owned && (h.handover[d] == nil || h.live(h.sessions[dualKey(owner.Serial)]) != nil) {
+		if !c.dual() && owned && (h.handover[d] == nil || slices.Contains(owner.Aliases, d) || h.live(h.sessions[dualKey(owner.Serial)]) != nil) {
 			refusal = refusedDomainActive
 			continue
 		}
@@ -355,6 +360,44 @@ func (h *hub) enforce() {
 	}
 }
 
+// serving returns the live session that answers for domain. An alias has no
+// route of its own: it goes to the session of the client that the registry
+// gives it to. So a registry that adds, moves or removes an alias takes effect
+// at once, and no client can claim one.
+func (h *hub) serving(domain string) *session {
+	if s := h.live(h.routes[domain]); s != nil {
+		return s
+	}
+	if e, ok := h.registry.Owner(domain); ok && slices.Contains(e.Aliases, domain) {
+		if s := h.live(h.sessions[dualKey(e.Serial)]); s != nil && servesAll(s, e) {
+			return s
+		}
+	}
+	return nil
+}
+
+// servesAll reports whether s serves every domain of its identity. Only then
+// is it clear where an alias belongs: a client that asked for some of its
+// domains has a target for those, which may be the wrong one for the alias.
+// The domains of a session are distinct and all in the identity.
+func servesAll(s *session, e pki.Entry) bool { return len(s.domains) == len(e.Domains) }
+
+// aliases returns the names that s serves beyond those it asked for, and the
+// ones it would serve if it had asked for all its domains.
+func (h *hub) aliases(s *session) (served, withheld []string) {
+	if !s.cred.dual() {
+		return nil, nil
+	}
+	e, ok := h.registry.Lookup(s.cred.peer.Serial)
+	if !ok || !e.Active(time.Now()) {
+		return nil, nil
+	}
+	if !servesAll(s, e) {
+		return nil, e.Aliases
+	}
+	return e.Aliases, nil
+}
+
 func (h *hub) known(domain string) bool {
 	if _, ok := h.registry.Owner(domain); ok {
 		return true
@@ -411,7 +454,7 @@ func (h *hub) logHealth(what string, before, now error) {
 func (h *hub) route(domain string) (s *session, status int, text string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if s := h.live(h.routes[domain]); s != nil {
+	if s := h.serving(domain); s != nil {
 		return s, 0, ""
 	}
 	if h.known(domain) {
@@ -432,7 +475,7 @@ func notConnected(domain string) string {
 func (h *hub) allowed(domain string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.known(domain) || h.live(h.routes[domain]) != nil
+	return h.known(domain) || h.serving(domain) != nil
 }
 
 // domains lists every domain for which allowed is true.

@@ -108,7 +108,11 @@ func serverSummary(s *server.Status) string {
 	fmt.Fprintf(&b, "server %s, pid %d, updated %s\n", s.Mode, s.PID, s.Updated.Format(time.RFC3339))
 	fmt.Fprintf(&b, "generation %d\n", s.Registry.Generation)
 	for _, e := range s.Sessions {
-		fmt.Fprintf(&b, "session %s %s: %s, %d lane(s), %d active, since %s\n", e.Key, e.Name, strings.Join(e.Domains, " "),
+		names := strings.Join(e.Domains, " ")
+		for _, a := range e.Aliases {
+			names += " alias:" + a
+		}
+		fmt.Fprintf(&b, "session %s %s: %s, %d lane(s), %d active, since %s\n", e.Key, e.Name, names,
 			len(e.Lanes), e.ActiveStreams, e.Since.Format(time.RFC3339))
 	}
 	for _, h := range s.Handover {

@@ -532,6 +532,7 @@ func FuzzParseRegistry(f *testing.F) {
 	}
 	f.Add(must(r.Encode()))
 	f.Add(must(must(r.Revoke(w.client.Serial)).Encode()))
+	f.Add(must(must(r.AddAlias(w.client.Serial, "alias.example.test", w.now)).Encode()))
 	f.Add([]byte(`{"okproxyRegistry":1,"generation":1,"entries":[]}`))
 	f.Fuzz(func(t *testing.T, data []byte) {
 		r, err := ParseRegistry(data)

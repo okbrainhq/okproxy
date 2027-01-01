@@ -30,7 +30,7 @@ func TestProgram(t *testing.T) {
 		t.Fatalf("%v\n%s", err, out)
 	}
 	for name, test := range map[string]func(*caTool){
-		"ca end to end": testCAEndToEnd, "ca unencrypted": testCAUnencrypted, "ca without home": testCAWithoutHome, "ca server keys": testCAServerKeys, "ca refuses": testCARefuses, "list shows expiry": testListShowsExpiry, "command table": testCommandTable, "server": testServer,
+		"ca end to end": testCAEndToEnd, "ca unencrypted": testCAUnencrypted, "ca without home": testCAWithoutHome, "ca server keys": testCAServerKeys, "ca refuses": testCARefuses, "ca alias": testCAAlias, "list shows expiry": testListShowsExpiry, "command table": testCommandTable, "server": testServer,
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

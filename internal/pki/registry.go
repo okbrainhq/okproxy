@@ -17,6 +17,9 @@ const maxRegistrySize = 8 << 20
 // ErrOwned means that another active client has the name or one of the domains.
 var ErrOwned = errors.New("already has this name or one of these domains")
 
+// MaxAliases is how many aliases a client may have.
+const MaxAliases = 1
+
 // ErrServerExists means that the host has a server identity that is not revoked.
 var ErrServerExists = errors.New("already has a server identity")
 
@@ -24,6 +27,7 @@ var ErrServerExists = errors.New("already has a server identity")
 type Entry struct {
 	Serial, Name, Role        string
 	Domains                   []string // sorted; for a server its one host
+	Aliases                   []string // client: more names that the registry lets it serve, sorted; see AddAlias
 	PQKeyHash, ClassicKeyHash [48]byte // SHA-384 of SubjectPublicKeyInfo
 	NotAfter                  time.Time
 	Revoked                   bool
@@ -48,10 +52,15 @@ func (e Entry) check() error {
 		if err := checkDomains(e.Domains); err != nil {
 			return err
 		}
+		if err := checkAliases(e.Aliases, e.Domains); err != nil {
+			return err
+		}
 	case e.Role != RoleServer:
 		return fmt.Errorf("unknown role %q", e.Role)
 	case len(e.Domains) != 1:
 		return errors.New("a server needs exactly one host name or address")
+	case len(e.Aliases) != 0:
+		return errors.New("a server cannot have an alias")
 	default:
 		if h, err := NormalizeHost(e.Domains[0]); err != nil || h != e.Domains[0] {
 			return fmt.Errorf("host %q is not in normal form", e.Domains[0])
@@ -73,7 +82,7 @@ type Registry struct {
 
 	entries  []Entry // in the order of issuance
 	bySerial map[string]int
-	byDomain map[string]int // clients that are not revoked
+	byDomain map[string]int // domains and aliases of clients that are not revoked
 }
 
 // NewRegistry returns the registry of a new CA.
@@ -115,11 +124,13 @@ func newRegistry(generation uint64, entries []Entry) (*Registry, error) {
 		}
 		// Expired owners count too. The rule then does not depend on the
 		// clock, and Add revokes an expired owner that gets a successor.
-		for _, d := range e.Domains {
-			if _, dup := r.byDomain[d]; dup {
-				return nil, fmt.Errorf("domain %s has two owners", d)
+		for _, names := range [][]string{e.Domains, e.Aliases} {
+			for _, d := range names {
+				if _, dup := r.byDomain[d]; dup {
+					return nil, fmt.Errorf("domain %s has two owners", d)
+				}
+				r.byDomain[d] = i
 			}
-			r.byDomain[d] = i
 		}
 	}
 	return r, nil
@@ -127,7 +138,7 @@ func newRegistry(generation uint64, entries []Entry) (*Registry, error) {
 
 func (r *Registry) entry(i int) Entry {
 	e := r.entries[i]
-	e.Domains, e.ServerPins = slices.Clone(e.Domains), slices.Clone(e.ServerPins)
+	e.Domains, e.Aliases, e.ServerPins = slices.Clone(e.Domains), slices.Clone(e.Aliases), slices.Clone(e.ServerPins)
 	return e
 }
 
@@ -140,7 +151,8 @@ func (r *Registry) Lookup(serial string) (Entry, bool) {
 	return r.entry(i), true
 }
 
-// Owner returns the one client that may serve the normalized domain now.
+// Owner returns the one client that may serve the normalized domain now. The
+// domain is in its certificate, or it is one of its aliases.
 func (r *Registry) Owner(domain string) (Entry, bool) {
 	i, ok := r.byDomain[domain]
 	if !ok || !r.entries[i].Active(time.Now()) {
@@ -149,7 +161,7 @@ func (r *Registry) Owner(domain string) (Entry, bool) {
 	return r.entry(i), true
 }
 
-// Domains returns the sorted names that have an owner now.
+// Domains returns the sorted names that have an owner now, aliases included.
 func (r *Registry) Domains() []string {
 	var out []string
 	now := time.Now()
@@ -179,6 +191,11 @@ func (r *Registry) Entries() []Entry {
 // exclusive because a client locks its identity by name: two identities with
 // one name could not run on the same machine.
 //
+// A client that takes over from an entry of the same name also takes its
+// aliases: renewing an identity must not take a website down. Other aliases
+// end with the entry they belong to. A domain that is the alias of a client
+// which stays is refused, also with replace.
+//
 // A server with the keys of a valid entry is its renewal. Other keys for a host
 // that has a server are ErrServerExists unless replace is set, also when that
 // server is expired: its clients would reject the new keys, so nobody should
@@ -207,14 +224,26 @@ func (r *Registry) Add(e Entry, replace bool, now time.Time) (*Registry, []Entry
 			}
 		default:
 			if !overlap(*old, e) {
+				if i := slices.IndexFunc(old.Aliases, func(a string) bool { return slices.Contains(e.Domains, a) }); i >= 0 {
+					return nil, nil, fmt.Errorf("%s is an alias of client %s (serial %s): remove the alias first", old.Aliases[i], old.Name, old.Serial)
+				}
 				continue
 			}
 			if old.Active(now) && !replace {
 				return nil, nil, fmt.Errorf("client %s (%s, serial %s) %w", old.Name, strings.Join(old.Domains, ", "), old.Serial, ErrOwned)
 			}
+			if old.Name == e.Name { // at most one entry: names are exclusive
+				for _, a := range old.Aliases {
+					if !slices.Contains(e.Domains, a) && !slices.Contains(e.Aliases, a) {
+						e.Aliases = append(slices.Clone(e.Aliases), a)
+					}
+				}
+				slices.Sort(e.Aliases)
+			}
 		}
 		old.Revoked = true
-		revoked = append(revoked, *old)
+		revoked = append(revoked, *old) // with its aliases, for the caller
+		old.Aliases = nil
 	}
 	next, err := r.with(entries, e)
 	return next, revoked, err
@@ -230,7 +259,7 @@ func (r *Registry) AddNextServer(e Entry) (*Registry, error) {
 }
 
 func (r *Registry) with(entries []Entry, e Entry) (*Registry, error) {
-	e.Domains, e.ServerPins = slices.Clone(e.Domains), slices.Clone(e.ServerPins)
+	e.Domains, e.Aliases, e.ServerPins = slices.Clone(e.Domains), slices.Clone(e.Aliases), slices.Clone(e.ServerPins)
 	return newRegistry(r.Generation+1, append(entries, e))
 }
 
@@ -306,7 +335,60 @@ func overlap(a, b Entry) bool {
 	return a.Name == b.Name || slices.ContainsFunc(a.Domains, func(d string) bool { return slices.Contains(b.Domains, d) })
 }
 
-// Revoke marks an identity as revoked. There is no way back.
+// AddAlias lets the client with this serial serve one more exact name, without
+// a new identity: its certificate and keys stay as they are. The server routes
+// the alias to the session of that client, and the client cannot ask for it.
+// An alias is subject to the same rule as a domain: one owner.
+func (r *Registry) AddAlias(serial, alias string, now time.Time) (*Registry, error) {
+	i, ok := r.bySerial[serial]
+	if !ok {
+		return nil, fmt.Errorf("unknown serial %q", serial)
+	}
+	if e := r.entries[i]; e.Role != RoleClient || !e.Active(now) {
+		return nil, fmt.Errorf("serial %s is not a valid client: only a client that is neither revoked nor expired can get an alias", serial)
+	}
+	names, err := normalizeDomains([]string{alias})
+	if err != nil {
+		return nil, err
+	}
+	alias = names[0]
+	if j, taken := r.byDomain[alias]; taken {
+		o := r.entries[j]
+		return nil, fmt.Errorf("%s is already a domain or an alias of client %s (serial %s)", alias, o.Name, o.Serial)
+	}
+	entries := r.Entries()
+	e := &entries[i]
+	if len(e.Aliases) >= MaxAliases {
+		return nil, fmt.Errorf("client %s already has the alias %s: remove it first", e.Name, strings.Join(e.Aliases, ", "))
+	}
+	e.Aliases = append(e.Aliases, alias)
+	slices.Sort(e.Aliases)
+	return newRegistry(r.Generation+1, entries)
+}
+
+// RemoveAlias takes an alias away and returns the client that had it.
+func (r *Registry) RemoveAlias(alias string) (*Registry, Entry, error) {
+	alias, err := NormalizeDomain(alias)
+	if err != nil {
+		return nil, Entry{}, err
+	}
+	i, ok := r.byDomain[alias]
+	if !ok {
+		return nil, Entry{}, fmt.Errorf("no client has the alias %s", alias)
+	}
+	entries := r.Entries()
+	e := &entries[i]
+	j := slices.Index(e.Aliases, alias)
+	if j < 0 {
+		return nil, Entry{}, fmt.Errorf("%s is a domain in the identity of client %s, not an alias", alias, e.Name)
+	}
+	e.Aliases = slices.Delete(e.Aliases, j, j+1)
+	next, err := newRegistry(r.Generation+1, entries)
+	return next, *e, err
+}
+
+// Revoke marks an identity as revoked. There is no way back. Its aliases end
+// with it.
 func (r *Registry) Revoke(serial string) (*Registry, error) {
 	i, ok := r.bySerial[serial]
 	if !ok {
@@ -316,7 +398,7 @@ func (r *Registry) Revoke(serial string) (*Registry, error) {
 		return nil, fmt.Errorf("serial %s is already revoked", serial)
 	}
 	entries := r.Entries()
-	entries[i].Revoked = true
+	entries[i].Revoked, entries[i].Aliases = true, nil
 	return newRegistry(r.Generation+1, entries)
 }
 
@@ -333,6 +415,7 @@ type entryFile struct {
 	Role       string    `json:"role"`
 	Status     string    `json:"status"` // valid | revoked
 	Domains    []string  `json:"domains"`
+	Aliases    []string  `json:"aliases,omitempty"` // absent without one, so such a file is as it always was
 	NotAfter   time.Time `json:"notAfter"`
 	pinFile              // the keys of this identity
 	ServerKeys []pinFile `json:"serverKeys"`
@@ -346,7 +429,7 @@ func (r *Registry) Encode() ([]byte, error) {
 		if e.Revoked {
 			status = "revoked"
 		}
-		f.Entries = append(f.Entries, entryFile{e.Serial, e.Name, e.Role, status, e.Domains, e.NotAfter.UTC(),
+		f.Entries = append(f.Entries, entryFile{e.Serial, e.Name, e.Role, status, e.Domains, e.Aliases, e.NotAfter.UTC(),
 			encodePins([]ServerPin{e.Pin()})[0], encodePins(e.ServerPins)})
 	}
 	return encodeFile(f)
@@ -378,7 +461,7 @@ func ParseRegistry(data []byte) (*Registry, error) {
 		if err != nil {
 			return nil, fmt.Errorf("entry %d: %w", i+1, err)
 		}
-		entries[i] = Entry{Serial: e.Serial, Name: e.Name, Role: e.Role, Domains: e.Domains, NotAfter: e.NotAfter,
+		entries[i] = Entry{Serial: e.Serial, Name: e.Name, Role: e.Role, Domains: e.Domains, Aliases: e.Aliases, NotAfter: e.NotAfter,
 			PQKeyHash: own.PQ, ClassicKeyHash: own.Classic, Revoked: e.Status == "revoked", ServerPins: pins}
 	}
 	return newRegistry(f.Generation, entries)

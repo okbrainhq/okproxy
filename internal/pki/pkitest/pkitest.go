@@ -112,6 +112,19 @@ func (k *Kit) Revoke(id *pki.Identity) {
 	k.save(next, err)
 }
 
+// Alias lets id serve alias too, in the registry file. Its identity stays as it is.
+func (k *Kit) Alias(id *pki.Identity, alias string) {
+	k.t.Helper()
+	k.save(k.Registry.AddAlias(id.Serial, alias, time.Now()))
+}
+
+// RemoveAlias takes alias away from the client that has it.
+func (k *Kit) RemoveAlias(alias string) {
+	k.t.Helper()
+	next, _, err := k.Registry.RemoveAlias(alias)
+	k.save(next, err)
+}
+
 // Write stores id as a 0600 file in the kit's directory and returns the path.
 func (k *Kit) Write(id *pki.Identity) string {
 	k.t.Helper()
